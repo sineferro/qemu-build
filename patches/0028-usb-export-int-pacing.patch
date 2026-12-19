@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sun, 29 Nov 2026 08:17:41 -0500
+Subject: [PATCH] hw/usb/redirect-export: poll interrupt IN endpoints once per
+ interval
+
+Interrupt receiving kept one interrupt IN outstanding and submitted the
+next one as soon as the last completed.  A device that answers every
+poll at once, as usb-net's CDC ECM status endpoint does, then completed
+transfers back to back without end: the main loop spent all its time
+on them, and the peer's bulk and control traffic timed out.  A host
+polls an interrupt endpoint at most once per bInterval.
+
+After a successful interrupt IN, poll again only after the endpoint's
+interval, on the virtual clock.  Parked transfers are unchanged: a
+device that NAKs or holds the poll still completes it when it has data.
+
+The qtest starts interrupt receiving on usb-net's status endpoint and
+counts the interrupt packets over 320 ms of virtual time: about one per
+32 ms interval, not a flood.  It fails without this change.
+---
+ hw/usb/redirect-export.c      | 29 ++++++++++++++++++++++++++++-
+ tests/qtest/usb-export-test.c | 33 +++++++++++++++++++++++++++++++++
+ 2 files changed, 61 insertions(+), 1 deletion(-)
+
+diff --git a/hw/usb/redirect-export.c b/hw/usb/redirect-export.c
+index b1d855e..a8c360e 100644
+--- a/hw/usb/redirect-export.c
++++ b/hw/usb/redirect-export.c
+@@ -94,6 +94,9 @@ typedef struct ExportEp {
+     unsigned count;
+     ExportReq *int_in;
+     bool int_in_waiting;
++    /* Interrupt IN is polled once per interval, as a host does */
++    QEMUTimer *int_timer;
++    USBRedirExport *s;
+ } ExportEp;
+ 
+ typedef enum ExportDevState {
+@@ -324,6 +327,7 @@ static void export_drop_ep(USBRedirExport *s, int epi, bool reply)
+         export_req_free(r);
+     }
+     if (e->int_in) {
++        timer_del(e->int_timer);
+         export_req_free(e->int_in);
+         e->int_in = NULL;
+         e->int_in_waiting = false;
+@@ -849,7 +853,13 @@ static void export_req_done(USBExportXfer *x)
+         export_reply_interrupt(s, 0, &r->h.interrupt, st,
+                                got ? r->buf : NULL, got);
+         if (status == USB_RET_SUCCESS) {
+-            export_int_in_submit(s, &s->ep[epi]);
++            /*
++             * A device may answer every poll at once; polling again only
++             * after the interval keeps it from taking the main loop.
++             */
++            timer_mod(s->ep[epi].int_timer,
++                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                      export_int_retry_ns(s, &s->ep[epi]));
+         } else {
+             s->ep[epi].int_in = NULL;
+             export_req_free(r);
+@@ -871,6 +881,15 @@ static void export_req_done(USBExportXfer *x)
+     export_process(s);
+ }
+ 
++static void export_int_in_poll(void *opaque)
++{
++    ExportEp *e = opaque;
++
++    if (e->int_in) {
++        export_int_in_submit(e->s, e);
++    }
++}
++
+ static void export_int_in_submit(USBRedirExport *s, ExportEp *e)
+ {
+     ExportReq *r = e->int_in;
+@@ -1040,6 +1059,7 @@ static void export_stop_interrupt_receiving(void *priv, uint64_t id,
+     };
+ 
+     if (e->int_in) {
++        timer_del(e->int_timer);
+         export_req_free(e->int_in);
+         e->int_in = NULL;
+         e->int_in_waiting = false;
+@@ -1492,6 +1512,9 @@ static void usb_redir_export_realize(DeviceState *dev, Error **errp)
+     }
+     for (i = 0; i < NUM_EPS; i++) {
+         QTAILQ_INIT(&s->ep[i].queue);
++        s->ep[i].s = s;
++        s->ep[i].int_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                          export_int_in_poll, &s->ep[i]);
+     }
+     s->config = -1;
+     usb_export_xfer_init(&s->enum_xfer, s->hc, export_enum_done);
+@@ -1507,6 +1530,7 @@ static void usb_redir_export_realize(DeviceState *dev, Error **errp)
+ static void usb_redir_export_unrealize(DeviceState *dev)
+ {
+     USBRedirExport *s = USB_REDIR_EXPORT(dev);
++    int i;
+ 
+     qemu_chr_fe_deinit(&s->cs, true);
+     export_close(s);
+@@ -1516,6 +1540,9 @@ static void usb_redir_export_unrealize(DeviceState *dev)
+     qemu_bh_delete(s->kick_bh);
+     qemu_bh_delete(s->close_bh);
+     timer_free(s->enum_timer);
++    for (i = 0; i < NUM_EPS; i++) {
++        timer_free(s->ep[i].int_timer);
++    }
+ }
+ 
+ static const VMStateDescription vmstate_usb_redir_export = {
+diff --git a/tests/qtest/usb-export-test.c b/tests/qtest/usb-export-test.c
+index bf1cbbb..a895cbe 100644
+--- a/tests/qtest/usb-export-test.c
++++ b/tests/qtest/usb-export-test.c
+@@ -663,6 +663,37 @@ static void test_raw_interrupt(void)
+     stop(&c);
+ }
+ 
++/*
++ * usb-net answers every status poll at once; the export polls an
++ * interrupt endpoint once per interval (32 ms here), as a host does.
++ */
++static void test_raw_interrupt_paced(void)
++{
++    const uint8_t start = 0x81;
++    struct pollfd pfd;
++    Ctx c = { 0 };
++    int i, n = 0;
++
++    start_a(&c, USB_NET);
++    peer_attach(&c);
++    peer_set_config(&c, 1, ST_SUCCESS);
++    peer_send(&c, T_START_INT, 4, &start, 1, NULL, 0);
++    peer_expect(&c, T_INT_STATUS);
++    g_assert_cmpint(pkt.data[0], ==, ST_SUCCESS);
++    pfd.fd = c.peer;
++    pfd.events = POLLIN;
++    for (i = 0; i < 320; i++) {
++        qtest_clock_step(c.a, 1000 * 1000);
++        while (poll(&pfd, 1, 0) == 1) {
++            g_assert_true(peer_recv(&c, WAIT_US));
++            g_assert_cmpint(pkt.type, ==, T_INTERRUPT);
++            g_assert_cmpint(++n, <=, 12);
++        }
++    }
++    g_assert_cmpint(n, >=, 5);
++    stop(&c);
++}
++
+ /* Refused requests get an error reply and leave the channel usable */
+ static void test_raw_refused(void)
+ {
+@@ -1448,6 +1479,8 @@ int main(int argc, char **argv)
+     qtest_add_func("/usb-export/raw/bulk", test_raw_bulk);
+     qtest_add_func("/usb-export/raw/bulk-large", test_raw_bulk_large);
+     qtest_add_func("/usb-export/raw/interrupt", test_raw_interrupt);
++    qtest_add_func("/usb-export/raw/interrupt-paced",
++                   test_raw_interrupt_paced);
+     qtest_add_func("/usb-export/raw/refused", test_raw_refused);
+     qtest_add_func("/usb-export/raw/cancel", test_raw_cancel);
+     qtest_add_func("/usb-export/raw/backpressure", test_raw_backpressure);

@@ -1,0 +1,358 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 12:49:11 -0500
+Subject: [PATCH] tests/qtest: add a test for the ASPEED USB device controller
+
+The device controller model and its gadget USB device came without a
+qtest.  The test plays the gadget driver through the controller's
+registers and the host driver through EHCI2, on the bus the gadget is
+plugged into.
+
+It checks that the pull-up attaches and detaches the gadget and does
+nothing without one, that a bus reset reaches the gadget driver at high
+speed, that EP0 requests reach the SETUP registers and the driver's
+answer or stall reaches the host, that SET_ADDRESS completes in the
+controller and moves the device off address 0, that descriptor-mode IN
+and single-stage OUT DMA on the programmable endpoints carry the data,
+an unconfigured endpoint stalls, and that a system reset detaches the
+gadget.
+---
+ tests/qtest/aspeed-udc-test.c | 316 ++++++++++++++++++++++++++++++++++
+ tests/qtest/meson.build       |   1 +
+ 2 files changed, 317 insertions(+)
+ create mode 100644 tests/qtest/aspeed-udc-test.c
+
+diff --git a/tests/qtest/aspeed-udc-test.c b/tests/qtest/aspeed-udc-test.c
+new file mode 100644
+index 0000000..2ec7835
+--- /dev/null
++++ b/tests/qtest/aspeed-udc-test.c
+@@ -0,0 +1,316 @@
++/*
++ * QTest testcase for the ASPEED USB device controller
++ *
++ * The test plays both sides: the gadget driver through the controller's
++ * registers, and the host driver through the EHCI it is attached to.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "libqos/ehci-mini.h"
++
++#define UDC                 0x1E6A2000
++#define UDC_FUNC_CTRL       (UDC + 0x00)
++#define UDC_ISR             (UDC + 0x0c)
++#define UDC_EP_ACK_ISR      (UDC + 0x18)
++#define UDC_STS             (UDC + 0x24)
++#define UDC_EP0_CTRL        (UDC + 0x30)
++#define UDC_EP0_DATA_BUFF   (UDC + 0x34)
++#define UDC_SETUP0          (UDC + 0x80)
++#define UDC_SETUP1          (UDC + 0x84)
++#define UDC_EP(i, r)        (UDC + 0x200 + (i) * 0x10 + (r))
++#define EP_CONFIG           0x0
++#define EP_DMA_CTRL         0x4
++#define EP_DMA_BUFF         0x8
++#define EP_DMA_STS          0xc
++
++#define FUNC_UPSTREAM_EN    (1 << 0)
++#define ISR_SETUP           (1 << 0)
++#define ISR_BUS_RESET       (1 << 6)
++#define STS_HIGHSPEED       (1 << 27)
++#define EP0_STALL           (1 << 0)
++#define EP0_TX_RDY          (1 << 1)
++#define EP0_RX_RDY          (1 << 2)
++#define EP0_TX_LEN(n)       ((n) << 8)
++#define EP_CFG_ENABLE       (1 << 0)
++#define EP_CFG_DIR_OUT      (1 << 4)
++#define EP_CFG_NUM(n)       ((n) << 8)
++#define EP_CFG_MPS(n)       ((n) << 16)
++#define EP_DESC_OP_EN       (1 << 0)
++#define EP_STS_WPTR(n)      (n)
++#define EP_STS_PKT_SIZE(s)  (((s) >> 16) & 0x7ff)
++#define DESC_INTR           (1u << 31)
++
++#define EHCI2               0x1E6A3000
++#define DRAM                0x80000000
++#define EHCI_MEM            (DRAM + 0x10000)
++#define GADGET_BUF          (DRAM + 0x20000)
++#define RING                (DRAM + 0x21000)
++#define EP_BUF              (DRAM + 0x22000)
++
++#define GADGET              "-device aspeed.udc-gadget,udc=/machine/soc/udc," \
++                            "bus=usb-bus.1"
++
++/* What the test's gadget driver answers to the next SETUP */
++typedef struct Gadget {
++    QTestState *qts;
++    uint8_t setup[8];
++    bool seen;
++    bool stall;
++    const uint8_t *reply;
++    int reply_len;
++} Gadget;
++
++static void gadget_poll(void *opaque)
++{
++    Gadget *g = opaque;
++    uint32_t s0, s1;
++    int off, n;
++
++    if (!(qtest_readl(g->qts, UDC_ISR) & ISR_SETUP)) {
++        return;
++    }
++    qtest_writel(g->qts, UDC_ISR, ISR_SETUP);
++    s0 = qtest_readl(g->qts, UDC_SETUP0);
++    s1 = qtest_readl(g->qts, UDC_SETUP1);
++    memcpy(g->setup, &s0, 4);
++    memcpy(g->setup + 4, &s1, 4);
++    g->seen = true;
++    if (g->stall) {
++        qtest_writel(g->qts, UDC_EP0_CTRL, EP0_STALL);
++        return;
++    }
++    qtest_writel(g->qts, UDC_EP0_DATA_BUFF, GADGET_BUF);
++    for (off = 0; off < g->reply_len; off += 64) {
++        n = MIN(64, g->reply_len - off);
++        qtest_memwrite(g->qts, GADGET_BUF, g->reply + off, n);
++        qtest_writel(g->qts, UDC_EP0_CTRL, EP0_TX_LEN(n) | EP0_TX_RDY);
++    }
++    if (!g->reply_len) {
++        qtest_writel(g->qts, UDC_EP0_CTRL, EP0_TX_RDY);
++    } else {
++        /* the status stage, as the driver arms it after the last packet */
++        qtest_writel(g->qts, UDC_EP0_CTRL, EP0_RX_RDY);
++    }
++}
++
++static QTestState *start(EhciMini *e, Gadget *g, bool gadget)
++{
++    QTestState *qts = qtest_initf("-machine ast2600-evb %s",
++                                  gadget ? GADGET : "");
++
++    ehci_mini_init(e, qts, EHCI2, EHCI_MEM);
++    memset(g, 0, sizeof(*g));
++    g->qts = qts;
++    e->poll = gadget_poll;
++    e->poll_opaque = g;
++    return qts;
++}
++
++static void pullup(QTestState *qts, bool on)
++{
++    qtest_writel(qts, UDC_FUNC_CTRL, on ? FUNC_UPSTREAM_EN : 0);
++}
++
++static void attach(EhciMini *e)
++{
++    pullup(e->qts, true);
++    g_assert_true(ehci_mini_connected(e, 0));
++    g_assert_true(ehci_mini_port_reset(e, 0));
++}
++
++static void test_pullup(void)
++{
++    EhciMini e;
++    Gadget g;
++    QTestState *qts = start(&e, &g, true);
++
++    g_assert_false(ehci_mini_connected(&e, 0));
++    pullup(qts, true);
++    g_assert_true(ehci_mini_connected(&e, 0));
++    pullup(qts, false);
++    g_assert_false(ehci_mini_connected(&e, 0));
++    qtest_quit(qts);
++}
++
++static void test_pullup_without_gadget(void)
++{
++    EhciMini e;
++    Gadget g;
++    QTestState *qts = start(&e, &g, false);
++
++    pullup(qts, true);
++    g_assert_false(ehci_mini_connected(&e, 0));
++    qtest_quit(qts);
++}
++
++static void test_bus_reset(void)
++{
++    EhciMini e;
++    Gadget g;
++    QTestState *qts = start(&e, &g, true);
++
++    pullup(qts, true);
++    g_assert_cmphex(qtest_readl(qts, UDC_ISR) & ISR_BUS_RESET, ==, 0);
++    g_assert_true(ehci_mini_port_reset(&e, 0));
++    g_assert_cmphex(qtest_readl(qts, UDC_ISR) & ISR_BUS_RESET, ==,
++                    ISR_BUS_RESET);
++    g_assert_cmphex(qtest_readl(qts, UDC_STS), ==, STS_HIGHSPEED);
++    qtest_quit(qts);
++}
++
++static void test_get_descriptor(void)
++{
++    static const uint8_t req[8] = { 0x80, 6, 0, 1, 0, 0, 255, 0 };
++    uint8_t desc[100], got[255];
++    EhciMini e;
++    Gadget g;
++    QTestState *qts = start(&e, &g, true);
++    int i;
++
++    for (i = 0; i < sizeof(desc); i++) {
++        desc[i] = i + 1;
++    }
++    attach(&e);
++    g.reply = desc;
++    g.reply_len = sizeof(desc);
++    g_assert_cmpint(ehci_mini_control(&e, 0, req, got), ==, sizeof(desc));
++    g_assert_true(g.seen);
++    g_assert_cmpmem(g.setup, 8, req, 8);
++    g_assert_cmpmem(got, sizeof(desc), desc, sizeof(desc));
++    qtest_quit(qts);
++}
++
++static void test_stall(void)
++{
++    static const uint8_t req[8] = { 0xc0, 0x42, 0, 0, 0, 0, 8, 0 };
++    uint8_t got[8];
++    EhciMini e;
++    Gadget g;
++    QTestState *qts = start(&e, &g, true);
++
++    attach(&e);
++    g.stall = true;
++    g_assert_cmpint(ehci_mini_control(&e, 0, req, got), ==, EHCI_MINI_HALTED);
++    g_assert_true(g.seen);
++    qtest_quit(qts);
++}
++
++static void test_set_address(void)
++{
++    static const uint8_t set_addr[8] = { 0x00, 5, 5, 0, 0, 0, 0, 0 };
++    static const uint8_t req[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
++    static const uint8_t desc[18] = { 18, 1 };
++    uint8_t got[18];
++    EhciMini e;
++    Gadget g;
++    QTestState *qts = start(&e, &g, true);
++
++    attach(&e);
++    /* Completed by the controller itself: no gadget driver answers */
++    e.poll = NULL;
++    g_assert_cmpint(ehci_mini_control(&e, 0, set_addr, NULL), ==, 0);
++    e.poll = gadget_poll;
++    g.reply = desc;
++    g.reply_len = sizeof(desc);
++    g_assert_cmpint(ehci_mini_control(&e, 5, req, got), ==, sizeof(desc));
++    g.seen = false;
++    e.timeout_us = G_USEC_PER_SEC / 5;
++    g_assert_cmpint(ehci_mini_control(&e, 0, req, got), <, 0);
++    g_assert_false(g.seen);
++    qtest_quit(qts);
++}
++
++static void test_bulk_in(void)
++{
++    uint8_t data[100], got[512];
++    EhciMini e;
++    Gadget g;
++    QTestState *qts = start(&e, &g, true);
++    int i;
++
++    for (i = 0; i < sizeof(data); i++) {
++        data[i] = 0xa0 ^ i;
++    }
++    attach(&e);
++    qtest_writel(qts, UDC_EP(0, EP_CONFIG),
++                 EP_CFG_ENABLE | EP_CFG_NUM(1) | EP_CFG_MPS(512));
++    qtest_writel(qts, UDC_EP(0, EP_DMA_CTRL), EP_DESC_OP_EN);
++    qtest_writel(qts, UDC_EP(0, EP_DMA_BUFF), RING);
++    qtest_memwrite(qts, EP_BUF, data, sizeof(data));
++    qtest_writel(qts, RING, EP_BUF);
++    qtest_writel(qts, RING + 4, sizeof(data) | DESC_INTR);
++    qtest_writel(qts, UDC_EP(0, EP_DMA_STS), EP_STS_WPTR(1));
++
++    g_assert_cmpint(ehci_mini_bulk(&e, 0, 1, 512, true, got, sizeof(got)), ==,
++                    sizeof(data));
++    g_assert_cmpmem(got, sizeof(data), data, sizeof(data));
++    g_assert_cmphex(qtest_readl(qts, UDC_EP_ACK_ISR), ==, 1);
++    g_assert_cmpint(ehci_mini_bulk(&e, 0, 2, 512, true, got, sizeof(got)), ==,
++                    EHCI_MINI_HALTED);
++    qtest_quit(qts);
++}
++
++static void test_bulk_out(void)
++{
++    uint8_t data[200], got[200];
++    EhciMini e;
++    Gadget g;
++    QTestState *qts = start(&e, &g, true);
++    int i;
++
++    for (i = 0; i < sizeof(data); i++) {
++        data[i] = 0x5a ^ i;
++    }
++    attach(&e);
++    qtest_writel(qts, UDC_EP(1, EP_CONFIG), EP_CFG_ENABLE | EP_CFG_DIR_OUT |
++                 EP_CFG_NUM(1) | EP_CFG_MPS(512));
++    qtest_writel(qts, UDC_EP(1, EP_DMA_BUFF), EP_BUF);
++    qtest_writel(qts, UDC_EP(1, EP_DMA_STS), (512 << 16) | EP_STS_WPTR(1));
++
++    g_assert_cmpint(ehci_mini_bulk(&e, 0, 1, 512, false, data, sizeof(data)),
++                    ==, sizeof(data));
++    qtest_memread(qts, EP_BUF, got, sizeof(got));
++    g_assert_cmpmem(got, sizeof(got), data, sizeof(data));
++    g_assert_cmpint(EP_STS_PKT_SIZE(qtest_readl(qts, UDC_EP(1, EP_DMA_STS))),
++                    ==, sizeof(data));
++    qtest_quit(qts);
++}
++
++static void test_reset_detaches(void)
++{
++    EhciMini e;
++    Gadget g;
++    QTestState *qts = start(&e, &g, true);
++
++    pullup(qts, true);
++    g_assert_true(ehci_mini_connected(&e, 0));
++    qtest_system_reset(qts);
++    g_assert_false(ehci_mini_connected(&e, 0));
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    if (!qtest_has_machine("ast2600-evb")) {
++        g_test_skip("ast2600-evb not available");
++        return g_test_run();
++    }
++
++    qtest_add_func("/aspeed-udc/pullup", test_pullup);
++    qtest_add_func("/aspeed-udc/pullup-without-gadget",
++                   test_pullup_without_gadget);
++    qtest_add_func("/aspeed-udc/bus-reset", test_bus_reset);
++    qtest_add_func("/aspeed-udc/get-descriptor", test_get_descriptor);
++    qtest_add_func("/aspeed-udc/stall", test_stall);
++    qtest_add_func("/aspeed-udc/set-address", test_set_address);
++    qtest_add_func("/aspeed-udc/bulk-in", test_bulk_in);
++    qtest_add_func("/aspeed-udc/bulk-out", test_bulk_out);
++    qtest_add_func("/aspeed-udc/reset-detaches", test_reset_detaches);
++
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index c28e38b..1bbf01b 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -254,6 +254,7 @@ qtests_arm = \
+   (config_all_devices.has_key('CONFIG_ASPEED_SOC') ? qtests_aspeed : []) + \
+   (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
+    config_all_devices.has_key('CONFIG_USB_NETWORK') ? ['usb-net-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_ASPEED_UDC') ? ['aspeed-udc-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_NPCM7XX') ? qtests_npcm7xx : []) + \
+   (config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['hexloader-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_TPM_TIS_I2C') ? ['tpm-tis-i2c-test', 'tpm-tis-i2c-swtpm-test'] : []) + \

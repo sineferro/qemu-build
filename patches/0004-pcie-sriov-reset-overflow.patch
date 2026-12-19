@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Li RongQing <lirongqing@baidu.com>
+Date: Fri, 18 Sep 2026 14:35:26 +0800
+Subject: [PATCH 1/2] pcie_sriov: fix wrong write width and off-by-one in
+ pf_reset
+
+pcie_sriov_pf_reset() restores the VF BAR type registers using
+pci_set_quad() with a 4-byte stride. Since each VF BAR register is
+4 bytes wide, the 8-byte write also covers the following BAR
+register. Although subsequent iterations overwrite most of the
+unintended writes, the access is incorrect and the final iteration
+can write beyond the VF BAR registers.
+
+SR-IOV defines six VF BAR registers and does not provide a VF ROM BAR.
+However, several SR-IOV code paths use PCI_NUM_REGIONS, which includes
+the ROM slot and therefore has a value of seven.
+
+In particular, the final iteration in pcie_sriov_pf_reset() currently
+writes a quadword at the offset of the seventh region. This starts at
+the byte immediately following the six VF BAR registers and can
+overwrite subsequent fields in the SR-IOV capability.
+
+Use pci_set_long() to match the 4-byte VF BAR register width, and use
+PCI_SRIOV_NUM_BARS when iterating over SR-IOV VF BARs. This also makes
+the BAR count consistent with the assertion in
+pcie_sriov_pf_init_vf_bar().
+
+Fixes: 19e55471d4e8 ("pcie_sriov: Allow user to create SR-IOV device")
+Fixes: c8bc4db403e1 ("pcie_sriov: Reset SR-IOV extended capability")
+Signed-off-by: Li RongQing <lirongqing@baidu.com>
+Reviewed-by: Michael S. Tsirkin <mst@redhat.com>
+Signed-off-by: Michael S. Tsirkin <mst@redhat.com>
+Message-ID: <20260918063526.2191-1-lirongqing@baidu.com>
+
+(cherry picked from commit 6bfd637d4f9ba7e572c8d2a2e7597adc6e084dc8)
+
+[ Backport to 11.1.3: the fix is in v11.2.0-rc0 but not in stable-11.1
+  or v11.1.4.  On 11.1.3 the final store covers bytes 0x3c..0x43 of
+  the 0x40-byte capability, so each reset zeroes the dword after
+  SR-IOV.  A device that places another extended capability there
+  loses its header, and the capability list is cut at that point. ]
+---
+ hw/pci/pcie_sriov.c | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/hw/pci/pcie_sriov.c b/hw/pci/pcie_sriov.c
+index c41ac95..6122a26 100644
+--- a/hw/pci/pcie_sriov.c
++++ b/hw/pci/pcie_sriov.c
+@@ -229,7 +229,7 @@ void pcie_sriov_pf_init_vf_bar(PCIDevice *dev, int region_num,
+ 
+     assert(sriov_cap > 0);
+     assert(region_num >= 0);
+-    assert(region_num < PCI_NUM_REGIONS);
++    assert(region_num < PCI_SRIOV_NUM_BARS);
+     assert(region_num != PCI_ROM_SLOT);
+ 
+     wmask = ~(size - 1);
+@@ -308,7 +308,7 @@ int16_t pcie_sriov_pf_init_from_user_created_vfs(PCIDevice *dev,
+             return -1;
+         }
+ 
+-        for (size_t j = 0; j < PCI_NUM_REGIONS; j++) {
++        for (size_t j = 0; j < PCI_SRIOV_NUM_BARS; j++) {
+             if (vfs[i]->io_regions[j].size != vfs[0]->io_regions[j].size ||
+                 vfs[i]->io_regions[j].type != vfs[0]->io_regions[j].type) {
+                 error_setg(errp, "inconsistent SR-IOV BARs");
+@@ -344,7 +344,7 @@ int16_t pcie_sriov_pf_init_from_user_created_vfs(PCIDevice *dev,
+     dev->exp.sriov_pf.vf = vfs;
+     dev->exp.sriov_pf.vf_user_created = true;
+ 
+-    for (i = 0; i < PCI_NUM_REGIONS; i++) {
++    for (i = 0; i < PCI_SRIOV_NUM_BARS; i++) {
+         PCIIORegion *region = &vfs[0]->io_regions[i];
+ 
+         if (region->size) {
+@@ -463,8 +463,8 @@ void pcie_sriov_pf_reset(PCIDevice *dev)
+      */
+     pci_set_word(dev->config + sriov_cap + PCI_SRIOV_SYS_PGSIZE, 0x1);
+ 
+-    for (uint16_t i = 0; i < PCI_NUM_REGIONS; i++) {
+-        pci_set_quad(dev->config + sriov_cap + PCI_SRIOV_BAR + i * 4,
++    for (uint16_t i = 0; i < PCI_SRIOV_NUM_BARS; i++) {
++        pci_set_long(dev->config + sriov_cap + PCI_SRIOV_BAR + i * 4,
+                      dev->exp.sriov_pf.vf_bar_type[i]);
+     }
+ }

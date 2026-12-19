@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 22:15:26 -0500
+Subject: [PATCH] hw/ipmi/pci_ipmi_kcs: no SMBIOS IPMI record without a BAR
+ address
+
+The SMBIOS type 38 record of a pci-ipmi-kcs device carried the KCS
+I/O base of the ISA variant, which the PCI device leaves at 0, so the
+record told the guest the interface was at I/O port 0.  A device-tree
+guest that honours the record reserves port 0, and its generic PCI
+host bridge driver then fails to claim the I/O window.
+
+The registers are wherever the guest puts BAR 0, but the SMBIOS tables
+are built at machine init, before firmware assigns BARs, and are never
+rebuilt.  Report the BAR address when one is assigned and no address
+otherwise, and leave the type 38 record out when the address is not
+known.  The guest finds the PCI device by enumeration anyway.  ACPI
+describes only the ISA and SMBus interfaces and is not affected; the
+ISA variant's record is unchanged.
+
+The qtest reads the SMBIOS tables through fw_cfg: a pci-ipmi-kcs device
+gives no type 38 record (on x86_64 q35 and on aarch64 virt), while an
+isa-ipmi-kcs device still gives its record at 0xca2 in I/O space, alone
+or next to a PCI one.
+---
+ hw/ipmi/pci_ipmi_kcs.c         |   5 ++
+ hw/smbios/smbios_type_38.c     |  10 +++
+ include/hw/ipmi/ipmi.h         |   3 +
+ tests/qtest/meson.build        |   4 +
+ tests/qtest/smbios-ipmi-test.c | 139 +++++++++++++++++++++++++++++++++
+ 5 files changed, 161 insertions(+)
+ create mode 100644 tests/qtest/smbios-ipmi-test.c
+
+diff --git a/hw/ipmi/pci_ipmi_kcs.c b/hw/ipmi/pci_ipmi_kcs.c
+index 4d6cde8..f7a8e4f 100644
+--- a/hw/ipmi/pci_ipmi_kcs.c
++++ b/hw/ipmi/pci_ipmi_kcs.c
+@@ -43,6 +43,11 @@ static void pci_ipmi_kcs_get_fwinfo(struct IPMIInterface *ii, IPMIFwInfo *info)
+     PCIIPMIKCSDevice *pik = PCI_IPMI_KCS(ii);
+ 
+     ipmi_kcs_get_fwinfo(&pik->kcs, info);
++    /* The registers are where the guest put BAR 0, not at the ISA base */
++    info->base_address = pci_get_bar_addr(&pik->dev, 0);
++    if (info->base_address == PCI_BAR_UNMAPPED) {
++        info->base_address = IPMI_FWINFO_NO_ADDRESS;
++    }
+     info->irq_source = IPMI_PCI_IRQ;
+     info->interrupt_number = pci_intx(&pik->dev);
+     info->uuid = pik->uuid;
+diff --git a/hw/smbios/smbios_type_38.c b/hw/smbios/smbios_type_38.c
+index e9b856f..1d5b3d6 100644
+--- a/hw/smbios/smbios_type_38.c
++++ b/hw/smbios/smbios_type_38.c
+@@ -28,6 +28,16 @@ struct smbios_type_38 {
+ static void smbios_build_one_type_38(IPMIFwInfo *info)
+ {
+     uint64_t baseaddr = info->base_address;
++
++    /*
++     * The tables are built before firmware assigns PCI BARs and are not
++     * rebuilt, so a PCI interface usually has no address yet.  A record
++     * with base 0 would send the guest to I/O port 0; leave it out.
++     */
++    if (baseaddr == IPMI_FWINFO_NO_ADDRESS) {
++        return;
++    }
++
+     SMBIOS_BUILD_TABLE_PRE(38, 0x3000, true);
+ 
+     t->interface_type = info->interface_type;
+diff --git a/include/hw/ipmi/ipmi.h b/include/hw/ipmi/ipmi.h
+index 3134a85..dd143e7 100644
+--- a/include/hw/ipmi/ipmi.h
++++ b/include/hw/ipmi/ipmi.h
+@@ -81,6 +81,8 @@ enum ipmi_op {
+  * Used for transferring information to interfaces that add
+  * entries to firmware tables.
+  */
++#define IPMI_FWINFO_NO_ADDRESS UINT64_MAX
++
+ typedef struct IPMIFwInfo {
+     const char *interface_name;
+     int interface_type;
+@@ -90,6 +92,7 @@ typedef struct IPMIFwInfo {
+     uint8_t i2c_slave_address;
+     uint32_t uuid;
+ 
++    /* IPMI_FWINFO_NO_ADDRESS while not known, e.g. an unassigned PCI BAR */
+     uint64_t base_address;
+     uint64_t register_length;
+     uint8_t register_spacing;
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index af1f144..91e334c 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -63,6 +63,8 @@ qtests_i386 = \
+   (config_all_devices.has_key('CONFIG_FW_CFG_DMA') ? ['vmcoreinfo-test'] : []) +            \
+   (config_all_devices.has_key('CONFIG_Q35') ? ['dump-test'] : []) +                         \
+   (config_all_devices.has_key('CONFIG_Q35') ? ['smbios-ep-test'] : []) +                    \
++  (config_all_devices.has_key('CONFIG_Q35') and
++   config_all_devices.has_key('CONFIG_PCI_IPMI_KCS') ? ['smbios-ipmi-test'] : []) +         \
+   (config_all_devices.has_key('CONFIG_I440FX') ? ['i440fx-test'] : []) +                    \
+   (config_all_devices.has_key('CONFIG_I440FX') ? ['ide-test'] : []) +                       \
+   (config_all_devices.has_key('CONFIG_I440FX') ? ['numa-test'] : []) +                      \
+@@ -274,6 +276,8 @@ qtests_arm = \
+ # TODO: once aarch64 TCG is fixed on ARM 32 bit host, make bios-tables-test unconditional
+ qtests_aarch64 = \
+   (config_all_devices.has_key('CONFIG_ARM_VIRT') ? ['smbios-ep-test'] : []) +               \
++  (config_all_devices.has_key('CONFIG_ARM_VIRT') and
++   config_all_devices.has_key('CONFIG_PCI_IPMI_KCS') ? ['smbios-ipmi-test'] : []) +         \
+   (cpu != 'arm' and unpack_edk2_blobs ? ['bios-tables-test'] : []) +                            \
+   (config_all_accel.has_key('CONFIG_TCG') and config_all_devices.has_key('CONFIG_TPM_TIS_SYSBUS') ?            \
+     ['tpm-tis-device-test', 'tpm-tis-device-swtpm-test'] : []) +                                         \
+diff --git a/tests/qtest/smbios-ipmi-test.c b/tests/qtest/smbios-ipmi-test.c
+new file mode 100644
+index 0000000..fff715e
+--- /dev/null
++++ b/tests/qtest/smbios-ipmi-test.c
+@@ -0,0 +1,139 @@
++/*
++ * QTest testcase for the SMBIOS IPMI device record (type 38)
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "qemu/bswap.h"
++#include "libqos/fw_cfg.h"
++
++#define VIRT_FW_CFG_BASE    0x09020000
++#define SMBIOS_BUF_SIZE     0x10000
++#define ISA_KCS_BASE        0xca2
++#define SMBIOS_KCS          1
++
++#define BMC                 "-device ipmi-bmc-sim,id=bmc0 "
++#define ISA_KCS             "-device isa-ipmi-kcs,bmc=bmc0 "
++#define PCI_KCS             "-device pci-ipmi-kcs,bmc=bmc0 "
++
++static bool is_x86(void)
++{
++    const char *arch = qtest_get_arch();
++
++    return !strcmp(arch, "i386") || !strcmp(arch, "x86_64");
++}
++
++/* virt has data at +0 and a big-endian selector at +8 */
++static void virt_fw_cfg_select(QFWCFG *fw_cfg, uint16_t key)
++{
++    qtest_writew(fw_cfg->qts, fw_cfg->base + 8, bswap16(key));
++}
++
++static void virt_fw_cfg_read(QFWCFG *fw_cfg, void *data, size_t len)
++{
++    uint8_t *ptr = data;
++    size_t i;
++
++    for (i = 0; i < len; i++) {
++        ptr[i] = qtest_readb(fw_cfg->qts, fw_cfg->base);
++    }
++}
++
++/*
++ * Reads the SMBIOS structures of a machine with @devices and returns its
++ * type 38 records, at most @max of them, in @recs (formatted part only).
++ */
++static int read_type38(const char *devices, uint8_t (*recs)[32], int max)
++{
++    QTestState *qts = qtest_initf("-machine %s %s",
++                                  is_x86() ? "q35" : "virt", devices);
++    QFWCFG virt_fw_cfg = {
++        .base = VIRT_FW_CFG_BASE,
++        .qts = qts,
++        .select = virt_fw_cfg_select,
++        .read = virt_fw_cfg_read,
++    };
++    QFWCFG *fw_cfg = is_x86() ? pc_fw_cfg_init(qts) : &virt_fw_cfg;
++    g_autofree uint8_t *t = g_malloc0(SMBIOS_BUF_SIZE);
++    size_t len, off = 0;
++    int n = 0;
++
++    len = qfw_cfg_get_file(fw_cfg, "etc/smbios/smbios-tables", t,
++                           SMBIOS_BUF_SIZE);
++    g_assert_cmpuint(len, >, 0);
++    g_assert_cmpuint(len, <=, SMBIOS_BUF_SIZE);
++    if (is_x86()) {
++        pc_fw_cfg_uninit(fw_cfg);
++    }
++    qtest_quit(qts);
++
++    while (off + 4 <= len) {
++        g_assert_cmpuint(t[off + 1], >=, 4);
++        g_assert_cmpuint(off + t[off + 1], <=, len);
++        if (t[off] == 38) {
++            g_assert_cmpint(n, <, max);
++            g_assert_cmpuint(t[off + 1], <=, sizeof(recs[0]));
++            memcpy(recs[n++], t + off, t[off + 1]);
++        }
++        off += t[off + 1];
++        while (off + 1 < len && (t[off] || t[off + 1])) {
++            off++;
++        }
++        off += 2;
++    }
++    return n;
++}
++
++static void assert_isa_kcs(const uint8_t *r)
++{
++    g_assert_cmpuint(r[4], ==, SMBIOS_KCS);
++    /* I/O space is bit 0 of the base address */
++    g_assert_cmphex(ldq_le_p(r + 8), ==, ISA_KCS_BASE | 1);
++}
++
++static void test_isa_kcs(void)
++{
++    uint8_t recs[2][32];
++
++    g_assert_cmpint(read_type38(BMC ISA_KCS, recs, 2), ==, 1);
++    assert_isa_kcs(recs[0]);
++}
++
++/* No firmware has assigned the BAR when the tables are built */
++static void test_pci_kcs(void)
++{
++    uint8_t recs[2][32];
++
++    g_assert_cmpint(read_type38(BMC PCI_KCS, recs, 2), ==, 0);
++}
++
++static void test_isa_and_pci_kcs(void)
++{
++    uint8_t recs[2][32];
++
++    g_assert_cmpint(read_type38(BMC ISA_KCS "-device ipmi-bmc-sim,id=bmc1 "
++                                "-device pci-ipmi-kcs,bmc=bmc1",
++                                recs, 2), ==, 1);
++    assert_isa_kcs(recs[0]);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    if (!qtest_has_device("pci-ipmi-kcs") ||
++        !qtest_has_device("ipmi-bmc-sim")) {
++        g_test_skip("pci-ipmi-kcs or ipmi-bmc-sim not available");
++        return g_test_run();
++    }
++
++    qtest_add_func("/smbios/ipmi/pci-kcs", test_pci_kcs);
++    if (is_x86()) {
++        qtest_add_func("/smbios/ipmi/isa-kcs", test_isa_kcs);
++        qtest_add_func("/smbios/ipmi/isa-and-pci-kcs", test_isa_and_pci_kcs);
++    }
++
++    return g_test_run();
++}

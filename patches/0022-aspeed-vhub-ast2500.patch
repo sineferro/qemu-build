@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 13:02:29 -0500
+Subject: [PATCH] hw/arm/aspeed: add the USB virtual hub to the AST2500
+
+The AST2500 has the same USB virtual hub as the AST2600, at the same
+address, with five downstream ports, fifteen generic endpoints and a
+0x300 register window, and its interrupt is VIC 5, shared with EHCI1
+(Linux aspeed-g5.dtsi). The stock build leaves the window in the
+unimplemented I/O region, as on the AST2600.
+
+Add an aspeed.vhub-ast2500 subtype with those parameters and wire it
+into the AST2500 SoC only, through an OR gate on EHCI1's line. The
+AST2400 shares the SoC code and is left unchanged.
+
+The qtest checks the five devices and fifteen endpoints against the
+window, the hub's pull-up and bus reset on EHCI1 through the shared
+interrupt line, and a control transfer answered through the hub's EP0
+DMA on ast2500-evb.
+---
+ docs/system/arm/aspeed.rst     | 12 +++++------
+ hw/arm/aspeed_ast2400.c        | 37 +++++++++++++++++++++++++++++---
+ hw/usb/aspeed-vhub.c           | 15 +++++++++++++
+ include/hw/arm/aspeed_soc.h    |  2 ++
+ include/hw/usb/aspeed-vhub.h   |  1 +
+ tests/qtest/aspeed-vhub-test.c | 39 ++++++++++++++++++++++++++++++++++
+ 6 files changed, 97 insertions(+), 9 deletions(-)
+
+diff --git a/docs/system/arm/aspeed.rst b/docs/system/arm/aspeed.rst
+index 7524873..d076e5c 100644
+--- a/docs/system/arm/aspeed.rst
++++ b/docs/system/arm/aspeed.rst
+@@ -50,7 +50,7 @@ Supported devices
+  * Static Memory Controller (SMC or FMC) - Only SPI Flash support
+  * SPI Memory Controller
+  * USB 2.0 Controller
+- * USB 2.0 virtual hub (AST2600)
++ * USB 2.0 virtual hub (AST2500, AST2600)
+  * SD/MMC storage controllers
+  * SDRAM controller (dummy interface for basic settings and training)
+  * Watchdog Controller
+@@ -87,11 +87,11 @@ USB virtual hub
+ 
+ The virtual hub (``aspeed.vhub``) is the device side of the SoC's first USB
+ port. The guest's ``aspeed-vhub`` driver presents a hub on it, with one
+-gadget per downstream port: seven on the AST2600. The model has no hub logic
+-of its own: the guest answers every hub request, and a downstream port is
+-reachable from the host once the guest has enabled it. To give the hub a
+-host, attach the hub function to a USB bus, for instance to the SoC's own
+-EHCI2 so that the guest enumerates its own gadgets:
++gadget per downstream port: five on the AST2500, seven on the AST2600. The
++model has no hub logic of its own: the guest answers every hub request, and
++a downstream port is reachable from the host once the guest has enabled it.
++To give the hub a host, attach the hub function to a USB bus, for instance
++to the SoC's own EHCI2 so that the guest enumerates its own gadgets:
+ 
+ .. code-block:: bash
+ 
+diff --git a/hw/arm/aspeed_ast2400.c b/hw/arm/aspeed_ast2400.c
+index 79a653f..b3947cf 100644
+--- a/hw/arm/aspeed_ast2400.c
++++ b/hw/arm/aspeed_ast2400.c
+@@ -68,6 +68,7 @@ static const hwaddr aspeed_soc_ast2500_memmap[] = {
+     [ASPEED_DEV_SPI2]   = 0x1E631000,
+     [ASPEED_DEV_EHCI1]  = 0x1E6A1000,
+     [ASPEED_DEV_EHCI2]  = 0x1E6A3000,
++    [ASPEED_DEV_VHUB]   = 0x1E6A0000,
+     [ASPEED_DEV_VIC]    = 0x1E6C0000,
+     [ASPEED_DEV_SDMC]   = 0x1E6E0000,
+     [ASPEED_DEV_SCU]    = 0x1E6E2000,
+@@ -199,6 +200,13 @@ static void aspeed_ast2400_soc_init(Object *obj)
+                                 TYPE_PLATFORM_EHCI);
+     }
+ 
++    if (ASPEED_IS_AST2500(sc->silicon_rev)) {
++        object_initialize_child(obj, "vhub", &a->vhub,
++                                TYPE_ASPEED_VHUB_AST2500);
++        object_initialize_child(obj, "ehci1-vhub-orgate",
++                                &a->ehci1_vhub_orgate, TYPE_OR_IRQ);
++    }
++
+     snprintf(typename, sizeof(typename), "aspeed.sdmc-%s", socname);
+     object_initialize_child(obj, "sdmc", &s->sdmc, typename);
+     object_property_add_alias(obj, "ram-size", OBJECT(&s->sdmc),
+@@ -250,6 +258,7 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
+     Aspeed2400SoCState *a = ASPEED2400_SOC(dev);
+     AspeedSoCState *s = ASPEED_SOC(dev);
+     AspeedSoCClass *sc = ASPEED_SOC_GET_CLASS(s);
++    bool vhub = ASPEED_IS_AST2500(sc->silicon_rev);
+     g_autofree char *sram_name = NULL;
+     int uart;
+ 
+@@ -397,6 +406,15 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
+                         ASPEED_SMC_GET_CLASS(&s->spi[i])->flash_window_base);
+     }
+ 
++    /* On the AST2500, EHCI1 and the USB virtual hub share one IRQ line */
++    if (vhub) {
++        object_property_set_int(OBJECT(&a->ehci1_vhub_orgate), "num-lines", 2,
++                                &error_abort);
++        qdev_realize(DEVICE(&a->ehci1_vhub_orgate), NULL, &error_abort);
++        qdev_connect_gpio_out(DEVICE(&a->ehci1_vhub_orgate), 0,
++                              aspeed_soc_ast2400_get_irq(s, ASPEED_DEV_EHCI1));
++    }
++
+     /* EHCI */
+     for (i = 0; i < sc->ehcis_num; i++) {
+         if (!sysbus_realize(SYS_BUS_DEVICE(&s->ehci[i]), errp)) {
+@@ -404,9 +422,22 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
+         }
+         aspeed_mmio_map(s->memory, SYS_BUS_DEVICE(&s->ehci[i]), 0,
+                         sc->memmap[ASPEED_DEV_EHCI1 + i]);
+-        sysbus_connect_irq(SYS_BUS_DEVICE(&s->ehci[i]), 0,
+-                           aspeed_soc_ast2400_get_irq(s,
+-                                                      ASPEED_DEV_EHCI1 + i));
++        sysbus_connect_irq(SYS_BUS_DEVICE(&s->ehci[i]), 0, vhub && !i ?
++                           qdev_get_gpio_in(DEVICE(&a->ehci1_vhub_orgate), 0) :
++                           aspeed_soc_ast2400_get_irq(s, ASPEED_DEV_EHCI1 + i));
++    }
++
++    /* USB virtual hub */
++    if (vhub) {
++        object_property_set_link(OBJECT(&a->vhub), "dram", OBJECT(s->dram_mr),
++                                 &error_abort);
++        if (!sysbus_realize(SYS_BUS_DEVICE(&a->vhub), errp)) {
++            return;
++        }
++        aspeed_mmio_map(s->memory, SYS_BUS_DEVICE(&a->vhub), 0,
++                        sc->memmap[ASPEED_DEV_VHUB]);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&a->vhub), 0,
++                           qdev_get_gpio_in(DEVICE(&a->ehci1_vhub_orgate), 1));
+     }
+ 
+     /* SDMC - SDRAM Memory Controller */
+diff --git a/hw/usb/aspeed-vhub.c b/hw/usb/aspeed-vhub.c
+index f728684..e26c689 100644
+--- a/hw/usb/aspeed-vhub.c
++++ b/hw/usb/aspeed-vhub.c
+@@ -942,6 +942,16 @@ static void aspeed_vhub_class_init(ObjectClass *klass, const void *data)
+     device_class_set_props(dc, aspeed_vhub_properties);
+ }
+ 
++static void aspeed_vhub_ast2500_class_init(ObjectClass *klass,
++                                           const void *data)
++{
++    AspeedVHubClass *k = ASPEED_VHUB_CLASS(klass);
++
++    k->num_ports = 5;
++    k->num_epns = 15;
++    k->mmio_size = 0x300;
++}
++
+ static void aspeed_vhub_ast2600_class_init(ObjectClass *klass,
+                                            const void *data)
+ {
+@@ -1304,6 +1314,11 @@ static const TypeInfo aspeed_vhub_types[] = {
+         .class_init    = aspeed_vhub_class_init,
+         .abstract      = true,
+     },
++    {
++        .name          = TYPE_ASPEED_VHUB_AST2500,
++        .parent        = TYPE_ASPEED_VHUB,
++        .class_init    = aspeed_vhub_ast2500_class_init,
++    },
+     {
+         .name          = TYPE_ASPEED_VHUB_AST2600,
+         .parent        = TYPE_ASPEED_VHUB,
+diff --git a/include/hw/arm/aspeed_soc.h b/include/hw/arm/aspeed_soc.h
+index 13143da..7afed40 100644
+--- a/include/hw/arm/aspeed_soc.h
++++ b/include/hw/arm/aspeed_soc.h
+@@ -131,6 +131,8 @@ struct Aspeed2400SoCState {
+ 
+     ARMCPU cpu[ASPEED_CPUS_NUM];
+     AspeedVICState vic;
++    AspeedVHubState vhub;
++    OrIRQState ehci1_vhub_orgate;
+ };
+ 
+ #define TYPE_ASPEED2400_SOC "aspeed2400-soc"
+diff --git a/include/hw/usb/aspeed-vhub.h b/include/hw/usb/aspeed-vhub.h
+index 91b47d8..2e6f70d 100644
+--- a/include/hw/usb/aspeed-vhub.h
++++ b/include/hw/usb/aspeed-vhub.h
+@@ -12,6 +12,7 @@
+ #include "qom/object.h"
+ 
+ #define TYPE_ASPEED_VHUB "aspeed.vhub"
++#define TYPE_ASPEED_VHUB_AST2500 TYPE_ASPEED_VHUB "-ast2500"
+ #define TYPE_ASPEED_VHUB_AST2600 TYPE_ASPEED_VHUB "-ast2600"
+ OBJECT_DECLARE_TYPE(AspeedVHubState, AspeedVHubClass, ASPEED_VHUB)
+ 
+diff --git a/tests/qtest/aspeed-vhub-test.c b/tests/qtest/aspeed-vhub-test.c
+index c585995..ee302e2 100644
+--- a/tests/qtest/aspeed-vhub-test.c
++++ b/tests/qtest/aspeed-vhub-test.c
+@@ -1069,6 +1069,42 @@ static void test_registers(void)
+     qtest_quit(qts);
+ }
+ 
++static void test_ast2500(void)
++{
++    const uint8_t get_dev[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
++    uint8_t reply[18] = { 18, 1, 0, 2 }, in[DATA_MAX];
++    QTestState *qts;
++
++    qts = qtest_init("-machine ast2500-evb -device aspeed.vhub-hub,"
++                     "vhub=/machine/soc/vhub,bus=usb-bus.0");
++    qtest_irq_intercept_in(qts, ORGATE);
++
++    /* five devices and fifteen pool endpoints */
++    qtest_writel(qts, VHUB_EPN(14) + EPN_DESC_BASE, 0x1234);
++    g_assert_cmphex(qtest_readl(qts, VHUB_EPN(14) + EPN_DESC_BASE), ==,
++                    0x1234);
++    qtest_writel(qts, VHUB_EPN(15) + EPN_DESC_BASE, 0x1234);
++    g_assert_cmphex(qtest_readl(qts, VHUB_EPN(15) + EPN_DESC_BASE), ==, 0);
++    qtest_writel(qts, VHUB_DEV(4) + DEV_EP0_DATA, 0x5678);
++    g_assert_cmphex(qtest_readl(qts, VHUB_DEV(4) + DEV_EP0_DATA), ==, 0x5678);
++    qtest_writel(qts, VHUB_DEV(5) + DEV_EP0_DATA, 0x5678);
++    g_assert_cmphex(qtest_readl(qts, VHUB_DEV(5) + DEV_EP0_DATA), ==, 0);
++
++    /* the hub on EHCI1, sharing its interrupt line */
++    g_assert_false(port_connected(qts));
++    guest_init(qts);
++    g_assert_true(port_connected(qts));
++    g_assert_false(vhub_irq(qts));
++    port_reset(qts);
++    g_assert_true(vhub_irq(qts));
++    qtest_writel(qts, VHUB_ISR, ISR_BUS_RESET);
++    g_assert_false(vhub_irq(qts));
++    g_assert_cmpint(control_in(qts, 0, 0, get_dev, reply, 18, in), ==, 18);
++    g_assert_cmpmem(in, 18, reply, 18);
++
++    qtest_quit(qts);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -1102,6 +1138,9 @@ int main(int argc, char **argv)
+     qtest_add_func("/aspeed-vhub/iso-refused", test_iso_refused);
+     qtest_add_func("/aspeed-vhub/hub-unplug", test_hub_unplug);
+     qtest_add_func("/aspeed-vhub/migration", test_migration);
++    if (qtest_has_machine("ast2500-evb")) {
++        qtest_add_func("/aspeed-vhub/ast2500", test_ast2500);
++    }
+ 
+     return g_test_run();
+ }

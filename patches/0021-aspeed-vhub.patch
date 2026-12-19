@@ -1,0 +1,2843 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 13:02:29 -0500
+Subject: [PATCH] hw/usb: add the ASPEED AST2600 USB virtual hub
+
+The AST2600's USB virtual hub (vHub) is the device side of the SoC's
+first USB port: the Linux aspeed-vhub driver presents a USB 2.0 hub on
+it, with one gadget per downstream port (seven on the AST2600). BMC
+firmware commonly runs its host-facing USB network gadget on it. QEMU
+has no model of it: the registers at 0x1e6a0000 fall in the SoC's
+unimplemented I/O region, so the guest driver initialises against
+reads of zero, nothing connects to any USB host, and a gadget on the
+vhub can never be enumerated. The stock build has no device that can
+stand in: usb-hub implements its own hub logic and has no guest-facing
+registers, and aspeed.udc models the separate single-device
+controller at 0x1e6a2000, not the hub.
+
+The hardware does little of the hub itself. The guest driver answers
+every standard and hub-class request on the hub's EP0, including port
+status and port reset, so the model has no hub logic. It provides what
+the driver relies on:
+
+- the global registers, the per-device registers and a pool of 21
+  generic endpoints, laid out as the driver uses them;
+- one packet-level EP0 engine for the hub and one for each device,
+  with the SETUP buffers, TX/RX ready handshakes, stall and DMA from
+  the EP0 buffers;
+- the pool endpoints, matched to host tokens by device, endpoint
+  number and direction, with descriptor-ring DMA for IN (up to eight
+  packets per descriptor) and single-stage DMA for OUT;
+- the hub's status-change endpoint, answered from EP1_STS_CHG;
+- one interrupt, with the per-device and pool summary bits derived
+  from their sources.
+
+Three objects make up the model. aspeed.vhub is the sysbus device.
+aspeed.vhub-hub is the hub function, a USB device the user creates on a
+host controller bus and links with vhub=, as aspeed.udc-gadget does for
+the UDC. It creates one internal aspeed.vhub-port device per downstream
+port and routes host packets to them by address, as usb-hub does, but
+only while the guest has the port enabled: the rising edge of
+ENABLE_PORT resets the port device, its falling edge or a bus reset
+drops it and flushes the host controller's queues for it.
+
+The vhub shares GIC SPI 5 with EHCI1, so the two now go through an OR
+gate, as EHCI2 and the UDC already do.
+
+As with the UDC, SET_ADDRESS completes synchronously so the host
+controller's queue binding stays consistent; data packets the guest
+has not yet answered are parked rather than NAKed; and a controller
+reset detaches the hub so a rebooted guest can be enumerated afresh.
+Isochronous endpoints (they stall), NAK interrupts, suspend and resume,
+and IN in single-stage or OUT in descriptor mode are not modelled.
+
+With
+
+  -device aspeed.vhub-hub,vhub=/machine/soc/vhub,bus=usb-bus.1
+
+a guest whose device tree enables the vhub and EHCI2 enumerates its own
+vhub (1d6b:0107, seven ports) and the gadgets bound to its ports.
+
+The qtest plays both the host, with a small EHCI async-schedule driver
+on EHCI1, and the guest vhub driver, through MMIO: register window and
+soft reset, pull-up, bus reset and interrupt level through the OR
+gate, hub EP0 IN transfers of one and several packets, SET_ADDRESS,
+stall, the status-change endpoint, port enable and the device summary
+bit, port loss on bus reset, EP0 OUT with clipping, bulk IN from
+several and from one long descriptor, dropping queued descriptors,
+bulk OUT in buffer-sized pieces, an armed buffer dropped by stopping
+DMA, an interrupt IN parked across a port disable, and stall or
+reconfiguration under a parked packet, an isochronous endpoint refused,
+hub unplug under a parked packet, and the registers across a migration.
+The EHCI driver is a variant
+of the one in usb-net-test, which waits on each transfer and only
+talks to address 0; this one starts a transfer, lets the test answer
+it as the guest, then waits.
+---
+ docs/system/arm/aspeed.rst     |   18 +
+ hw/arm/Kconfig                 |    1 +
+ hw/arm/aspeed_ast2600.c        |   28 +-
+ hw/usb/Kconfig                 |    4 +
+ hw/usb/aspeed-vhub.c           | 1326 ++++++++++++++++++++++++++++++++
+ hw/usb/meson.build             |    1 +
+ hw/usb/trace-events            |   15 +
+ include/hw/arm/aspeed_soc.h    |    4 +
+ include/hw/usb/aspeed-vhub.h   |   95 +++
+ tests/qtest/aspeed-vhub-test.c | 1107 ++++++++++++++++++++++++++
+ tests/qtest/meson.build        |    1 +
+ 11 files changed, 2597 insertions(+), 3 deletions(-)
+ create mode 100644 hw/usb/aspeed-vhub.c
+ create mode 100644 include/hw/usb/aspeed-vhub.h
+ create mode 100644 tests/qtest/aspeed-vhub-test.c
+
+diff --git a/docs/system/arm/aspeed.rst b/docs/system/arm/aspeed.rst
+index 2d51cee..7524873 100644
+--- a/docs/system/arm/aspeed.rst
++++ b/docs/system/arm/aspeed.rst
+@@ -50,6 +50,7 @@ Supported devices
+  * Static Memory Controller (SMC or FMC) - Only SPI Flash support
+  * SPI Memory Controller
+  * USB 2.0 Controller
++ * USB 2.0 virtual hub (AST2600)
+  * SD/MMC storage controllers
+  * SDRAM controller (dummy interface for basic settings and training)
+  * Watchdog Controller
+@@ -81,6 +82,23 @@ Missing devices
+  * Virtual UART
+  * eSPI Controller
+ 
++USB virtual hub
++---------------
++
++The virtual hub (``aspeed.vhub``) is the device side of the SoC's first USB
++port. The guest's ``aspeed-vhub`` driver presents a hub on it, with one
++gadget per downstream port: seven on the AST2600. The model has no hub logic
++of its own: the guest answers every hub request, and a downstream port is
++reachable from the host once the guest has enabled it. To give the hub a
++host, attach the hub function to a USB bus, for instance to the SoC's own
++EHCI2 so that the guest enumerates its own gadgets:
++
++.. code-block:: bash
++
++  -device aspeed.vhub-hub,vhub=/machine/soc/vhub,bus=usb-bus.1
++
++Isochronous endpoints, NAK interrupts, suspend and resume are not modelled.
++
+ Boot options
+ ------------
+ 
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index ef99cdf..40fb7f4 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -561,6 +561,7 @@ config ASPEED_SOC
+     select AT24C
+     select PCI_EXPRESS_ASPEED
+     select USB_EHCI_SYSBUS
++    select ASPEED_VHUB
+     select SDHCI
+ 
+ config MPS2
+diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
+index 21db95f..5ce47ec 100644
+--- a/hw/arm/aspeed_ast2600.c
++++ b/hw/arm/aspeed_ast2600.c
+@@ -34,6 +34,7 @@ static const hwaddr aspeed_soc_ast2600_memmap[] = {
+     [ASPEED_DEV_EHCI1]     = 0x1E6A1000,
+     [ASPEED_DEV_UDC]       = 0x1E6A2000,
+     [ASPEED_DEV_EHCI2]     = 0x1E6A3000,
++    [ASPEED_DEV_VHUB]      = 0x1E6A0000,
+     [ASPEED_DEV_MII1]      = 0x1E650000,
+     [ASPEED_DEV_MII2]      = 0x1E650008,
+     [ASPEED_DEV_MII3]      = 0x1E650010,
+@@ -218,6 +219,9 @@ static void aspeed_soc_ast2600_init(Object *obj)
+     object_initialize_child(obj, "udc", &a->udc, TYPE_ASPEED_UDC);
+     object_initialize_child(obj, "ehci2-udc-orgate", &a->ehci2_udc_orgate,
+                             TYPE_OR_IRQ);
++    object_initialize_child(obj, "vhub", &a->vhub, TYPE_ASPEED_VHUB_AST2600);
++    object_initialize_child(obj, "ehci1-vhub-orgate", &a->ehci1_vhub_orgate,
++                            TYPE_OR_IRQ);
+ 
+     snprintf(typename, sizeof(typename), "aspeed.sdmc-%s", socname);
+     object_initialize_child(obj, "sdmc", &s->sdmc, typename);
+@@ -576,6 +580,13 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+     qdev_connect_gpio_out(DEVICE(&a->ehci2_udc_orgate), 0,
+                           aspeed_soc_ast2600_get_irq(s, ASPEED_DEV_EHCI2));
+ 
++    /* EHCI1 and the USB virtual hub share one interrupt line */
++    object_property_set_int(OBJECT(&a->ehci1_vhub_orgate), "num-lines", 2,
++                            &error_abort);
++    qdev_realize(DEVICE(&a->ehci1_vhub_orgate), NULL, &error_abort);
++    qdev_connect_gpio_out(DEVICE(&a->ehci1_vhub_orgate), 0,
++                          aspeed_soc_ast2600_get_irq(s, ASPEED_DEV_EHCI1));
++
+     /* EHCI */
+     for (i = 0; i < sc->ehcis_num; i++) {
+         if (!sysbus_realize(SYS_BUS_DEVICE(&s->ehci[i]), errp)) {
+@@ -585,11 +596,11 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+                         sc->memmap[ASPEED_DEV_EHCI1 + i]);
+     }
+     /*
+-     * EHCI1 has its own IRQ; EHCI2 shares the UDC's IRQ, so route it through
+-     * the OR gate.
++     * EHCI1 shares the virtual hub's IRQ and EHCI2 the UDC's, so route both
++     * through their OR gates.
+      */
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->ehci[0]), 0,
+-                       aspeed_soc_ast2600_get_irq(s, ASPEED_DEV_EHCI1));
++                       qdev_get_gpio_in(DEVICE(&a->ehci1_vhub_orgate), 0));
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->ehci[1]), 0,
+                        qdev_get_gpio_in(DEVICE(&a->ehci2_udc_orgate), 0));
+ 
+@@ -604,6 +615,17 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+     sysbus_connect_irq(SYS_BUS_DEVICE(&a->udc), 0,
+                        qdev_get_gpio_in(DEVICE(&a->ehci2_udc_orgate), 1));
+ 
++    /* USB virtual hub */
++    object_property_set_link(OBJECT(&a->vhub), "dram", OBJECT(s->dram_mr),
++                             &error_abort);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&a->vhub), errp)) {
++        return;
++    }
++    aspeed_mmio_map(s->memory, SYS_BUS_DEVICE(&a->vhub), 0,
++                    sc->memmap[ASPEED_DEV_VHUB]);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&a->vhub), 0,
++                       qdev_get_gpio_in(DEVICE(&a->ehci1_vhub_orgate), 1));
++
+     /* SDMC - SDRAM Memory Controller */
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->sdmc), errp)) {
+         return;
+diff --git a/hw/usb/Kconfig b/hw/usb/Kconfig
+index e8c00f8..734e411 100644
+--- a/hw/usb/Kconfig
++++ b/hw/usb/Kconfig
+@@ -150,3 +150,7 @@ config USB_CHIPIDEA
+ config ASPEED_UDC
+     bool
+     select USB
++
++config ASPEED_VHUB
++    bool
++    select USB
+diff --git a/hw/usb/aspeed-vhub.c b/hw/usb/aspeed-vhub.c
+new file mode 100644
+index 0000000..f728684
+--- /dev/null
++++ b/hw/usb/aspeed-vhub.c
+@@ -0,0 +1,1326 @@
++/*
++ * ASPEED USB 2.0 virtual hub (vHub)
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * The vHub is a USB device controller that presents a hub with up to
++ * seven downstream devices on one upstream port. Its hardware routes host
++ * tokens by address and endpoint, runs one packet-level EP0 engine for the
++ * hub and for each device, answers the hub's status-change endpoint from a
++ * register, and runs a pool of generic endpoints with DMA. The guest driver
++ * answers every standard and hub-class request itself, so this model holds
++ * no hub logic: register semantics follow the Linux aspeed-vhub driver.
++ *
++ * Three objects make up the model:
++ *   - aspeed.vhub, the sysbus device with the registers, IRQ and DMA;
++ *   - aspeed.vhub-hub, the hub function, created by the user on a host
++ *     controller's bus and linked to the controller with vhub=;
++ *   - aspeed.vhub-port, one per downstream port, created by the hub and
++ *     reachable by the host only while the guest has enabled that port.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/registerfields.h"
++#include "hw/usb/aspeed-vhub.h"
++#include "migration/vmstate.h"
++#include "system/address-spaces.h"
++#include "trace.h"
++
++/* Global registers */
++REG32(CTRL, 0x00)
++    FIELD(CTRL, UPSTREAM_CONNECT,       0, 1)
++REG32(CONF, 0x04)
++REG32(IER, 0x08)
++REG32(ISR, 0x0c)
++    FIELD(ISR, EP0_SETUP,               0, 1)
++    FIELD(ISR, EP0_OUT_ACK,             1, 1)
++    FIELD(ISR, EP0_IN_ACK,              3, 1)
++    FIELD(ISR, BUS_RESET,               6, 1)
++    FIELD(ISR, DEVICE,                  9, 7)
++    FIELD(ISR, EP_POOL_ACK,            16, 1)
++    FIELD(ISR, EP_POOL_NAK,            17, 1)
++REG32(EP_ACK_IER, 0x10)
++REG32(EP_NACK_IER, 0x14)
++REG32(EP_ACK_ISR, 0x18)
++REG32(EP_NACK_ISR, 0x1c)
++REG32(SW_RESET, 0x20)
++    FIELD(SW_RESET, ROOT_HUB,           0, 1)
++    FIELD(SW_RESET, DEVICE,             1, 7)
++    FIELD(SW_RESET, EP_POOL,            9, 1)
++REG32(USBSTS, 0x24)
++    FIELD(USBSTS, HISPEED,             27, 1)
++REG32(EP0_CTRL, 0x30)
++    FIELD(EP0_CTRL, STALL,              0, 1)
++    FIELD(EP0_CTRL, TX_RDY,             1, 1)
++    FIELD(EP0_CTRL, RX_RDY,             2, 1)
++    FIELD(EP0_CTRL, TX_LEN,             8, 7)
++    FIELD(EP0_CTRL, RX_LEN,            16, 7)
++REG32(EP0_DATA, 0x34)
++REG32(EP1_CTRL, 0x38)
++    FIELD(EP1_CTRL, ENABLE,             0, 1)
++    FIELD(EP1_CTRL, STALL,              1, 1)
++REG32(EP1_STS_CHG, 0x3c)
++REG32(SETUP0, 0x80)
++
++/* Per-device registers */
++REG32(DEV_EN_CTRL, 0x0)
++    FIELD(DEV_EN_CTRL, ENABLE_PORT,     0, 1)
++    FIELD(DEV_EN_CTRL, IRQ_EN,          2, 5)
++REG32(DEV_ISR, 0x4)
++REG32(DEV_EP0_CTRL, 0x8)
++REG32(DEV_EP0_DATA, 0xc)
++
++/* Per generic-endpoint registers */
++REG32(EP_CONFIG, 0x0)
++    FIELD(EP_CONFIG, ENABLE,            0, 1)
++    FIELD(EP_CONFIG, DEV,               1, 3)
++    FIELD(EP_CONFIG, DIR_OUT,           4, 1)
++    FIELD(EP_CONFIG, TYPE,              5, 2)
++    FIELD(EP_CONFIG, EP_NUM,            8, 4)
++    FIELD(EP_CONFIG, STALL,            12, 1)
++    FIELD(EP_CONFIG, MAX_PKT,          16, 10)
++REG32(EP_DMA_CTRL, 0x4)
++    FIELD(EP_DMA_CTRL, DESC_MODE,       0, 1)
++    FIELD(EP_DMA_CTRL, SINGLE_STAGE,    1, 1)
++    FIELD(EP_DMA_CTRL, CTRL_RESET,      2, 1)
++    FIELD(EP_DMA_CTRL, PROC_STS,        4, 4)
++REG32(EP_DESC_BASE, 0x8)
++REG32(EP_DESC_STATUS, 0xc)
++    FIELD(EP_DESC_STATUS, WPTR,         0, 8)
++    FIELD(EP_DESC_STATUS, RPTR,         8, 8)
++    FIELD(EP_DESC_STATUS, TX_SIZE,     16, 11)
++
++/* The EP0 status bits sit at the same positions in ISR and DEV_ISR */
++#define EP0_SETUP               R_ISR_EP0_SETUP_MASK
++#define EP0_OUT_ACK             R_ISR_EP0_OUT_ACK_MASK
++#define EP0_IN_ACK              R_ISR_EP0_IN_ACK_MASK
++
++#define EP0_CTRL_WMASK          (R_EP0_CTRL_STALL_MASK | \
++                                 R_EP0_CTRL_TX_RDY_MASK | \
++                                 R_EP0_CTRL_RX_RDY_MASK | \
++                                 R_EP0_CTRL_TX_LEN_MASK)
++
++#define VHUB_EP0_MAXPKT         64
++#define VHUB_EPN_MAXPKT         1024
++#define VHUB_DESCS              256
++#define VHUB_DMA_MASK           0x7fffffff
++
++#define DESC1_LEN(w)            ((w) & 0xfff)
++#define DESC1_INTR              BIT(31)
++
++#define EP_TYPE_ISO             3
++
++#define EP_DMA_RX_IDLE          0x0
++#define EP_DMA_TX_IDLE          0x8
++
++typedef enum {
++    VHUB_XFER_DONE,
++    VHUB_XFER_MORE,
++    VHUB_XFER_ERROR,
++} AspeedVHubXfer;
++
++static uint32_t aspeed_vhub_isr(AspeedVHubState *s)
++{
++    AspeedVHubClass *k = ASPEED_VHUB_GET_CLASS(s);
++    uint32_t isr = s->regs[R_ISR];
++    uint32_t en;
++    int n;
++
++    /*
++     * The device and pool summary bits follow their sources; the guest
++     * acks those at the source, so latching them here would only go stale.
++     */
++    for (n = 0; n < k->num_ports; n++) {
++        en = FIELD_EX32(s->dev_regs[n][R_DEV_EN_CTRL], DEV_EN_CTRL, IRQ_EN);
++        if (s->dev_regs[n][R_DEV_ISR] & en) {
++            isr |= BIT(R_ISR_DEVICE_SHIFT + n);
++        }
++    }
++    if (s->regs[R_EP_ACK_ISR] & s->regs[R_EP_ACK_IER]) {
++        isr |= R_ISR_EP_POOL_ACK_MASK;
++    }
++    if (s->regs[R_EP_NACK_ISR] & s->regs[R_EP_NACK_IER]) {
++        isr |= R_ISR_EP_POOL_NAK_MASK;
++    }
++    return isr;
++}
++
++static void aspeed_vhub_update_irq(AspeedVHubState *s)
++{
++    uint32_t isr = aspeed_vhub_isr(s);
++    bool level = isr & s->regs[R_IER];
++
++    trace_aspeed_vhub_irq(isr, s->regs[R_IER], level);
++    qemu_set_irq(s->irq, level);
++}
++
++static USBDevice *aspeed_vhub_engine_dev(AspeedVHubState *s, int e)
++{
++    if (!s->hub) {
++        return NULL;
++    }
++    return e ? (USBDevice *)s->hub->port_dev[e - 1] : &s->hub->parent_obj;
++}
++
++static uint32_t *aspeed_vhub_ep0_ctrl(AspeedVHubState *s, int e)
++{
++    return e ? &s->dev_regs[e - 1][R_DEV_EP0_CTRL] : &s->regs[R_EP0_CTRL];
++}
++
++static uint32_t aspeed_vhub_ep0_buf(AspeedVHubState *s, int e)
++{
++    return e ? s->dev_regs[e - 1][R_DEV_EP0_DATA] : s->regs[R_EP0_DATA];
++}
++
++static void aspeed_vhub_ep0_raise(AspeedVHubState *s, int e, uint32_t mask)
++{
++    if (e) {
++        s->dev_regs[e - 1][R_DEV_ISR] |= mask;
++    } else {
++        s->regs[R_ISR] |= mask;
++    }
++    aspeed_vhub_update_irq(s);
++}
++
++static void aspeed_vhub_ep0_finish(AspeedVHubState *s, int e, int status)
++{
++    AspeedVHubEp0 *ep = &s->ep0[e];
++    USBPacket *p = ep->packet;
++
++    if (!p) {
++        return;
++    }
++    ep->packet = NULL;
++    p->status = status;
++    if (status == USB_RET_SUCCESS) {
++        p->actual_length = ep->dir_in ? ep->offset : ep->setup_len;
++    }
++    trace_aspeed_vhub_ep0_complete(e, status, p->actual_length);
++    usb_generic_async_ctrl_complete(p->ep->dev, p);
++}
++
++static void aspeed_vhub_ep0_tx_ready(AspeedVHubState *s, int e, uint32_t val)
++{
++    AspeedVHubEp0 *ep = &s->ep0[e];
++    uint32_t txlen = FIELD_EX32(val, EP0_CTRL, TX_LEN);
++    uint32_t n;
++
++    if (!ep->dir_in) {
++        /* status IN of an OUT or no-data request */
++        aspeed_vhub_ep0_raise(s, e, EP0_IN_ACK);
++        aspeed_vhub_ep0_finish(s, e, USB_RET_SUCCESS);
++        return;
++    }
++    if (!ep->packet) {
++        /*
++         * The host already has the whole transfer; the driver still sends
++         * a zero-length packet after a full-sized last one, and waits for
++         * its ack before priming the status stage.
++         */
++        aspeed_vhub_ep0_raise(s, e, EP0_IN_ACK);
++        return;
++    }
++
++    n = MIN(txlen, ep->setup_len - ep->offset);
++    if (n && address_space_read(&s->dram_as, aspeed_vhub_ep0_buf(s, e),
++                                MEMTXATTRS_UNSPECIFIED, ep->data + ep->offset,
++                                n) != MEMTX_OK) {
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: EP0 %d IN DMA read failed\n",
++                      __func__, e);
++        aspeed_vhub_ep0_finish(s, e, USB_RET_IOERROR);
++        return;
++    }
++    ep->offset += n;
++    aspeed_vhub_ep0_raise(s, e, EP0_IN_ACK);
++    if (txlen < VHUB_EP0_MAXPKT || ep->offset >= ep->setup_len) {
++        aspeed_vhub_ep0_finish(s, e, USB_RET_SUCCESS);
++    }
++}
++
++static void aspeed_vhub_ep0_rx_ready(AspeedVHubState *s, int e)
++{
++    AspeedVHubEp0 *ep = &s->ep0[e];
++    uint32_t *ctrl = aspeed_vhub_ep0_ctrl(s, e);
++    uint32_t n;
++
++    if (ep->dir_in) {
++        /* status OUT of an IN request */
++        aspeed_vhub_ep0_raise(s, e, EP0_OUT_ACK);
++        return;
++    }
++    if (!ep->packet) {
++        return;
++    }
++
++    n = MIN(ep->setup_len - ep->offset, VHUB_EP0_MAXPKT);
++    if (n && address_space_write(&s->dram_as, aspeed_vhub_ep0_buf(s, e),
++                                 MEMTXATTRS_UNSPECIFIED, ep->data + ep->offset,
++                                 n) != MEMTX_OK) {
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: EP0 %d OUT DMA write failed\n",
++                      __func__, e);
++        aspeed_vhub_ep0_finish(s, e, USB_RET_IOERROR);
++        return;
++    }
++    ep->offset += n;
++    *ctrl = FIELD_DP32(*ctrl, EP0_CTRL, RX_LEN, n);
++    aspeed_vhub_ep0_raise(s, e, EP0_OUT_ACK);
++}
++
++static void aspeed_vhub_ep0_ctrl_write(AspeedVHubState *s, int e,
++                                       uint32_t val)
++{
++    uint32_t *ctrl = aspeed_vhub_ep0_ctrl(s, e);
++
++    trace_aspeed_vhub_ep0_ctrl(e, val, s->ep0[e].dir_in, s->ep0[e].offset);
++    *ctrl = val & EP0_CTRL_WMASK;
++    if (val & R_EP0_CTRL_STALL_MASK) {
++        aspeed_vhub_ep0_finish(s, e, USB_RET_STALL);
++    } else if (val & R_EP0_CTRL_TX_RDY_MASK) {
++        *ctrl &= ~R_EP0_CTRL_TX_RDY_MASK;
++        aspeed_vhub_ep0_tx_ready(s, e, val);
++    } else if (val & R_EP0_CTRL_RX_RDY_MASK) {
++        *ctrl &= ~R_EP0_CTRL_RX_RDY_MASK;
++        aspeed_vhub_ep0_rx_ready(s, e);
++    }
++}
++
++static void aspeed_vhub_ep0_setup(AspeedVHubState *s, int e, USBDevice *udev,
++                                  USBPacket *p, int request, int value,
++                                  int index, int length, uint8_t *data)
++{
++    AspeedVHubEp0 *ep = &s->ep0[e];
++    uint8_t type = request >> 8;
++    uint8_t req = request & 0xff;
++
++    s->regs[R_SETUP0 + 2 * e] = type | req << 8 | (value & 0xffff) << 16;
++    s->regs[R_SETUP0 + 2 * e + 1] = (index & 0xffff) | (length & 0xffff) << 16;
++    /* a new SETUP clears the EP0 stall */
++    *aspeed_vhub_ep0_ctrl(s, e) &= ~R_EP0_CTRL_STALL_MASK;
++
++    ep->packet = p;
++    ep->data = data;
++    ep->setup_len = length;
++    ep->offset = 0;
++    ep->dir_in = type & USB_DIR_IN;
++    trace_aspeed_vhub_ep0_setup(e, type, req, value, index, length);
++
++    /*
++     * The host controller keeps this transfer's queue bound to the old
++     * address until it completes, so the address has to change as it
++     * completes, not later when the guest answers. The guest still sees
++     * the SETUP.
++     */
++    if (type == 0 && req == USB_REQ_SET_ADDRESS) {
++        udev->addr = value;
++        ep->packet = NULL;
++        aspeed_vhub_ep0_raise(s, e, EP0_SETUP);
++        p->status = USB_RET_SUCCESS;
++        return;
++    }
++
++    aspeed_vhub_ep0_raise(s, e, EP0_SETUP);
++    p->status = USB_RET_ASYNC;
++}
++
++static void aspeed_vhub_epn_complete(AspeedVHubState *s, int i, int status)
++{
++    USBPacket *p = s->epn[i].pkt;
++
++    s->epn[i].pkt = NULL;
++    p->status = status;
++    usb_packet_complete(p->ep->dev, p);
++}
++
++/* Completes every packet parked for @udev, or for any device if NULL */
++static void aspeed_vhub_abort(AspeedVHubState *s, USBDevice *udev)
++{
++    AspeedVHubClass *k = ASPEED_VHUB_GET_CLASS(s);
++    USBPacket *p;
++    int i;
++
++    for (i = 0; i <= k->num_ports; i++) {
++        p = s->ep0[i].packet;
++        if (p && (!udev || p->ep->dev == udev)) {
++            aspeed_vhub_ep0_finish(s, i, USB_RET_IOERROR);
++        }
++    }
++    for (i = 0; i < k->num_epns; i++) {
++        p = s->epn[i].pkt;
++        if (p && (!udev || p->ep->dev == udev)) {
++            aspeed_vhub_epn_complete(s, i, USB_RET_IOERROR);
++        }
++    }
++}
++
++static void aspeed_vhub_raise_ep_ack(AspeedVHubState *s, int i)
++{
++    trace_aspeed_vhub_epn_ack(i);
++    s->regs[R_EP_ACK_ISR] |= BIT(i);
++    aspeed_vhub_update_irq(s);
++}
++
++/*
++ * Serves an IN packet from the descriptors queued between the read and
++ * write pointers. A descriptor carries up to eight packets; one whose
++ * length is not a multiple of the packet size ends the transfer with a
++ * short packet. The read pointer moves past a descriptor only once it is
++ * fully sent, so the guest can tell how far the host got.
++ */
++static AspeedVHubXfer aspeed_vhub_epn_xfer_in(AspeedVHubState *s, int i,
++                                              USBPacket *p)
++{
++    QEMUIOVector *iov = p->combined ? &p->combined->iov : &p->iov;
++    AspeedVHubEpn *e = &s->epn[i];
++    uint32_t mps = FIELD_EX32(e->regs[R_EP_CONFIG], EP_CONFIG, MAX_PKT);
++    uint32_t wptr = FIELD_EX32(e->regs[R_EP_DESC_STATUS], EP_DESC_STATUS,
++                               WPTR);
++    uint32_t rptr = FIELD_EX32(e->regs[R_EP_DESC_STATUS], EP_DESC_STATUS,
++                               RPTR);
++    uint8_t buf[VHUB_EPN_MAXPKT];
++    uint32_t desc[2], dlen, addr, chunk, seg;
++    bool done = false, ack = false;
++
++    if (mps == 0) {
++        mps = VHUB_EPN_MAXPKT;
++    }
++    trace_aspeed_vhub_epn_in(i, rptr, wptr, iov->size);
++
++    while (rptr != wptr) {
++        if (address_space_read(&s->dram_as,
++                               (e->regs[R_EP_DESC_BASE] + rptr * 8) &
++                               VHUB_DMA_MASK, MEMTXATTRS_UNSPECIFIED,
++                               desc, sizeof(desc)) != MEMTX_OK) {
++            qemu_log_mask(LOG_GUEST_ERROR, "%s: ep %d descriptor read failed\n",
++                          __func__, i);
++            return VHUB_XFER_ERROR;
++        }
++        addr = le32_to_cpu(desc[0]) & VHUB_DMA_MASK;
++        dlen = DESC1_LEN(le32_to_cpu(desc[1]));
++
++        chunk = MIN(dlen - MIN(e->desc_off, dlen),
++                    (uint32_t)(iov->size - p->actual_length));
++        while (chunk) {
++            seg = MIN(chunk, sizeof(buf));
++            if (address_space_read(&s->dram_as,
++                                   (addr + e->desc_off) & VHUB_DMA_MASK,
++                                   MEMTXATTRS_UNSPECIFIED, buf,
++                                   seg) != MEMTX_OK) {
++                qemu_log_mask(LOG_GUEST_ERROR,
++                              "%s: ep %d IN data read failed\n", __func__, i);
++                return VHUB_XFER_ERROR;
++            }
++            usb_packet_copy(p, buf, seg);
++            e->desc_off += seg;
++            chunk -= seg;
++        }
++        if (e->desc_off < dlen) {
++            /* the host packet is full in the middle of this descriptor */
++            done = true;
++            break;
++        }
++
++        rptr = (rptr + 1) % VHUB_DESCS;
++        e->desc_off = 0;
++        if (le32_to_cpu(desc[1]) & DESC1_INTR) {
++            ack = true;
++        }
++        if (dlen == 0 || dlen % mps || p->actual_length >= iov->size) {
++            done = true;
++            break;
++        }
++    }
++
++    e->regs[R_EP_DESC_STATUS] = FIELD_DP32(e->regs[R_EP_DESC_STATUS],
++                                           EP_DESC_STATUS, RPTR, rptr);
++    if (ack || rptr == wptr) {
++        aspeed_vhub_raise_ep_ack(s, i);
++    }
++    return done ? VHUB_XFER_DONE : VHUB_XFER_MORE;
++}
++
++/*
++ * Single-stage OUT: each kick arms one buffer of TX_SIZE bytes. The host
++ * packet is delivered in buffer-sized pieces and stays parked until all of
++ * it has been taken.
++ */
++static AspeedVHubXfer aspeed_vhub_epn_xfer_out(AspeedVHubState *s, int i,
++                                               USBPacket *p)
++{
++    AspeedVHubEpn *e = &s->epn[i];
++    uint32_t size = FIELD_EX32(e->regs[R_EP_DESC_STATUS], EP_DESC_STATUS,
++                               TX_SIZE);
++    uint32_t len = MIN(p->iov.size - p->actual_length, size);
++    uint8_t buf[VHUB_EPN_MAXPKT];
++
++    len = MIN(len, sizeof(buf));
++    trace_aspeed_vhub_epn_out(i, size, p->iov.size);
++    if (len) {
++        usb_packet_copy(p, buf, len);
++        if (address_space_write(&s->dram_as,
++                                e->regs[R_EP_DESC_BASE] & VHUB_DMA_MASK,
++                                MEMTXATTRS_UNSPECIFIED, buf,
++                                len) != MEMTX_OK) {
++            qemu_log_mask(LOG_GUEST_ERROR, "%s: ep %d OUT data write failed\n",
++                          __func__, i);
++            return VHUB_XFER_ERROR;
++        }
++    }
++
++    e->regs[R_EP_DESC_STATUS] = FIELD_DP32(0, EP_DESC_STATUS, TX_SIZE, len);
++    aspeed_vhub_raise_ep_ack(s, i);
++    return p->actual_length >= p->iov.size ? VHUB_XFER_DONE : VHUB_XFER_MORE;
++}
++
++static bool aspeed_vhub_epn_ready(AspeedVHubEpn *e)
++{
++    uint32_t sts = e->regs[R_EP_DESC_STATUS];
++
++    if (FIELD_EX32(e->regs[R_EP_DMA_CTRL], EP_DMA_CTRL, DESC_MODE)) {
++        return FIELD_EX32(sts, EP_DESC_STATUS, RPTR) !=
++               FIELD_EX32(sts, EP_DESC_STATUS, WPTR);
++    }
++    return FIELD_EX32(sts, EP_DESC_STATUS, WPTR);
++}
++
++static AspeedVHubXfer aspeed_vhub_epn_xfer(AspeedVHubState *s, int i,
++                                           USBPacket *p)
++{
++    bool desc = FIELD_EX32(s->epn[i].regs[R_EP_DMA_CTRL], EP_DMA_CTRL,
++                           DESC_MODE);
++
++    if (p->pid == USB_TOKEN_IN && desc) {
++        return aspeed_vhub_epn_xfer_in(s, i, p);
++    }
++    if (p->pid == USB_TOKEN_OUT && !desc) {
++        return aspeed_vhub_epn_xfer_out(s, i, p);
++    }
++    qemu_log_mask(LOG_UNIMP, "%s: ep %d: %s in %s mode\n", __func__, i,
++                  p->pid == USB_TOKEN_IN ? "IN" : "OUT",
++                  desc ? "descriptor" : "single-stage");
++    return VHUB_XFER_ERROR;
++}
++
++/* The guest made data or a buffer available: serve a parked packet */
++static void aspeed_vhub_epn_kick(AspeedVHubState *s, int i)
++{
++    AspeedVHubEpn *e = &s->epn[i];
++
++    if (!e->pkt || !aspeed_vhub_epn_ready(e)) {
++        return;
++    }
++    switch (aspeed_vhub_epn_xfer(s, i, e->pkt)) {
++    case VHUB_XFER_DONE:
++        aspeed_vhub_epn_complete(s, i, USB_RET_SUCCESS);
++        break;
++    case VHUB_XFER_ERROR:
++        aspeed_vhub_epn_complete(s, i, USB_RET_IOERROR);
++        break;
++    case VHUB_XFER_MORE:
++        break;
++    }
++}
++
++static void aspeed_vhub_epn_status_write(AspeedVHubState *s, int i,
++                                         uint32_t val)
++{
++    AspeedVHubEpn *e = &s->epn[i];
++    uint32_t rptr = FIELD_EX32(e->regs[R_EP_DESC_STATUS], EP_DESC_STATUS,
++                               RPTR);
++
++    /*
++     * While descriptor mode runs the read pointer is the hardware's; the
++     * driver sets it, to clear or drop the ring, with the mode turned off.
++     */
++    if (FIELD_EX32(e->regs[R_EP_DMA_CTRL], EP_DMA_CTRL, DESC_MODE)) {
++        val = FIELD_DP32(val, EP_DESC_STATUS, RPTR, rptr);
++    }
++    e->regs[R_EP_DESC_STATUS] = val & 0x07ffffff;
++    aspeed_vhub_epn_kick(s, i);
++}
++
++static void aspeed_vhub_epn_config_write(AspeedVHubState *s, int i,
++                                         uint32_t val)
++{
++    AspeedVHubEpn *e = &s->epn[i];
++    uint32_t old = e->regs[R_EP_CONFIG];
++    uint32_t id = R_EP_CONFIG_ENABLE_MASK | R_EP_CONFIG_DEV_MASK |
++                  R_EP_CONFIG_DIR_OUT_MASK | R_EP_CONFIG_EP_NUM_MASK;
++
++    e->regs[R_EP_CONFIG] = val & 0x03ff3f7f;
++    if (!e->pkt) {
++        return;
++    }
++    if ((old ^ val) & id) {
++        /* the endpoint the packet was routed to is gone */
++        aspeed_vhub_epn_complete(s, i, USB_RET_IOERROR);
++    } else if (val & R_EP_CONFIG_STALL_MASK) {
++        aspeed_vhub_epn_complete(s, i, USB_RET_STALL);
++    }
++}
++
++static void aspeed_vhub_epn_write(AspeedVHubState *s, int i, int reg,
++                                  uint32_t val)
++{
++    AspeedVHubEpn *e = &s->epn[i];
++
++    switch (reg) {
++    case R_EP_CONFIG:
++        aspeed_vhub_epn_config_write(s, i, val);
++        break;
++    case R_EP_DMA_CTRL:
++        e->regs[reg] = val & (R_EP_DMA_CTRL_DESC_MODE_MASK |
++                              R_EP_DMA_CTRL_SINGLE_STAGE_MASK |
++                              R_EP_DMA_CTRL_CTRL_RESET_MASK | BIT(3));
++        if (val & R_EP_DMA_CTRL_CTRL_RESET_MASK) {
++            e->desc_off = 0;
++        }
++        if (!(val & (R_EP_DMA_CTRL_DESC_MODE_MASK |
++                     R_EP_DMA_CTRL_SINGLE_STAGE_MASK))) {
++            /* stopping single-stage DMA drops an armed buffer */
++            e->regs[R_EP_DESC_STATUS] &= ~R_EP_DESC_STATUS_WPTR_MASK;
++        }
++        break;
++    case R_EP_DESC_BASE:
++        e->regs[reg] = val;
++        break;
++    case R_EP_DESC_STATUS:
++        aspeed_vhub_epn_status_write(s, i, val);
++        break;
++    }
++}
++
++static uint32_t aspeed_vhub_epn_read(AspeedVHubState *s, int i, int reg)
++{
++    AspeedVHubEpn *e = &s->epn[i];
++    uint32_t val = e->regs[reg];
++
++    if (reg == R_EP_DMA_CTRL) {
++        /* DMA is never caught mid-transfer, so it always reads idle */
++        val = FIELD_DP32(val, EP_DMA_CTRL, PROC_STS,
++                         (val & R_EP_DMA_CTRL_DESC_MODE_MASK) ?
++                         EP_DMA_TX_IDLE : EP_DMA_RX_IDLE);
++    }
++    return val;
++}
++
++static void aspeed_vhub_epn_reset(AspeedVHubState *s, int i)
++{
++    if (s->epn[i].pkt) {
++        aspeed_vhub_epn_complete(s, i, USB_RET_IOERROR);
++    }
++    memset(s->epn[i].regs, 0, sizeof(s->epn[i].regs));
++    s->epn[i].desc_off = 0;
++}
++
++/* The guest enabled the port, after its handling of a port reset */
++static void aspeed_vhub_port_enable(AspeedVHubState *s, int n)
++{
++    USBDevice *udev = aspeed_vhub_engine_dev(s, n + 1);
++
++    trace_aspeed_vhub_port(n, true);
++    s->port_live[n] = true;
++    if (udev) {
++        usb_device_reset(udev);
++    }
++}
++
++static void aspeed_vhub_port_disable(AspeedVHubState *s, int n)
++{
++    USBDevice *udev = aspeed_vhub_engine_dev(s, n + 1);
++    USBDevice *hub = aspeed_vhub_engine_dev(s, 0);
++
++    if (!s->port_live[n]) {
++        return;
++    }
++    trace_aspeed_vhub_port(n, false);
++    s->port_live[n] = false;
++    if (!udev) {
++        return;
++    }
++    /* let the host controller drop its queues for the device */
++    hub->port->ops->child_detach(hub->port, udev);
++    aspeed_vhub_abort(s, udev);
++}
++
++static void aspeed_vhub_dev_write(AspeedVHubState *s, int n, int reg,
++                                  uint32_t val)
++{
++    uint32_t *regs = s->dev_regs[n];
++    bool was, now;
++
++    switch (reg) {
++    case R_DEV_EN_CTRL:
++        was = FIELD_EX32(regs[reg], DEV_EN_CTRL, ENABLE_PORT);
++        now = FIELD_EX32(val, DEV_EN_CTRL, ENABLE_PORT);
++        regs[reg] = val & 0xff7f;
++        if (now && !was) {
++            aspeed_vhub_port_enable(s, n);
++        } else if (!now && was) {
++            aspeed_vhub_port_disable(s, n);
++        }
++        break;
++    case R_DEV_ISR:
++        regs[reg] &= ~val;
++        break;
++    case R_DEV_EP0_CTRL:
++        aspeed_vhub_ep0_ctrl_write(s, n + 1, val);
++        break;
++    case R_DEV_EP0_DATA:
++        regs[reg] = val & VHUB_DMA_MASK;
++        break;
++    }
++    aspeed_vhub_update_irq(s);
++}
++
++static void aspeed_vhub_dev_reset(AspeedVHubState *s, int n)
++{
++    aspeed_vhub_port_disable(s, n);
++    memset(s->dev_regs[n], 0, sizeof(s->dev_regs[n]));
++    aspeed_vhub_ep0_finish(s, n + 1, USB_RET_IOERROR);
++}
++
++static void aspeed_vhub_set_pullup(AspeedVHubState *s, bool on)
++{
++    AspeedVHubClass *k = ASPEED_VHUB_GET_CLASS(s);
++    USBDevice *hub = aspeed_vhub_engine_dev(s, 0);
++    Error *err = NULL;
++    int n;
++
++    if (!hub || !hub->port) {
++        return;
++    }
++    trace_aspeed_vhub_pullup(on, hub->attached);
++    if (on && !hub->attached) {
++        usb_device_attach(hub, &err);
++        if (err) {
++            warn_report_err(err);
++        }
++    } else if (!on && hub->attached) {
++        for (n = 0; n < k->num_ports; n++) {
++            aspeed_vhub_port_disable(s, n);
++        }
++        usb_device_detach(hub);
++    }
++}
++
++static void aspeed_vhub_sw_reset(AspeedVHubState *s, uint32_t val)
++{
++    AspeedVHubClass *k = ASPEED_VHUB_GET_CLASS(s);
++    int i;
++
++    if (val & R_SW_RESET_ROOT_HUB_MASK) {
++        aspeed_vhub_ep0_finish(s, 0, USB_RET_IOERROR);
++        s->regs[R_EP0_CTRL] = 0;
++    }
++    for (i = 0; i < k->num_ports; i++) {
++        if (val & BIT(R_SW_RESET_DEVICE_SHIFT + i)) {
++            aspeed_vhub_dev_reset(s, i);
++        }
++    }
++    if (val & R_SW_RESET_EP_POOL_MASK) {
++        for (i = 0; i < k->num_epns; i++) {
++            aspeed_vhub_epn_reset(s, i);
++        }
++    }
++    s->regs[R_SW_RESET] = val & 0x3ff;
++}
++
++static uint64_t aspeed_vhub_read(void *opaque, hwaddr offset, unsigned size)
++{
++    AspeedVHubState *s = ASPEED_VHUB(opaque);
++    AspeedVHubClass *k = ASPEED_VHUB_GET_CLASS(s);
++    uint32_t val = 0;
++    hwaddr bank;
++
++    if (offset < ASPEED_VHUB_DEV_BASE) {
++        val = offset >> 2 == R_ISR ? aspeed_vhub_isr(s) : s->regs[offset >> 2];
++    } else if (offset < ASPEED_VHUB_DEV_BASE +
++               k->num_ports * ASPEED_VHUB_BANK_SIZE) {
++        bank = offset - ASPEED_VHUB_DEV_BASE;
++        val = s->dev_regs[bank / ASPEED_VHUB_BANK_SIZE][(bank & 0xf) >> 2];
++    } else if (offset >= ASPEED_VHUB_EPN_BASE &&
++               offset < ASPEED_VHUB_EPN_BASE +
++               k->num_epns * ASPEED_VHUB_BANK_SIZE) {
++        bank = offset - ASPEED_VHUB_EPN_BASE;
++        val = aspeed_vhub_epn_read(s, bank / ASPEED_VHUB_BANK_SIZE,
++                                   (bank & 0xf) >> 2);
++    } else {
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: no register at 0x%" HWADDR_PRIx
++                      "\n", __func__, offset);
++    }
++    trace_aspeed_vhub_read(offset, val);
++    return val;
++}
++
++static void aspeed_vhub_write(void *opaque, hwaddr offset, uint64_t data,
++                              unsigned size)
++{
++    AspeedVHubState *s = ASPEED_VHUB(opaque);
++    AspeedVHubClass *k = ASPEED_VHUB_GET_CLASS(s);
++    uint32_t reg = offset >> 2;
++    uint32_t val = data;
++    hwaddr bank;
++    bool was;
++
++    trace_aspeed_vhub_write(offset, val);
++
++    if (offset >= ASPEED_VHUB_DEV_BASE) {
++        if (offset < ASPEED_VHUB_DEV_BASE +
++            k->num_ports * ASPEED_VHUB_BANK_SIZE) {
++            bank = offset - ASPEED_VHUB_DEV_BASE;
++            aspeed_vhub_dev_write(s, bank / ASPEED_VHUB_BANK_SIZE,
++                                  (bank & 0xf) >> 2, val);
++        } else if (offset >= ASPEED_VHUB_EPN_BASE &&
++                   offset < ASPEED_VHUB_EPN_BASE +
++                   k->num_epns * ASPEED_VHUB_BANK_SIZE) {
++            bank = offset - ASPEED_VHUB_EPN_BASE;
++            aspeed_vhub_epn_write(s, bank / ASPEED_VHUB_BANK_SIZE,
++                                  (bank & 0xf) >> 2, val);
++        } else {
++            qemu_log_mask(LOG_GUEST_ERROR, "%s: no register at 0x%"
++                          HWADDR_PRIx "\n", __func__, offset);
++        }
++        return;
++    }
++
++    switch (reg) {
++    case R_CTRL:
++        was = FIELD_EX32(s->regs[reg], CTRL, UPSTREAM_CONNECT);
++        s->regs[reg] = val;
++        if (FIELD_EX32(val, CTRL, UPSTREAM_CONNECT) != was) {
++            aspeed_vhub_set_pullup(s, !was);
++        }
++        break;
++    case R_CONF:
++        s->regs[reg] = val & 0x7f;
++        break;
++    case R_IER:
++    case R_EP_ACK_IER:
++    case R_EP_NACK_IER:
++        s->regs[reg] = val;
++        break;
++    case R_ISR:
++    case R_EP_ACK_ISR:
++    case R_EP_NACK_ISR:
++        s->regs[reg] &= ~val;
++        break;
++    case R_SW_RESET:
++        aspeed_vhub_sw_reset(s, val);
++        break;
++    case R_USBSTS:
++        break;
++    case R_EP0_CTRL:
++        aspeed_vhub_ep0_ctrl_write(s, 0, val);
++        break;
++    case R_EP0_DATA:
++        s->regs[reg] = val & VHUB_DMA_MASK;
++        break;
++    case R_EP1_CTRL:
++        /* bit 2 resets the data toggle, which is not modelled */
++        s->regs[reg] = val & 0x3;
++        break;
++    default:
++        if (reg >= R_SETUP0) {
++            qemu_log_mask(LOG_GUEST_ERROR, "%s: SETUP buffer 0x%" HWADDR_PRIx
++                          " is read-only\n", __func__, offset);
++            return;
++        }
++        s->regs[reg] = val;
++        break;
++    }
++    aspeed_vhub_update_irq(s);
++}
++
++static const MemoryRegionOps aspeed_vhub_ops = {
++    .read = aspeed_vhub_read,
++    .write = aspeed_vhub_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++    .impl = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void aspeed_vhub_reset_hold(Object *obj, ResetType type)
++{
++    AspeedVHubState *s = ASPEED_VHUB(obj);
++    USBDevice *hub = aspeed_vhub_engine_dev(s, 0);
++    int i;
++
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->dev_regs, 0, sizeof(s->dev_regs));
++    memset(s->port_live, 0, sizeof(s->port_live));
++    for (i = 0; i < ASPEED_VHUB_MAX_EPNS; i++) {
++        memset(s->epn[i].regs, 0, sizeof(s->epn[i].regs));
++        s->epn[i].pkt = NULL;
++        s->epn[i].desc_off = 0;
++    }
++    for (i = 0; i <= ASPEED_VHUB_MAX_PORTS; i++) {
++        s->ep0[i].packet = NULL;
++    }
++
++    /*
++     * A guest reboot leaves the hub attached with no driver behind it, and
++     * the rebooted host cannot enumerate it; the new driver re-attaches it
++     * through UPSTREAM_CONNECT.
++     */
++    if (hub && hub->attached) {
++        usb_device_detach(hub);
++    }
++}
++
++static void aspeed_vhub_realize(DeviceState *dev, Error **errp)
++{
++    AspeedVHubState *s = ASPEED_VHUB(dev);
++    AspeedVHubClass *k = ASPEED_VHUB_GET_CLASS(s);
++
++    if (!s->dram_mr) {
++        error_setg(errp, TYPE_ASPEED_VHUB ": 'dram' link not set");
++        return;
++    }
++    address_space_init(&s->dram_as, s->dram_mr, "aspeed.vhub-dma");
++    memory_region_init_io(&s->mmio, OBJECT(s), &aspeed_vhub_ops, s,
++                          TYPE_ASPEED_VHUB, k->mmio_size);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mmio);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++}
++
++static const VMStateDescription vmstate_aspeed_vhub_epn = {
++    .name = TYPE_ASPEED_VHUB "/epn",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, AspeedVHubEpn, ASPEED_VHUB_BANK_REGS),
++        VMSTATE_UINT32(desc_off, AspeedVHubEpn),
++        VMSTATE_END_OF_LIST(),
++    },
++};
++
++/*
++ * Parked packets belong to the host controller and are not migrated; the
++ * host times out and retries them.
++ */
++static const VMStateDescription vmstate_aspeed_vhub = {
++    .name = TYPE_ASPEED_VHUB,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, AspeedVHubState, ASPEED_VHUB_NR_REGS),
++        VMSTATE_UINT32_2DARRAY(dev_regs, AspeedVHubState,
++                               ASPEED_VHUB_MAX_PORTS, ASPEED_VHUB_BANK_REGS),
++        VMSTATE_STRUCT_ARRAY(epn, AspeedVHubState, ASPEED_VHUB_MAX_EPNS, 1,
++                             vmstate_aspeed_vhub_epn, AspeedVHubEpn),
++        VMSTATE_BOOL_ARRAY(port_live, AspeedVHubState, ASPEED_VHUB_MAX_PORTS),
++        VMSTATE_END_OF_LIST(),
++    },
++};
++
++static const Property aspeed_vhub_properties[] = {
++    DEFINE_PROP_LINK("dram", AspeedVHubState, dram_mr, TYPE_MEMORY_REGION,
++                     MemoryRegion *),
++};
++
++static void aspeed_vhub_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->desc = "ASPEED USB virtual hub";
++    dc->realize = aspeed_vhub_realize;
++    dc->vmsd = &vmstate_aspeed_vhub;
++    rc->phases.hold = aspeed_vhub_reset_hold;
++    device_class_set_props(dc, aspeed_vhub_properties);
++}
++
++static void aspeed_vhub_ast2600_class_init(ObjectClass *klass,
++                                           const void *data)
++{
++    AspeedVHubClass *k = ASPEED_VHUB_CLASS(klass);
++
++    k->num_ports = 7;
++    k->num_epns = 21;
++    k->mmio_size = 0x350;
++}
++
++/*
++ * The hub function. Its EP0 goes to the guest; its status-change endpoint
++ * is answered from EP1_STS_CHG; everything else is routed by address to the
++ * downstream devices, as a hub's repeater does.
++ */
++
++static void aspeed_vhub_hub_handle_reset(USBDevice *udev)
++{
++    AspeedVHubState *s = ASPEED_VHUB_HUB(udev)->vhub;
++    AspeedVHubClass *k = ASPEED_VHUB_GET_CLASS(s);
++    int n;
++
++    /* a bus reset resets every device below the hub too */
++    for (n = 0; n < k->num_ports; n++) {
++        aspeed_vhub_port_disable(s, n);
++    }
++    aspeed_vhub_ep0_finish(s, 0, USB_RET_IOERROR);
++    s->regs[R_USBSTS] |= R_USBSTS_HISPEED_MASK;
++    trace_aspeed_vhub_bus_reset();
++    s->regs[R_ISR] |= R_ISR_BUS_RESET_MASK;
++    aspeed_vhub_update_irq(s);
++}
++
++static void aspeed_vhub_hub_handle_control(USBDevice *udev, USBPacket *p,
++                                           int request, int value, int index,
++                                           int length, uint8_t *data)
++{
++    aspeed_vhub_ep0_setup(ASPEED_VHUB_HUB(udev)->vhub, 0, udev, p, request,
++                          value, index, length, data);
++}
++
++static void aspeed_vhub_hub_handle_data(USBDevice *udev, USBPacket *p)
++{
++    AspeedVHubState *s = ASPEED_VHUB_HUB(udev)->vhub;
++    uint32_t ctrl = s->regs[R_EP1_CTRL];
++    uint8_t bitmap = s->regs[R_EP1_STS_CHG];
++
++    if (p->pid != USB_TOKEN_IN || p->ep->nr != 1 ||
++        FIELD_EX32(ctrl, EP1_CTRL, STALL)) {
++        p->status = USB_RET_STALL;
++        return;
++    }
++    if (!FIELD_EX32(ctrl, EP1_CTRL, ENABLE) || !bitmap || !p->iov.size) {
++        p->status = USB_RET_NAK;
++        return;
++    }
++    usb_packet_copy(p, &bitmap, 1);
++}
++
++static void aspeed_vhub_cancel(AspeedVHubState *s, USBPacket *p)
++{
++    int i;
++
++    for (i = 0; i <= ASPEED_VHUB_MAX_PORTS; i++) {
++        if (s->ep0[i].packet == p) {
++            s->ep0[i].packet = NULL;
++        }
++    }
++    for (i = 0; i < ASPEED_VHUB_MAX_EPNS; i++) {
++        if (s->epn[i].pkt == p) {
++            s->epn[i].pkt = NULL;
++        }
++    }
++}
++
++static void aspeed_vhub_hub_cancel_packet(USBDevice *udev, USBPacket *p)
++{
++    aspeed_vhub_cancel(ASPEED_VHUB_HUB(udev)->vhub, p);
++}
++
++static USBDevice *aspeed_vhub_hub_find_device(USBDevice *udev, uint8_t addr)
++{
++    AspeedVHubHub *hub = ASPEED_VHUB_HUB(udev);
++    AspeedVHubClass *k = ASPEED_VHUB_GET_CLASS(hub->vhub);
++    USBDevice *dev;
++    int n;
++
++    for (n = 0; n < k->num_ports; n++) {
++        if (!hub->vhub->port_live[n]) {
++            continue;
++        }
++        dev = usb_find_device(&hub->ports[n], addr);
++        if (dev) {
++            return dev;
++        }
++    }
++    return NULL;
++}
++
++static void aspeed_vhub_hub_attach(USBPort *port)
++{
++}
++
++static void aspeed_vhub_hub_detach(USBPort *port)
++{
++}
++
++static void aspeed_vhub_hub_child_detach(USBPort *port, USBDevice *child)
++{
++    USBDevice *udev = port->opaque;
++
++    udev->port->ops->child_detach(udev->port, child);
++}
++
++static void aspeed_vhub_hub_wakeup(USBPort *port)
++{
++    USBDevice *udev = port->opaque;
++
++    if (udev->port->ops->wakeup) {
++        udev->port->ops->wakeup(udev->port);
++    }
++}
++
++static void aspeed_vhub_hub_complete(USBPort *port, USBPacket *p)
++{
++    USBDevice *udev = port->opaque;
++
++    /* packet->owner is cleared already, so call upstream directly */
++    udev->port->ops->complete(udev->port, p);
++}
++
++static USBPortOps aspeed_vhub_hub_port_ops = {
++    .attach = aspeed_vhub_hub_attach,
++    .detach = aspeed_vhub_hub_detach,
++    .child_detach = aspeed_vhub_hub_child_detach,
++    .wakeup = aspeed_vhub_hub_wakeup,
++    .complete = aspeed_vhub_hub_complete,
++};
++
++static void aspeed_vhub_hub_realize(USBDevice *udev, Error **errp)
++{
++    AspeedVHubHub *hub = ASPEED_VHUB_HUB(udev);
++    USBBus *bus = usb_bus_from_device(udev);
++    AspeedVHubClass *k;
++    AspeedVHubPort *port;
++    char name[16];
++    int n;
++
++    if (!hub->vhub) {
++        error_setg(errp, TYPE_ASPEED_VHUB_HUB ": 'vhub' link is not set");
++        return;
++    }
++    if (hub->vhub->hub) {
++        error_setg(errp, TYPE_ASPEED_VHUB_HUB ": the vhub already has a hub");
++        return;
++    }
++    if (udev->port->hubcount == 5) {
++        error_setg(errp, TYPE_ASPEED_VHUB_HUB ": usb hub chain too deep");
++        return;
++    }
++
++    udev->auto_attach = 0;
++    udev->speed = USB_SPEED_HIGH;
++    udev->speedmask = USB_SPEED_MASK_HIGH;
++
++    k = ASPEED_VHUB_GET_CLASS(hub->vhub);
++    for (n = 0; n < k->num_ports; n++) {
++        usb_register_port(bus, &hub->ports[n], udev, n,
++                          &aspeed_vhub_hub_port_ops, USB_SPEED_MASK_HIGH);
++        usb_port_location(&hub->ports[n], udev->port, n + 1);
++
++        port = ASPEED_VHUB_PORT(qdev_new(TYPE_ASPEED_VHUB_PORT));
++        port->vhub = hub->vhub;
++        port->index = n;
++        qdev_prop_set_string(DEVICE(port), "port", hub->ports[n].path);
++        snprintf(name, sizeof(name), "port%d", n + 1);
++        object_property_add_child(OBJECT(hub), name, OBJECT(port));
++        usb_realize_and_unref(USB_DEVICE(port), bus, &error_abort);
++        hub->port_dev[n] = port;
++    }
++    hub->vhub->hub = hub;
++}
++
++static void aspeed_vhub_hub_unrealize(USBDevice *udev)
++{
++    AspeedVHubHub *hub = ASPEED_VHUB_HUB(udev);
++    AspeedVHubClass *k = ASPEED_VHUB_GET_CLASS(hub->vhub);
++    USBBus *bus = usb_bus_from_device(udev);
++    int n;
++
++    /* nothing may stay parked for devices that are about to go away */
++    for (n = 0; n < k->num_ports; n++) {
++        aspeed_vhub_port_disable(hub->vhub, n);
++    }
++    aspeed_vhub_abort(hub->vhub, NULL);
++    for (n = 0; n < k->num_ports; n++) {
++        usb_unregister_port(bus, &hub->ports[n]);
++        hub->port_dev[n] = NULL;
++    }
++    hub->vhub->hub = NULL;
++}
++
++static const VMStateDescription vmstate_aspeed_vhub_usbdev = {
++    .name = TYPE_ASPEED_VHUB "-usbdev",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_USB_DEVICE(parent_obj, AspeedVHubHub),
++        VMSTATE_END_OF_LIST(),
++    },
++};
++
++static const Property aspeed_vhub_hub_properties[] = {
++    DEFINE_PROP_LINK("vhub", AspeedVHubHub, vhub, TYPE_ASPEED_VHUB,
++                     AspeedVHubState *),
++};
++
++static void aspeed_vhub_hub_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
++
++    dc->desc = "ASPEED USB virtual hub function";
++    dc->vmsd = &vmstate_aspeed_vhub_usbdev;
++    set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
++    uc->product_desc = "ASPEED vHub";
++    uc->realize = aspeed_vhub_hub_realize;
++    uc->unrealize = aspeed_vhub_hub_unrealize;
++    uc->find_device = aspeed_vhub_hub_find_device;
++    uc->handle_reset = aspeed_vhub_hub_handle_reset;
++    uc->handle_control = aspeed_vhub_hub_handle_control;
++    uc->handle_data = aspeed_vhub_hub_handle_data;
++    uc->cancel_packet = aspeed_vhub_hub_cancel_packet;
++    device_class_set_props(dc, aspeed_vhub_hub_properties);
++}
++
++/* A downstream device: EP0 and the pool endpoints bound to its index */
++
++static int aspeed_vhub_find_epn(AspeedVHubState *s, int n, USBPacket *p)
++{
++    AspeedVHubClass *k = ASPEED_VHUB_GET_CLASS(s);
++    bool out = p->pid == USB_TOKEN_OUT;
++    uint32_t cfg;
++    int i;
++
++    for (i = 0; i < k->num_epns; i++) {
++        cfg = s->epn[i].regs[R_EP_CONFIG];
++        if (FIELD_EX32(cfg, EP_CONFIG, ENABLE) &&
++            FIELD_EX32(cfg, EP_CONFIG, DEV) == n + 1 &&
++            FIELD_EX32(cfg, EP_CONFIG, EP_NUM) == p->ep->nr &&
++            FIELD_EX32(cfg, EP_CONFIG, DIR_OUT) == out) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++static void aspeed_vhub_port_handle_reset(USBDevice *udev)
++{
++    AspeedVHubPort *port = ASPEED_VHUB_PORT(udev);
++
++    aspeed_vhub_abort(port->vhub, udev);
++}
++
++static void aspeed_vhub_port_handle_control(USBDevice *udev, USBPacket *p,
++                                            int request, int value, int index,
++                                            int length, uint8_t *data)
++{
++    AspeedVHubPort *port = ASPEED_VHUB_PORT(udev);
++
++    aspeed_vhub_ep0_setup(port->vhub, port->index + 1, udev, p, request,
++                          value, index, length, data);
++}
++
++static void aspeed_vhub_port_handle_data(USBDevice *udev, USBPacket *p)
++{
++    AspeedVHubPort *port = ASPEED_VHUB_PORT(udev);
++    AspeedVHubState *s = port->vhub;
++    int i = aspeed_vhub_find_epn(s, port->index, p);
++
++    trace_aspeed_vhub_handle_data(port->index, p->ep->nr,
++                                  p->pid == USB_TOKEN_OUT, p->iov.size, i);
++    if (i < 0 || FIELD_EX32(s->epn[i].regs[R_EP_CONFIG], EP_CONFIG, STALL)) {
++        p->status = USB_RET_STALL;
++        return;
++    }
++    if (FIELD_EX32(s->epn[i].regs[R_EP_CONFIG], EP_CONFIG, TYPE) ==
++        EP_TYPE_ISO) {
++        qemu_log_mask(LOG_UNIMP, "%s: isochronous ep %d\n", __func__, i);
++        p->status = USB_RET_STALL;
++        return;
++    }
++    if (!aspeed_vhub_epn_ready(&s->epn[i])) {
++        /*
++         * Park rather than NAK: a NAK makes the host retry slowly, and the
++         * guest's kick completes the packet as soon as data is there.
++         */
++        s->epn[i].pkt = p;
++        p->status = USB_RET_ASYNC;
++        return;
++    }
++    switch (aspeed_vhub_epn_xfer(s, i, p)) {
++    case VHUB_XFER_DONE:
++        p->status = USB_RET_SUCCESS;
++        break;
++    case VHUB_XFER_MORE:
++        s->epn[i].pkt = p;
++        p->status = USB_RET_ASYNC;
++        break;
++    case VHUB_XFER_ERROR:
++        p->status = USB_RET_IOERROR;
++        break;
++    }
++}
++
++static void aspeed_vhub_port_cancel_packet(USBDevice *udev, USBPacket *p)
++{
++    aspeed_vhub_cancel(ASPEED_VHUB_PORT(udev)->vhub, p);
++}
++
++static void aspeed_vhub_port_realize(USBDevice *udev, Error **errp)
++{
++    udev->speed = USB_SPEED_HIGH;
++    udev->speedmask = USB_SPEED_MASK_HIGH;
++}
++
++static const VMStateDescription vmstate_aspeed_vhub_port = {
++    .name = TYPE_ASPEED_VHUB_PORT,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_USB_DEVICE(parent_obj, AspeedVHubPort),
++        VMSTATE_END_OF_LIST(),
++    },
++};
++
++static void aspeed_vhub_port_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
++
++    dc->desc = "ASPEED USB virtual hub downstream device";
++    dc->vmsd = &vmstate_aspeed_vhub_port;
++    /* Reason: created by aspeed.vhub-hub, one per downstream port */
++    dc->user_creatable = false;
++    uc->product_desc = "ASPEED vHub device";
++    uc->realize = aspeed_vhub_port_realize;
++    uc->handle_reset = aspeed_vhub_port_handle_reset;
++    uc->handle_control = aspeed_vhub_port_handle_control;
++    uc->handle_data = aspeed_vhub_port_handle_data;
++    uc->cancel_packet = aspeed_vhub_port_cancel_packet;
++}
++
++static const TypeInfo aspeed_vhub_types[] = {
++    {
++        .name          = TYPE_ASPEED_VHUB,
++        .parent        = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(AspeedVHubState),
++        .class_size    = sizeof(AspeedVHubClass),
++        .class_init    = aspeed_vhub_class_init,
++        .abstract      = true,
++    },
++    {
++        .name          = TYPE_ASPEED_VHUB_AST2600,
++        .parent        = TYPE_ASPEED_VHUB,
++        .class_init    = aspeed_vhub_ast2600_class_init,
++    },
++    {
++        .name          = TYPE_ASPEED_VHUB_HUB,
++        .parent        = TYPE_USB_DEVICE,
++        .instance_size = sizeof(AspeedVHubHub),
++        .class_init    = aspeed_vhub_hub_class_init,
++    },
++    {
++        .name          = TYPE_ASPEED_VHUB_PORT,
++        .parent        = TYPE_USB_DEVICE,
++        .instance_size = sizeof(AspeedVHubPort),
++        .class_init    = aspeed_vhub_port_class_init,
++    },
++};
++
++DEFINE_TYPES(aspeed_vhub_types)
+diff --git a/hw/usb/meson.build b/hw/usb/meson.build
+index d4ba60a..e84c843 100644
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -30,6 +30,7 @@ system_ss.add(when: 'CONFIG_USB_CHIPIDEA', if_true: files('chipidea.c'))
+ system_ss.add(when: 'CONFIG_ASPEED_UDC', if_true: files('aspeed-udc.c'))
+ 
+ system_ss.add(when: 'CONFIG_IMX_USBPHY', if_true: files('imx-usb-phy.c'))
++system_ss.add(when: 'CONFIG_ASPEED_VHUB', if_true: files('aspeed-vhub.c'))
+ system_ss.add(when: 'CONFIG_VT82C686', if_true: files('vt82c686-uhci-pci.c'))
+ system_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal-usb2-ctrl-regs.c'))
+ system_ss.add(when: 'CONFIG_XLNX_USB_SUBSYS', if_true: files('xlnx-usb-subsystem.c'))
+diff --git a/hw/usb/trace-events b/hw/usb/trace-events
+index 56c5fe7..518b9b8 100644
+--- a/hw/usb/trace-events
++++ b/hw/usb/trace-events
+@@ -395,3 +395,18 @@ aspeed_udc_handle_data(int ep_nr, const char *dir, uint32_t iov, int ep_idx) "ep
+ aspeed_udc_ep_data_in(unsigned ep, uint32_t rptr, uint32_t wptr, uint32_t iov) "ep %u, rptr %u, wptr %u, iov %u"
+ aspeed_udc_ep_data_out(unsigned ep, uint32_t wptr, uint32_t avail, uint32_t iov) "ep %u, wptr %u, avail %u, iov %u"
+ aspeed_udc_ep_ack(unsigned ep) "ep %u"
++
++# aspeed-vhub.c
++aspeed_vhub_read(uint64_t offset, uint32_t val) "offset 0x%" PRIx64 " val 0x%08x"
++aspeed_vhub_write(uint64_t offset, uint32_t val) "offset 0x%" PRIx64 " val 0x%08x"
++aspeed_vhub_irq(uint32_t isr, uint32_t ier, int level) "isr 0x%08x ier 0x%08x level %d"
++aspeed_vhub_pullup(int on, int attached) "on %d attached %d"
++aspeed_vhub_bus_reset(void) ""
++aspeed_vhub_port(int port, int enabled) "device %d enabled %d"
++aspeed_vhub_ep0_setup(int engine, uint8_t type, uint8_t req, int value, int index, int length) "ep0 %d type 0x%02x req 0x%02x value 0x%04x index 0x%04x length %d"
++aspeed_vhub_ep0_ctrl(int engine, uint32_t val, int dir_in, uint32_t offset) "ep0 %d ctrl 0x%08x dir_in %d offset %u"
++aspeed_vhub_ep0_complete(int engine, int status, int len) "ep0 %d status %d len %d"
++aspeed_vhub_handle_data(int dev, int ep, int out, size_t size, int epn) "device %d ep %d out %d size %zu pool ep %d"
++aspeed_vhub_epn_in(int epn, uint32_t rptr, uint32_t wptr, size_t size) "pool ep %d rptr %u wptr %u size %zu"
++aspeed_vhub_epn_out(int epn, uint32_t buf, size_t size) "pool ep %d buffer %u size %zu"
++aspeed_vhub_epn_ack(int epn) "pool ep %d"
+diff --git a/include/hw/arm/aspeed_soc.h b/include/hw/arm/aspeed_soc.h
+index 834a010..13143da 100644
+--- a/include/hw/arm/aspeed_soc.h
++++ b/include/hw/arm/aspeed_soc.h
+@@ -37,6 +37,7 @@
+ #include "hw/sd/aspeed_sdhci.h"
+ #include "hw/usb/hcd-ehci.h"
+ #include "hw/usb/aspeed-udc.h"
++#include "hw/usb/aspeed-vhub.h"
+ #include "hw/core/or-irq.h"
+ #include "qom/object.h"
+ #include "hw/misc/aspeed_lpc.h"
+@@ -142,6 +143,8 @@ struct Aspeed2600SoCState {
+     ARMCPU cpu[ASPEED_CPUS_NUM]; /* XXX belong to a7mpcore */
+     AspeedUDCState udc;
+     OrIRQState ehci2_udc_orgate;
++    AspeedVHubState vhub;
++    OrIRQState ehci1_vhub_orgate;
+ };
+ 
+ #define TYPE_ASPEED2600_SOC "aspeed2600-soc"
+@@ -302,6 +305,7 @@ enum {
+     ASPEED_DEV_PRIC0,
+     ASPEED_DEV_PRIC1,
+     ASPEED_DEV_OTP,
++    ASPEED_DEV_VHUB,
+ };
+ 
+ const char *aspeed_soc_cpu_type(const char * const *valid_cpu_types);
+diff --git a/include/hw/usb/aspeed-vhub.h b/include/hw/usb/aspeed-vhub.h
+new file mode 100644
+index 0000000..91b47d8
+--- /dev/null
++++ b/include/hw/usb/aspeed-vhub.h
+@@ -0,0 +1,95 @@
++/*
++ * ASPEED USB 2.0 virtual hub (vHub)
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_USB_ASPEED_VHUB_H
++#define HW_USB_ASPEED_VHUB_H
++
++#include "hw/core/sysbus.h"
++#include "hw/usb/usb.h"
++#include "qom/object.h"
++
++#define TYPE_ASPEED_VHUB "aspeed.vhub"
++#define TYPE_ASPEED_VHUB_AST2600 TYPE_ASPEED_VHUB "-ast2600"
++OBJECT_DECLARE_TYPE(AspeedVHubState, AspeedVHubClass, ASPEED_VHUB)
++
++/* The hub function, presented on a host controller's bus */
++#define TYPE_ASPEED_VHUB_HUB "aspeed.vhub-hub"
++OBJECT_DECLARE_SIMPLE_TYPE(AspeedVHubHub, ASPEED_VHUB_HUB)
++
++/* One downstream device, created by the hub on each of its ports */
++#define TYPE_ASPEED_VHUB_PORT "aspeed.vhub-port"
++OBJECT_DECLARE_SIMPLE_TYPE(AspeedVHubPort, ASPEED_VHUB_PORT)
++
++#define ASPEED_VHUB_MAX_PORTS   7
++#define ASPEED_VHUB_MAX_EPNS    21
++
++/* Global block 0x000 - 0x0ff, including the SETUP buffers from 0x80 */
++#define ASPEED_VHUB_NR_REGS     (0x100 >> 2)
++#define ASPEED_VHUB_DEV_BASE    0x100
++#define ASPEED_VHUB_EPN_BASE    0x200
++#define ASPEED_VHUB_BANK_SIZE   0x10
++#define ASPEED_VHUB_BANK_REGS   (ASPEED_VHUB_BANK_SIZE >> 2)
++
++/* EP0 engine 0 is the hub's, engine n + 1 is downstream device n's */
++typedef struct AspeedVHubEp0 {
++    USBPacket *packet;
++    uint8_t *data;
++    uint32_t setup_len;
++    uint32_t offset;
++    bool dir_in;
++} AspeedVHubEp0;
++
++typedef struct AspeedVHubEpn {
++    uint32_t regs[ASPEED_VHUB_BANK_REGS];
++    /* host packet parked until the guest queues (IN) or arms (OUT) data */
++    USBPacket *pkt;
++    /* bytes of the current IN descriptor already served */
++    uint32_t desc_off;
++} AspeedVHubEpn;
++
++struct AspeedVHubPort {
++    USBDevice parent_obj;
++    AspeedVHubState *vhub;
++    uint32_t index;
++};
++
++struct AspeedVHubHub {
++    USBDevice parent_obj;
++    AspeedVHubState *vhub;
++    USBPort ports[ASPEED_VHUB_MAX_PORTS];
++    AspeedVHubPort *port_dev[ASPEED_VHUB_MAX_PORTS];
++};
++
++struct AspeedVHubState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mmio;
++    MemoryRegion *dram_mr;
++    AddressSpace dram_as;
++    qemu_irq irq;
++
++    uint32_t regs[ASPEED_VHUB_NR_REGS];
++    uint32_t dev_regs[ASPEED_VHUB_MAX_PORTS][ASPEED_VHUB_BANK_REGS];
++    AspeedVHubEpn epn[ASPEED_VHUB_MAX_EPNS];
++    AspeedVHubEp0 ep0[1 + ASPEED_VHUB_MAX_PORTS];
++    /*
++     * A downstream device answers host tokens only between the guest
++     * enabling its port and the next disable or bus reset.
++     */
++    bool port_live[ASPEED_VHUB_MAX_PORTS];
++
++    AspeedVHubHub *hub;
++};
++
++struct AspeedVHubClass {
++    SysBusDeviceClass parent_class;
++
++    uint32_t num_ports;
++    uint32_t num_epns;
++    uint64_t mmio_size;
++};
++
++#endif /* HW_USB_ASPEED_VHUB_H */
+diff --git a/tests/qtest/aspeed-vhub-test.c b/tests/qtest/aspeed-vhub-test.c
+new file mode 100644
+index 0000000..c585995
+--- /dev/null
++++ b/tests/qtest/aspeed-vhub-test.c
+@@ -0,0 +1,1107 @@
++/*
++ * QTest testcase for the ASPEED USB virtual hub
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * The test plays both sides of the link on one machine: the host, through
++ * a minimal EHCI async-schedule driver on EHCI1, and the guest's vhub
++ * driver, through the vhub registers. Every host transfer is started, then
++ * answered over MMIO while its qTD is still active, then waited for.
++ */
++
++#include "qemu/osdep.h"
++#include "qobject/qdict.h"
++#include "libqtest.h"
++#include "hw/usb/ehci-regs.h"
++
++#define VHUB                    0x1E6A0000
++#define VHUB_CTRL               (VHUB + 0x00)
++#define VHUB_CONF               (VHUB + 0x04)
++#define VHUB_IER                (VHUB + 0x08)
++#define VHUB_ISR                (VHUB + 0x0c)
++#define VHUB_EP_ACK_IER         (VHUB + 0x10)
++#define VHUB_EP_ACK_ISR         (VHUB + 0x18)
++#define VHUB_SW_RESET           (VHUB + 0x20)
++#define VHUB_USBSTS             (VHUB + 0x24)
++#define VHUB_EP1_CTRL           (VHUB + 0x38)
++#define VHUB_EP1_STS_CHG        (VHUB + 0x3c)
++#define VHUB_SETUP(e)           (VHUB + 0x80 + 8 * (e))
++#define VHUB_DEV(n)             (VHUB + 0x100 + 0x10 * (n))
++#define VHUB_EPN(i)             (VHUB + 0x200 + 0x10 * (i))
++
++#define CTRL_UPSTREAM_CONNECT   (1 << 0)
++#define ISR_EP0_SETUP           (1 << 0)
++#define ISR_EP0_OUT_ACK         (1 << 1)
++#define ISR_EP0_IN_ACK          (1 << 3)
++#define ISR_BUS_RESET           (1 << 6)
++#define ISR_DEVICE(n)           (1 << (9 + (n)))
++#define ISR_EP_POOL_ACK         (1 << 16)
++#define USBSTS_HISPEED          (1 << 27)
++#define EP0_STALL               (1 << 0)
++#define EP0_TX_RDY              (1 << 1)
++#define EP0_RX_RDY              (1 << 2)
++#define EP0_TX_LEN(n)           ((n) << 8)
++#define EP0_RX_LEN(v)           (((v) >> 16) & 0x7f)
++#define EP1_ENABLE              (1 << 0)
++#define EP1_STALL               (1 << 1)
++
++#define DEV_EN_ENABLE_PORT      (1 << 0)
++#define DEV_EN_SETUP_IRQ        (1 << 2)
++#define DEV_EN_EP0_IRQS         (DEV_EN_SETUP_IRQ | (1 << 3) | (1 << 5))
++#define DEV_ISR                 0x4
++#define DEV_EP0_CTRL            0x8
++#define DEV_EP0_DATA            0xc
++
++#define EPN_CONFIG              0x0
++#define EPN_DMA_CTRL            0x4
++#define EPN_DESC_BASE           0x8
++#define EPN_DESC_STATUS         0xc
++#define EPN_CFG(dev, ep, out, type, mps) (1 | ((dev) + 1) << 1 | (out) << 4 | \
++                                          (type) << 5 | (ep) << 8 | \
++                                          (mps) << 16)
++#define EPN_CFG_STALL           (1 << 12)
++#define EPN_BULK                1
++#define EPN_INT                 2
++#define EPN_DMA_DESC_MODE       (1 << 0)
++#define EPN_DMA_SINGLE_STAGE    (1 << 1)
++#define EPN_DMA_CTRL_RESET      (1 << 2)
++#define EPN_DMA_IN_LONG         (1 << 3)
++#define EPN_PROC_STS(v)         (((v) >> 4) & 0xf)
++#define EPN_RPTR(v)             (((v) >> 8) & 0xff)
++#define EPN_TX_SIZE(v)          (((v) >> 16) & 0x7ff)
++#define EPN_SET_TX_SIZE(n)      ((n) << 16)
++#define DESC1_INTR              (1u << 31)
++
++/* AST2600 EHCI1: platform-ehci, no companion, sharing the vhub's IRQ */
++#define EHCI1_OPREGS            (0x1E6A1000 + 0x20)
++#define EHCI1_PORTSC0           (EHCI1_OPREGS + 0x44)
++#define ORGATE                  "/machine/soc/ehci1-vhub-orgate"
++
++#define DRAM                    0x80000000
++#define QH_ADDR                 (DRAM + 0x1000)
++#define SETUP_ADDR              (DRAM + 0x1100)
++#define TD_ADDR(n)              (DRAM + 0x1200 + (n) * 0x20)
++#define DATA_ADDR               (DRAM + 0x2000)
++#define DATA_MAX                4096
++#define EP0_BUF(e)              (DRAM + 0x8000 + 64 * (e))
++#define RING(i)                 (DRAM + 0x10000 + 0x800 * (i))
++#define BUF(i)                  (DRAM + 0x20000 + 0x1000 * (i))
++
++#define NLPTR_T                 1
++#define NLPTR_QH                (1 << 1)
++#define QH_EPCHAR(addr, ep, mps) (((mps) << 16) | (1 << 15) | (1 << 14) | \
++                                  (2 << 12) | ((ep) << 8) | (addr))
++#define QTD_PID_OUT             (0 << 8)
++#define QTD_PID_IN              (1 << 8)
++#define QTD_PID_SETUP           (2 << 8)
++#define QTD_ACTIVE              (1 << 7)
++#define QTD_HALTED              (1 << 6)
++#define QTD_XACTERR             (1 << 3)
++#define QTD_CERR3               (3 << 10)
++#define QTD_TOGGLE              (1u << 31)
++#define QTD_BYTES(t)            (((t) >> 16) & 0x7fff)
++
++#define POLL_FRAMES             100
++
++/* The hub sits on EHCI1 port 1; the guest enables downstream device 2 */
++#define HUB_ADDR                1
++#define DEV                     2
++
++static QTestState *start(bool with_hub)
++{
++    QTestState *qts;
++
++    qts = qtest_initf("-machine ast2600-evb%s", with_hub ?
++                      " -device aspeed.vhub-hub,vhub=/machine/soc/vhub,"
++                      "bus=usb-bus.0" : "");
++    qtest_irq_intercept_in(qts, ORGATE);
++    return qts;
++}
++
++static bool vhub_irq(QTestState *qts)
++{
++    return qtest_get_irq(qts, 1);
++}
++
++static bool port_connected(QTestState *qts)
++{
++    return qtest_readl(qts, EHCI1_PORTSC0) & PORTSC_CONNECT;
++}
++
++static void port_reset(QTestState *qts)
++{
++    qtest_writel(qts, EHCI1_PORTSC0, PORTSC_PPOWER | PORTSC_PRESET);
++    qtest_writel(qts, EHCI1_PORTSC0, PORTSC_PPOWER);
++    g_assert_true(qtest_readl(qts, EHCI1_PORTSC0) & PORTSC_PED);
++}
++
++/* Engine 0 is the hub's EP0, engine n + 1 is device n's */
++static uint32_t ep0_isr(int e)
++{
++    return e ? VHUB_DEV(e - 1) + DEV_ISR : VHUB_ISR;
++}
++
++static uint32_t ep0_ctrl(int e)
++{
++    return e ? VHUB_DEV(e - 1) + DEV_EP0_CTRL : VHUB + 0x30;
++}
++
++/* What the vhub driver does at probe, plus enabling the hub's pull-up */
++static void guest_init(QTestState *qts)
++{
++    int e;
++
++    qtest_writel(qts, VHUB + 0x34, EP0_BUF(0));
++    for (e = 1; e <= 7; e++) {
++        qtest_writel(qts, VHUB_DEV(e - 1) + DEV_EP0_DATA, EP0_BUF(e));
++    }
++    qtest_writel(qts, VHUB_EP1_CTRL, EP1_ENABLE);
++    qtest_writel(qts, VHUB_IER, ISR_EP0_SETUP | ISR_EP0_OUT_ACK |
++                 ISR_EP0_IN_ACK | ISR_BUS_RESET | ISR_EP_POOL_ACK);
++    qtest_writel(qts, VHUB_CTRL, CTRL_UPSTREAM_CONNECT);
++}
++
++static void qtd(QTestState *qts, int n, bool last, uint32_t token,
++                uint32_t len, uint32_t buf)
++{
++    uint32_t at = TD_ADDR(n);
++
++    qtest_writel(qts, at + 0x00, last ? NLPTR_T : TD_ADDR(n + 1));
++    qtest_writel(qts, at + 0x04, NLPTR_T);
++    qtest_writel(qts, at + 0x08, token | (len << 16) | QTD_CERR3 | QTD_ACTIVE);
++    qtest_writel(qts, at + 0x0c, buf);
++}
++
++static uint32_t qtd_token(QTestState *qts, int n)
++{
++    return qtest_readl(qts, TD_ADDR(n) + 0x08);
++}
++
++/* Runs the qTD chain at TD_ADDR(0) on one QH in the async schedule */
++static void ehci_start(QTestState *qts, uint32_t epchar)
++{
++    qtest_writel(qts, QH_ADDR + 0x00, QH_ADDR | NLPTR_QH);
++    qtest_writel(qts, QH_ADDR + 0x04, epchar);
++    qtest_writel(qts, QH_ADDR + 0x08, 1u << 30);
++    qtest_writel(qts, QH_ADDR + 0x0c, 0);
++    qtest_writel(qts, QH_ADDR + 0x10, TD_ADDR(0));
++    qtest_writel(qts, QH_ADDR + 0x14, NLPTR_T);
++    qtest_writel(qts, QH_ADDR + 0x18, 0);
++    qtest_writel(qts, EHCI1_OPREGS + ASYNCLISTADDR, QH_ADDR);
++    qtest_writel(qts, EHCI1_OPREGS + USBCMD, USBCMD_RUNSTOP | USBCMD_ASE);
++}
++
++static void ehci_stop(QTestState *qts)
++{
++    qtest_writel(qts, EHCI1_OPREGS + USBCMD, 0);
++    qtest_clock_step(qts, 1000 * 1000);
++}
++
++/* Steps frames until qTD @n retires; false if it is still active */
++static bool ehci_wait(QTestState *qts, int n)
++{
++    int i;
++
++    for (i = 0; i < POLL_FRAMES; i++) {
++        if (!(qtd_token(qts, n) & QTD_ACTIVE)) {
++            return true;
++        }
++        qtest_clock_step(qts, 1000 * 1000);
++    }
++    return false;
++}
++
++/* Steps frames until any of @mask is set at @reg; false if none is */
++static bool vhub_wait(QTestState *qts, uint32_t reg, uint32_t mask)
++{
++    int i;
++
++    for (i = 0; i < POLL_FRAMES; i++) {
++        if (qtest_readl(qts, reg) & mask) {
++            return true;
++        }
++        qtest_clock_step(qts, 1000 * 1000);
++    }
++    return false;
++}
++
++/* The guest takes the SETUP on engine @e and checks it is @req */
++static void guest_take_setup(QTestState *qts, int e, const uint8_t req[8])
++{
++    uint8_t got[8];
++
++    g_assert_true(vhub_wait(qts, ep0_isr(e), ISR_EP0_SETUP));
++    qtest_memread(qts, VHUB_SETUP(e), got, 8);
++    g_assert_cmpmem(got, 8, req, 8);
++    qtest_writel(qts, ep0_isr(e), ISR_EP0_SETUP);
++}
++
++static void guest_ack(QTestState *qts, int e, uint32_t bit)
++{
++    g_assert_cmphex(qtest_readl(qts, ep0_isr(e)) & bit, ==, bit);
++    qtest_writel(qts, ep0_isr(e), bit);
++}
++
++/* The guest answers an IN request in 64-byte packets, as the driver does */
++static void guest_send(QTestState *qts, int e, const uint8_t *buf, int len)
++{
++    int off = 0, n;
++
++    do {
++        n = MIN(len - off, 64);
++        qtest_memwrite(qts, EP0_BUF(e), buf + off, n);
++        qtest_writel(qts, ep0_ctrl(e), EP0_TX_LEN(n));
++        qtest_writel(qts, ep0_ctrl(e), EP0_TX_LEN(n) | EP0_TX_RDY);
++        guest_ack(qts, e, ISR_EP0_IN_ACK);
++        off += n;
++    } while (n == 64);
++    qtest_writel(qts, ep0_ctrl(e), EP0_RX_RDY);
++    guest_ack(qts, e, ISR_EP0_OUT_ACK);
++}
++
++/* Host side of a control IN request; the qTDs are left active */
++static void host_control_in(QTestState *qts, uint8_t addr,
++                            const uint8_t req[8])
++{
++    uint16_t len = req[6] | req[7] << 8;
++
++    qtest_memwrite(qts, SETUP_ADDR, req, 8);
++    qtd(qts, 0, false, QTD_PID_SETUP, 8, SETUP_ADDR);
++    qtd(qts, 1, false, QTD_TOGGLE | QTD_PID_IN, len, DATA_ADDR);
++    qtd(qts, 2, true, QTD_TOGGLE | QTD_PID_OUT, 0, 0);
++    ehci_start(qts, QH_EPCHAR(addr, 0, 64));
++}
++
++/* Returns the IN length the host received */
++static int host_finish_in(QTestState *qts, uint8_t *in)
++{
++    uint16_t want = qtest_readw(qts, SETUP_ADDR + 6);
++    uint32_t token;
++    int len;
++
++    g_assert_true(ehci_wait(qts, 2));
++    g_assert_false(qtd_token(qts, 2) & QTD_HALTED);
++    token = qtd_token(qts, 1);
++    g_assert_false(token & QTD_HALTED);
++    len = want - QTD_BYTES(token);
++    qtest_memread(qts, DATA_ADDR, in, len);
++    ehci_stop(qts);
++    return len;
++}
++
++static int control_in(QTestState *qts, uint8_t addr, int e,
++                      const uint8_t req[8], const uint8_t *reply, int rlen,
++                      uint8_t *in)
++{
++    host_control_in(qts, addr, req);
++    guest_take_setup(qts, e, req);
++    guest_send(qts, e, reply, rlen);
++    return host_finish_in(qts, in);
++}
++
++/* A request with no data stage, which the guest completes */
++static void control_nodata(QTestState *qts, uint8_t addr, int e,
++                           const uint8_t req[8])
++{
++    qtest_memwrite(qts, SETUP_ADDR, req, 8);
++    qtd(qts, 0, false, QTD_PID_SETUP, 8, SETUP_ADDR);
++    qtd(qts, 1, true, QTD_TOGGLE | QTD_PID_IN, 0, 0);
++    ehci_start(qts, QH_EPCHAR(addr, 0, 64));
++    guest_take_setup(qts, e, req);
++    qtest_writel(qts, ep0_ctrl(e), EP0_TX_RDY);
++    guest_ack(qts, e, ISR_EP0_IN_ACK);
++    g_assert_true(ehci_wait(qts, 1));
++    g_assert_false(qtd_token(qts, 1) & QTD_HALTED);
++    ehci_stop(qts);
++}
++
++/* Nothing answers @addr: QEMU's EHCI leaves the qTD active */
++static void control_unanswered(QTestState *qts, uint8_t addr)
++{
++    const uint8_t req[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
++
++    qtest_memwrite(qts, SETUP_ADDR, req, 8);
++    qtd(qts, 0, true, QTD_PID_SETUP, 8, SETUP_ADDR);
++    ehci_start(qts, QH_EPCHAR(addr, 0, 64));
++    g_assert_false(ehci_wait(qts, 0));
++    ehci_stop(qts);
++}
++
++/* Enumerates the hub: reset, SET_ADDRESS(HUB_ADDR) */
++static void hub_up(QTestState *qts)
++{
++    const uint8_t set_addr[8] = { 0x00, 5, HUB_ADDR, 0, 0, 0, 0, 0 };
++
++    guest_init(qts);
++    port_reset(qts);
++    qtest_writel(qts, VHUB_ISR, ISR_BUS_RESET);
++    control_nodata(qts, 0, 0, set_addr);
++}
++
++/* The guest's answer to a port reset on port DEV + 1 */
++static void dev_up(QTestState *qts, uint32_t irqs)
++{
++    qtest_writel(qts, VHUB_DEV(DEV), DEV_EN_ENABLE_PORT | irqs);
++    qtest_writel(qts, VHUB_IER, qtest_readl(qts, VHUB_IER) |
++                 ISR_DEVICE(DEV));
++}
++
++static void test_pullup(void)
++{
++    QTestState *qts = start(true);
++    g_autofree char *info = NULL;
++
++    g_assert_false(port_connected(qts));
++    guest_init(qts);
++    g_assert_true(port_connected(qts));
++    info = qtest_hmp(qts, "info usb");
++    g_assert(strstr(info, "ASPEED vHub"));
++    g_assert(strstr(info, "Speed 480 Mb/s"));
++
++    qtest_writel(qts, VHUB_CTRL, 0);
++    g_assert_false(port_connected(qts));
++
++    qtest_quit(qts);
++}
++
++static void test_pullup_without_hub(void)
++{
++    QTestState *qts = start(false);
++
++    guest_init(qts);
++    g_assert_false(port_connected(qts));
++    g_assert_cmphex(qtest_readl(qts, VHUB_CTRL), ==, CTRL_UPSTREAM_CONNECT);
++
++    qtest_quit(qts);
++}
++
++static void test_bus_reset(void)
++{
++    QTestState *qts = start(true);
++
++    guest_init(qts);
++    qtest_writel(qts, VHUB_IER, 0);
++    g_assert_cmphex(qtest_readl(qts, VHUB_ISR), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, VHUB_USBSTS), ==, 0);
++
++    port_reset(qts);
++    g_assert_cmphex(qtest_readl(qts, VHUB_ISR), ==, ISR_BUS_RESET);
++    g_assert_cmphex(qtest_readl(qts, VHUB_USBSTS), ==, USBSTS_HISPEED);
++    g_assert_false(vhub_irq(qts));
++    qtest_writel(qts, VHUB_IER, ISR_BUS_RESET);
++    g_assert_true(vhub_irq(qts));
++
++    /* write-1-to-clear: other bits and zero leave it set */
++    qtest_writel(qts, VHUB_ISR, 0);
++    qtest_writel(qts, VHUB_ISR, ~ISR_BUS_RESET);
++    g_assert_cmphex(qtest_readl(qts, VHUB_ISR), ==, ISR_BUS_RESET);
++    g_assert_true(vhub_irq(qts));
++    qtest_writel(qts, VHUB_ISR, ISR_BUS_RESET);
++    g_assert_cmphex(qtest_readl(qts, VHUB_ISR), ==, 0);
++    g_assert_false(vhub_irq(qts));
++
++    qtest_quit(qts);
++}
++
++static void test_hub_descriptor(void)
++{
++    const uint8_t get_dev[8] = { 0x80, 6, 0, 1, 0, 0, 64, 0 };
++    const uint8_t get_cfg[8] = { 0x80, 6, 0, 2, 0, 0, 0xff, 0 };
++    QTestState *qts = start(true);
++    uint8_t reply[100], in[DATA_MAX];
++    int i;
++
++    for (i = 0; i < sizeof(reply); i++) {
++        reply[i] = 0x40 + i;
++    }
++    guest_init(qts);
++    port_reset(qts);
++
++    /* shorter than wLength: the short packet ends it */
++    g_assert_cmpint(control_in(qts, 0, 0, get_dev, reply, 18, in), ==, 18);
++    g_assert_cmpmem(in, 18, reply, 18);
++
++    /* several packets, the last one short */
++    g_assert_cmpint(control_in(qts, 0, 0, get_cfg, reply, 100, in), ==, 100);
++    g_assert_cmpmem(in, 100, reply, 100);
++
++    /* exactly wLength: done without a short packet */
++    g_assert_cmpint(control_in(qts, 0, 0, get_dev, reply, 64, in), ==, 64);
++    g_assert_cmpmem(in, 64, reply, 64);
++
++    qtest_quit(qts);
++}
++
++static void test_set_address(void)
++{
++    const uint8_t get_dev[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
++    QTestState *qts = start(true);
++    uint8_t reply[18] = { 18, 1 }, in[DATA_MAX];
++
++    hub_up(qts);
++    /* the old address no longer reaches the hub, and the guest sees nothing */
++    control_unanswered(qts, 0);
++    g_assert_cmphex(qtest_readl(qts, VHUB_ISR) & ISR_EP0_SETUP, ==, 0);
++
++    g_assert_cmpint(control_in(qts, HUB_ADDR, 0, get_dev, reply, 18, in), ==,
++                    18);
++    g_assert_cmpmem(in, 18, reply, 18);
++
++    qtest_quit(qts);
++}
++
++static void test_hub_stall(void)
++{
++    const uint8_t bad[8] = { 0xc0, 0x55, 0, 0, 0, 0, 8, 0 };
++    const uint8_t get_dev[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
++    QTestState *qts = start(true);
++    uint8_t reply[18] = { 18, 1 }, in[DATA_MAX];
++
++    guest_init(qts);
++    port_reset(qts);
++
++    host_control_in(qts, 0, bad);
++    guest_take_setup(qts, 0, bad);
++    qtest_writel(qts, ep0_ctrl(0), EP0_STALL);
++    /* QEMU's USB core fails the stage that is waiting, here the SETUP */
++    g_assert_true(ehci_wait(qts, 0));
++    g_assert_cmphex(qtd_token(qts, 0) & (QTD_HALTED | QTD_XACTERR), ==,
++                    QTD_HALTED);
++    ehci_stop(qts);
++
++    /* the next SETUP clears the stall */
++    host_control_in(qts, 0, get_dev);
++    guest_take_setup(qts, 0, get_dev);
++    g_assert_cmphex(qtest_readl(qts, ep0_ctrl(0)) & EP0_STALL, ==, 0);
++    guest_send(qts, 0, reply, 18);
++    g_assert_cmpint(host_finish_in(qts, in), ==, 18);
++
++    qtest_quit(qts);
++}
++
++static void host_ep1_in(QTestState *qts)
++{
++    qtd(qts, 0, true, QTD_PID_IN, 1, DATA_ADDR);
++    ehci_start(qts, QH_EPCHAR(HUB_ADDR, 1, 1));
++}
++
++static void test_hub_status_change(void)
++{
++    QTestState *qts = start(true);
++    uint8_t in;
++
++    hub_up(qts);
++
++    /* no change: the poll is NAKed and stays active */
++    host_ep1_in(qts);
++    g_assert_false(ehci_wait(qts, 0));
++    qtest_writel(qts, VHUB_EP1_STS_CHG, 1 << (DEV + 1));
++    g_assert_true(ehci_wait(qts, 0));
++    g_assert_false(qtd_token(qts, 0) & QTD_HALTED);
++    g_assert_cmpint(QTD_BYTES(qtd_token(qts, 0)), ==, 0);
++    in = qtest_readb(qts, DATA_ADDR);
++    g_assert_cmphex(in, ==, 1 << (DEV + 1));
++    ehci_stop(qts);
++
++    /* a disabled endpoint NAKs even with a change pending */
++    qtest_writel(qts, VHUB_EP1_CTRL, 0);
++    host_ep1_in(qts);
++    g_assert_false(ehci_wait(qts, 0));
++    ehci_stop(qts);
++
++    qtest_writel(qts, VHUB_EP1_CTRL, EP1_ENABLE | EP1_STALL);
++    host_ep1_in(qts);
++    g_assert_true(ehci_wait(qts, 0));
++    g_assert_true(qtd_token(qts, 0) & QTD_HALTED);
++    ehci_stop(qts);
++
++    qtest_quit(qts);
++}
++
++static void test_port_enable(void)
++{
++    const uint8_t get_dev[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
++    QTestState *qts = start(true);
++    uint8_t reply[18] = { 18, 1, 0, 2 }, in[DATA_MAX];
++
++    hub_up(qts);
++    control_unanswered(qts, 0);
++
++    /* enabled, with the device's SETUP interrupt masked */
++    dev_up(qts, 0);
++    host_control_in(qts, 0, get_dev);
++    g_assert_true(vhub_wait(qts, ep0_isr(DEV + 1), ISR_EP0_SETUP));
++    g_assert_cmphex(qtest_readl(qts, VHUB_ISR) & ISR_DEVICE(DEV), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, ep0_isr(0)) & ISR_EP0_SETUP, ==, 0);
++    g_assert_false(vhub_irq(qts));
++    qtest_writel(qts, ep0_isr(DEV + 1), 0);
++    qtest_writel(qts, ep0_isr(DEV + 1), ISR_EP0_IN_ACK);
++    g_assert_cmphex(qtest_readl(qts, ep0_isr(DEV + 1)), ==, ISR_EP0_SETUP);
++
++    /* the enable rolls the device's status up into the hub's */
++    qtest_writel(qts, VHUB_DEV(DEV), DEV_EN_ENABLE_PORT | DEV_EN_EP0_IRQS);
++    g_assert_cmphex(qtest_readl(qts, VHUB_ISR) & ISR_DEVICE(DEV), ==,
++                    ISR_DEVICE(DEV));
++    g_assert_true(vhub_irq(qts));
++    guest_take_setup(qts, DEV + 1, get_dev);
++    g_assert_cmphex(qtest_readl(qts, VHUB_ISR) & ISR_DEVICE(DEV), ==, 0);
++    g_assert_false(vhub_irq(qts));
++    guest_send(qts, DEV + 1, reply, 18);
++    g_assert_cmpint(host_finish_in(qts, in), ==, 18);
++    g_assert_cmpmem(in, 18, reply, 18);
++
++    /* disabled again: the address is gone */
++    qtest_writel(qts, VHUB_DEV(DEV), 0);
++    control_unanswered(qts, 0);
++    g_assert_cmphex(qtest_readl(qts, ep0_isr(DEV + 1)), ==, 0);
++
++    qtest_quit(qts);
++}
++
++static void test_bus_reset_drops_devices(void)
++{
++    const uint8_t set_addr[8] = { 0x00, 5, HUB_ADDR, 0, 0, 0, 0, 0 };
++    QTestState *qts = start(true);
++
++    hub_up(qts);
++    dev_up(qts, DEV_EN_EP0_IRQS);
++    port_reset(qts);
++    qtest_writel(qts, VHUB_ISR, ISR_BUS_RESET);
++    control_nodata(qts, 0, 0, set_addr);
++    /* the guest keeps ENABLE_PORT set, but the device is gone from 0 */
++    g_assert_true(qtest_readl(qts, VHUB_DEV(DEV)) & DEV_EN_ENABLE_PORT);
++    control_unanswered(qts, 0);
++    g_assert_cmphex(qtest_readl(qts, ep0_isr(DEV + 1)), ==, 0);
++
++    qtest_quit(qts);
++}
++
++static void test_ep0_out(void)
++{
++    const uint8_t req[8] = { 0x41, 0x22, 0, 0, 0, 0, 10, 0 };
++    uint8_t data[20], got[64];
++    QTestState *qts = start(true);
++    uint32_t ctrl;
++    int i;
++
++    for (i = 0; i < sizeof(data); i++) {
++        data[i] = 0xa0 + i;
++    }
++    hub_up(qts);
++    dev_up(qts, DEV_EN_EP0_IRQS);
++
++    /* the host sends more than wLength; the device gets wLength */
++    qtest_memwrite(qts, SETUP_ADDR, req, 8);
++    qtest_memwrite(qts, DATA_ADDR, data, sizeof(data));
++    qtest_memset(qts, EP0_BUF(DEV + 1), 0, 64);
++    qtd(qts, 0, false, QTD_PID_SETUP, 8, SETUP_ADDR);
++    qtd(qts, 1, false, QTD_TOGGLE | QTD_PID_OUT, sizeof(data), DATA_ADDR);
++    qtd(qts, 2, true, QTD_TOGGLE | QTD_PID_IN, 0, 0);
++    ehci_start(qts, QH_EPCHAR(0, 0, 64));
++    guest_take_setup(qts, DEV + 1, req);
++
++    qtest_writel(qts, ep0_ctrl(DEV + 1), EP0_RX_RDY);
++    guest_ack(qts, DEV + 1, ISR_EP0_OUT_ACK);
++    ctrl = qtest_readl(qts, ep0_ctrl(DEV + 1));
++    g_assert_cmpint(EP0_RX_LEN(ctrl), ==, 10);
++    qtest_memread(qts, EP0_BUF(DEV + 1), got, sizeof(got));
++    g_assert_cmpmem(got, 10, data, 10);
++    g_assert_cmpint(got[10], ==, 0);
++    /* the status stage waits for the guest */
++    g_assert_false(ehci_wait(qts, 2));
++
++    qtest_writel(qts, ep0_ctrl(DEV + 1), EP0_TX_RDY);
++    guest_ack(qts, DEV + 1, ISR_EP0_IN_ACK);
++    g_assert_true(ehci_wait(qts, 2));
++    g_assert_false(qtd_token(qts, 2) & QTD_HALTED);
++    ehci_stop(qts);
++
++    qtest_quit(qts);
++}
++
++/* Pool endpoint @i as the driver enables it */
++static void epn_enable(QTestState *qts, int i, uint32_t cfg, bool in)
++{
++    uint32_t dma = in ? EPN_DMA_DESC_MODE | EPN_DMA_IN_LONG :
++                        EPN_DMA_SINGLE_STAGE;
++
++    qtest_writel(qts, VHUB_EPN(i) + EPN_CONFIG, 0);
++    qtest_writel(qts, VHUB_EPN(i) + EPN_DMA_CTRL, EPN_DMA_CTRL_RESET);
++    qtest_writel(qts, VHUB_EPN(i) + EPN_CONFIG, cfg);
++    if (in) {
++        qtest_writel(qts, VHUB_EPN(i) + EPN_DESC_STATUS, 0);
++        qtest_writel(qts, VHUB_EPN(i) + EPN_DESC_BASE, RING(i));
++    }
++    qtest_writel(qts, VHUB_EPN(i) + EPN_DMA_CTRL, dma | EPN_DMA_CTRL_RESET);
++    qtest_writel(qts, VHUB_EPN(i) + EPN_DMA_CTRL, dma);
++    if (!in) {
++        qtest_writel(qts, VHUB_EPN(i) + EPN_DESC_STATUS, 0);
++    }
++    qtest_writel(qts, VHUB_EP_ACK_ISR, 1 << i);
++    qtest_writel(qts, VHUB_EP_ACK_IER,
++                 qtest_readl(qts, VHUB_EP_ACK_IER) | 1 << i);
++}
++
++static void desc(QTestState *qts, int i, int d, uint32_t addr, uint32_t len,
++                 bool intr)
++{
++    qtest_writel(qts, RING(i) + 8 * d, addr);
++    qtest_writel(qts, RING(i) + 8 * d + 4, len | (intr ? DESC1_INTR : 0));
++}
++
++static void host_bulk(QTestState *qts, uint8_t ep, bool in, uint32_t len)
++{
++    qtd(qts, 0, true, in ? QTD_PID_IN : QTD_PID_OUT, len, DATA_ADDR);
++    ehci_start(qts, QH_EPCHAR(0, ep, 512));
++}
++
++static void pool_setup(QTestState *qts)
++{
++    hub_up(qts);
++    dev_up(qts, DEV_EN_EP0_IRQS);
++}
++
++static void test_bulk_in(void)
++{
++    QTestState *qts = start(true);
++    uint8_t data[1124], got[DATA_MAX];
++    uint32_t sts;
++    int i;
++
++    for (i = 0; i < sizeof(data); i++) {
++        data[i] = i * 7;
++    }
++    pool_setup(qts);
++    epn_enable(qts, 5, EPN_CFG(DEV, 1, 0, EPN_BULK, 512), true);
++    g_assert_cmpint(EPN_PROC_STS(qtest_readl(qts, VHUB_EPN(5) +
++                                             EPN_DMA_CTRL)), ==, 8);
++
++    /* three descriptors, one host qTD */
++    qtest_memwrite(qts, BUF(0), data, sizeof(data));
++    desc(qts, 5, 0, BUF(0), 512, false);
++    desc(qts, 5, 1, BUF(0) + 512, 512, false);
++    desc(qts, 5, 2, BUF(0) + 1024, 100, true);
++    qtest_writel(qts, VHUB_EPN(5) + EPN_DESC_STATUS, 3);
++    g_assert_false(vhub_irq(qts));
++
++    host_bulk(qts, 1, true, DATA_MAX);
++    g_assert_true(ehci_wait(qts, 0));
++    g_assert_false(qtd_token(qts, 0) & QTD_HALTED);
++    g_assert_cmpint(DATA_MAX - QTD_BYTES(qtd_token(qts, 0)), ==, 1124);
++    qtest_memread(qts, DATA_ADDR, got, 1124);
++    g_assert_cmpmem(got, 1124, data, 1124);
++    ehci_stop(qts);
++
++    sts = qtest_readl(qts, VHUB_EPN(5) + EPN_DESC_STATUS);
++    g_assert_cmpint(EPN_RPTR(sts), ==, 3);
++    g_assert_cmphex(qtest_readl(qts, VHUB_EP_ACK_ISR), ==, 1 << 5);
++    g_assert_cmphex(qtest_readl(qts, VHUB_ISR) & ISR_EP_POOL_ACK, ==,
++                    ISR_EP_POOL_ACK);
++    g_assert_true(vhub_irq(qts));
++    qtest_writel(qts, VHUB_EP_ACK_ISR, 1 << 5);
++    g_assert_cmphex(qtest_readl(qts, VHUB_ISR) & ISR_EP_POOL_ACK, ==, 0);
++    g_assert_false(vhub_irq(qts));
++
++    /* an empty ring parks the IN until the guest kicks */
++    host_bulk(qts, 1, true, DATA_MAX);
++    g_assert_false(ehci_wait(qts, 0));
++    desc(qts, 5, 3, BUF(0), 100, true);
++    qtest_writel(qts, VHUB_EPN(5) + EPN_DESC_STATUS, 4);
++    g_assert_true(ehci_wait(qts, 0));
++    g_assert_cmpint(DATA_MAX - QTD_BYTES(qtd_token(qts, 0)), ==, 100);
++    ehci_stop(qts);
++
++    /* one long descriptor: its last packet is short and ends the transfer */
++    desc(qts, 5, 4, BUF(0), 1100, true);
++    qtest_writel(qts, VHUB_EPN(5) + EPN_DESC_STATUS, 5);
++    host_bulk(qts, 1, true, DATA_MAX);
++    g_assert_true(ehci_wait(qts, 0));
++    g_assert_cmpint(DATA_MAX - QTD_BYTES(qtd_token(qts, 0)), ==, 1100);
++    qtest_memread(qts, DATA_ADDR, got, 1100);
++    g_assert_cmpmem(got, 1100, data, 1100);
++    ehci_stop(qts);
++
++    qtest_quit(qts);
++}
++
++static void test_bulk_in_drop(void)
++{
++    QTestState *qts = start(true);
++    uint32_t sts;
++
++    pool_setup(qts);
++    epn_enable(qts, 5, EPN_CFG(DEV, 1, 0, EPN_BULK, 512), true);
++    desc(qts, 5, 0, BUF(0), 100, true);
++    desc(qts, 5, 1, BUF(0), 50, true);
++    qtest_writel(qts, VHUB_EPN(5) + EPN_DESC_STATUS, 1);
++
++    /* the driver's dequeue: DMA reset, then RPTR = WPTR */
++    qtest_writel(qts, VHUB_EPN(5) + EPN_DMA_CTRL, EPN_DMA_CTRL_RESET);
++    qtest_writel(qts, VHUB_EPN(5) + EPN_DESC_STATUS, 1 << 8 | 1);
++    qtest_writel(qts, VHUB_EPN(5) + EPN_DMA_CTRL,
++                 EPN_DMA_DESC_MODE | EPN_DMA_IN_LONG);
++    sts = qtest_readl(qts, VHUB_EPN(5) + EPN_DESC_STATUS);
++    g_assert_cmpint(EPN_RPTR(sts), ==, 1);
++
++    /* a plain kick never moves the read pointer */
++    qtest_writel(qts, VHUB_EPN(5) + EPN_DESC_STATUS, 2);
++    sts = qtest_readl(qts, VHUB_EPN(5) + EPN_DESC_STATUS);
++    g_assert_cmpint(EPN_RPTR(sts), ==, 1);
++
++    host_bulk(qts, 1, true, DATA_MAX);
++    g_assert_true(ehci_wait(qts, 0));
++    g_assert_cmpint(DATA_MAX - QTD_BYTES(qtd_token(qts, 0)), ==, 50);
++    ehci_stop(qts);
++
++    /* enabling clears the ring, read pointer included */
++    epn_enable(qts, 5, EPN_CFG(DEV, 1, 0, EPN_BULK, 512), true);
++    sts = qtest_readl(qts, VHUB_EPN(5) + EPN_DESC_STATUS);
++    g_assert_cmphex(sts, ==, 0);
++
++    qtest_quit(qts);
++}
++
++static void bulk_in_stalls(QTestState *qts)
++{
++    host_bulk(qts, 1, true, DATA_MAX);
++    g_assert_true(ehci_wait(qts, 0));
++    g_assert_cmphex(qtd_token(qts, 0) & (QTD_HALTED | QTD_XACTERR), ==,
++                    QTD_HALTED);
++    ehci_stop(qts);
++}
++
++static void test_bulk_in_unmatched(void)
++{
++    QTestState *qts = start(true);
++
++    pool_setup(qts);
++    desc(qts, 5, 0, BUF(0), 100, true);
++
++    /* bound to another device */
++    epn_enable(qts, 5, EPN_CFG(DEV + 1, 1, 0, EPN_BULK, 512), true);
++    qtest_writel(qts, VHUB_EPN(5) + EPN_DESC_STATUS, 1);
++    bulk_in_stalls(qts);
++
++    /* the OUT direction of that endpoint number */
++    epn_enable(qts, 5, EPN_CFG(DEV, 1, 1, EPN_BULK, 512), true);
++    bulk_in_stalls(qts);
++
++    /* halted by the guest */
++    epn_enable(qts, 5, EPN_CFG(DEV, 1, 0, EPN_BULK, 512) | EPN_CFG_STALL,
++               true);
++    qtest_writel(qts, VHUB_EPN(5) + EPN_DESC_STATUS, 1);
++    bulk_in_stalls(qts);
++    g_assert_cmpint(EPN_RPTR(qtest_readl(qts, VHUB_EPN(5) +
++                                         EPN_DESC_STATUS)), ==, 0);
++
++    qtest_quit(qts);
++}
++
++static void test_bulk_out(void)
++{
++    QTestState *qts = start(true);
++    uint8_t data[612], got[512];
++    uint32_t sts;
++    int i;
++
++    for (i = 0; i < sizeof(data); i++) {
++        data[i] = i * 3;
++    }
++    pool_setup(qts);
++    epn_enable(qts, 6, EPN_CFG(DEV, 2, 1, EPN_BULK, 512), false);
++    g_assert_cmpint(EPN_PROC_STS(qtest_readl(qts, VHUB_EPN(6) +
++                                             EPN_DMA_CTRL)), ==, 0);
++
++    /* the OUT arrives before the guest arms a buffer: it waits */
++    qtest_memwrite(qts, DATA_ADDR, data, sizeof(data));
++    host_bulk(qts, 2, false, sizeof(data));
++    g_assert_false(ehci_wait(qts, 0));
++    g_assert_cmphex(qtest_readl(qts, VHUB_EP_ACK_ISR), ==, 0);
++
++    qtest_writel(qts, VHUB_EPN(6) + EPN_DESC_BASE, BUF(1));
++    qtest_writel(qts, VHUB_EPN(6) + EPN_DESC_STATUS, EPN_SET_TX_SIZE(512));
++    g_assert_false(ehci_wait(qts, 0));
++    qtest_writel(qts, VHUB_EPN(6) + EPN_DESC_STATUS,
++                 EPN_SET_TX_SIZE(512) | 1);
++    sts = qtest_readl(qts, VHUB_EPN(6) + EPN_DESC_STATUS);
++    g_assert_cmpint(EPN_RPTR(sts), ==, 0);
++    g_assert_cmpint(EPN_TX_SIZE(sts), ==, 512);
++    g_assert_cmphex(qtest_readl(qts, VHUB_EP_ACK_ISR), ==, 1 << 6);
++    qtest_memread(qts, BUF(1), got, 512);
++    g_assert_cmpmem(got, 512, data, 512);
++    /* 100 bytes are still to come */
++    g_assert_false(ehci_wait(qts, 0));
++
++    qtest_writel(qts, VHUB_EP_ACK_ISR, 1 << 6);
++    qtest_writel(qts, VHUB_EPN(6) + EPN_DESC_BASE, BUF(2));
++    qtest_writel(qts, VHUB_EPN(6) + EPN_DESC_STATUS,
++                 EPN_SET_TX_SIZE(512) | 1);
++    sts = qtest_readl(qts, VHUB_EPN(6) + EPN_DESC_STATUS);
++    g_assert_cmpint(EPN_TX_SIZE(sts), ==, 100);
++    qtest_memread(qts, BUF(2), got, 100);
++    g_assert_cmpmem(got, 100, data + 512, 100);
++    g_assert_true(ehci_wait(qts, 0));
++    g_assert_false(qtd_token(qts, 0) & QTD_HALTED);
++    ehci_stop(qts);
++
++    qtest_quit(qts);
++}
++
++static void test_out_stop_drops_buffer(void)
++{
++    QTestState *qts = start(true);
++    uint8_t data[64] = { 1, 2, 3 };
++
++    pool_setup(qts);
++    epn_enable(qts, 6, EPN_CFG(DEV, 2, 1, EPN_BULK, 512), false);
++    qtest_writel(qts, VHUB_EPN(6) + EPN_DESC_BASE, BUF(1));
++    qtest_writel(qts, VHUB_EPN(6) + EPN_DESC_STATUS,
++                 EPN_SET_TX_SIZE(512) | 1);
++    /* the driver's dequeue in single-stage mode */
++    qtest_writel(qts, VHUB_EPN(6) + EPN_DMA_CTRL, 0);
++    qtest_writel(qts, VHUB_EPN(6) + EPN_DMA_CTRL, EPN_DMA_SINGLE_STAGE);
++
++    qtest_memwrite(qts, DATA_ADDR, data, sizeof(data));
++    host_bulk(qts, 2, false, sizeof(data));
++    g_assert_false(ehci_wait(qts, 0));
++    g_assert_cmpint(qtest_readb(qts, BUF(1)), ==, 0);
++
++    qtest_quit(qts);
++}
++
++static void test_interrupt_in_parks(void)
++{
++    QTestState *qts = start(true);
++    uint8_t data[16] = { 0xa1, 0xb2 }, got[16];
++
++    pool_setup(qts);
++    epn_enable(qts, 7, EPN_CFG(DEV, 3, 0, EPN_INT, 16), true);
++    host_bulk(qts, 3, true, 16);
++    g_assert_false(ehci_wait(qts, 0));
++
++    /* the port goes away under the parked packet, then comes back */
++    qtest_writel(qts, VHUB_DEV(DEV), 0);
++    g_assert_false(ehci_wait(qts, 0));
++    dev_up(qts, DEV_EN_EP0_IRQS);
++    qtest_memwrite(qts, BUF(0), data, sizeof(data));
++    desc(qts, 7, 0, BUF(0), sizeof(data), true);
++    qtest_writel(qts, VHUB_EPN(7) + EPN_DESC_STATUS, 1);
++    g_assert_true(ehci_wait(qts, 0));
++    g_assert_false(qtd_token(qts, 0) & QTD_HALTED);
++    qtest_memread(qts, DATA_ADDR, got, sizeof(got));
++    g_assert_cmpmem(got, sizeof(got), data, sizeof(data));
++    ehci_stop(qts);
++
++    qtest_quit(qts);
++}
++
++static void test_disable_stalls_parked(void)
++{
++    QTestState *qts = start(true);
++
++    pool_setup(qts);
++    epn_enable(qts, 5, EPN_CFG(DEV, 1, 0, EPN_BULK, 512), true);
++    host_bulk(qts, 1, true, DATA_MAX);
++    g_assert_false(ehci_wait(qts, 0));
++    qtest_writel(qts, VHUB_EPN(5) + EPN_CONFIG,
++                 EPN_CFG(DEV, 1, 0, EPN_BULK, 512) | EPN_CFG_STALL);
++    g_assert_true(ehci_wait(qts, 0));
++    g_assert_cmphex(qtd_token(qts, 0) & (QTD_HALTED | QTD_XACTERR), ==,
++                    QTD_HALTED);
++    ehci_stop(qts);
++
++    host_bulk(qts, 1, true, DATA_MAX);
++    g_assert_true(ehci_wait(qts, 0));
++    g_assert_true(qtd_token(qts, 0) & QTD_HALTED);
++    ehci_stop(qts);
++
++    /* the guest drops the endpoint under a parked packet */
++    epn_enable(qts, 5, EPN_CFG(DEV, 1, 0, EPN_BULK, 512), true);
++    host_bulk(qts, 1, true, DATA_MAX);
++    g_assert_false(ehci_wait(qts, 0));
++    qtest_writel(qts, VHUB_EPN(5) + EPN_CONFIG, 0);
++    g_assert_true(ehci_wait(qts, 0));
++    g_assert_cmphex(qtd_token(qts, 0) & (QTD_HALTED | QTD_XACTERR), ==,
++                    QTD_HALTED | QTD_XACTERR);
++    ehci_stop(qts);
++
++    qtest_quit(qts);
++}
++
++static void test_iso_refused(void)
++{
++    QTestState *qts = start(true);
++
++    pool_setup(qts);
++    epn_enable(qts, 5, EPN_CFG(DEV, 1, 0, 3, 512), true);
++    desc(qts, 5, 0, BUF(0), 100, true);
++    qtest_writel(qts, VHUB_EPN(5) + EPN_DESC_STATUS, 1);
++    bulk_in_stalls(qts);
++
++    qtest_quit(qts);
++}
++
++static void test_hub_unplug(void)
++{
++    QTestState *qts;
++    QDict *resp;
++
++    qts = qtest_init("-machine ast2600-evb -device aspeed.vhub-hub,id=vh,"
++                     "vhub=/machine/soc/vhub,bus=usb-bus.0");
++    qtest_irq_intercept_in(qts, ORGATE);
++    pool_setup(qts);
++    epn_enable(qts, 5, EPN_CFG(DEV, 1, 0, EPN_BULK, 512), true);
++    host_bulk(qts, 1, true, DATA_MAX);
++    g_assert_false(ehci_wait(qts, 0));
++
++    resp = qtest_qmp(qts, "{'execute': 'device_del',"
++                     " 'arguments': {'id': 'vh'}}");
++    g_assert(qdict_haskey(resp, "return"));
++    qobject_unref(resp);
++    g_assert_false(port_connected(qts));
++
++    /* the guest goes on driving a controller with no hub behind it */
++    desc(qts, 5, 0, BUF(0), 100, true);
++    qtest_writel(qts, VHUB_EPN(5) + EPN_DESC_STATUS, 1);
++    qtest_writel(qts, VHUB_DEV(DEV), 0);
++    qtest_writel(qts, VHUB_CTRL, 0);
++    qtest_writel(qts, VHUB_CTRL, CTRL_UPSTREAM_CONNECT);
++    g_assert_false(port_connected(qts));
++    g_assert_cmphex(qtest_readl(qts, VHUB_EP_ACK_ISR), ==, 0);
++    ehci_stop(qts);
++
++    qtest_quit(qts);
++}
++
++static void wait_migration(QTestState *qts)
++{
++    QDict *resp, *ret;
++    const char *status;
++    int i;
++
++    for (i = 0; i < 1000; i++) {
++        resp = qtest_qmp(qts, "{'execute': 'query-migrate'}");
++        ret = qdict_get_qdict(resp, "return");
++        status = qdict_haskey(ret, "status") ?
++                 qdict_get_str(ret, "status") : "none";
++        if (!strcmp(status, "completed")) {
++            qobject_unref(resp);
++            return;
++        }
++        g_assert_cmpstr(status, !=, "failed");
++        qobject_unref(resp);
++        g_usleep(10 * 1000);
++    }
++    g_assert_not_reached();
++}
++
++static void test_migration(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("vhub-XXXXXX", NULL);
++    g_autofree char *file = g_strdup_printf("%s/state", dir);
++    g_autofree char *uri = g_strdup_printf("file:%s", file);
++    const char *dev = " -device aspeed.vhub-hub,vhub=/machine/soc/vhub,"
++                      "bus=usb-bus.0";
++    QTestState *src, *dst;
++
++    src = qtest_initf("-machine ast2600-evb%s", dev);
++    qtest_writel(src, VHUB_EPN(20) + EPN_CONFIG,
++                 EPN_CFG(6, 15, 1, EPN_BULK, 512));
++    qtest_writel(src, VHUB_EPN(20) + EPN_DESC_BASE, 0x4560);
++    qtest_writel(src, VHUB_DEV(6), DEV_EN_ENABLE_PORT | DEV_EN_EP0_IRQS);
++    qtest_writel(src, VHUB_CONF, 0x21);
++    qtest_qmp_assert_success(src, "{'execute': 'stop'}");
++    qtest_qmp_assert_success(src, "{'execute': 'migrate', 'arguments':"
++                             " {'uri': %s}}", uri);
++    wait_migration(src);
++    qtest_quit(src);
++
++    dst = qtest_initf("-machine ast2600-evb%s -incoming defer", dev);
++    qtest_qmp_assert_success(dst, "{'execute': 'migrate-incoming',"
++                             " 'arguments': {'uri': %s}}", uri);
++    wait_migration(dst);
++    g_assert_cmphex(qtest_readl(dst, VHUB_EPN(20) + EPN_CONFIG), ==,
++                    EPN_CFG(6, 15, 1, EPN_BULK, 512));
++    g_assert_cmphex(qtest_readl(dst, VHUB_EPN(20) + EPN_DESC_BASE), ==,
++                    0x4560);
++    g_assert_cmphex(qtest_readl(dst, VHUB_DEV(6)), ==,
++                    DEV_EN_ENABLE_PORT | DEV_EN_EP0_IRQS);
++    g_assert_cmphex(qtest_readl(dst, VHUB_CONF), ==, 0x21);
++    qtest_quit(dst);
++
++    unlink(file);
++    rmdir(dir);
++}
++
++static void test_registers(void)
++{
++    QTestState *qts = start(false);
++
++    /* last pool endpoint and last device of the AST2600 */
++    qtest_writel(qts, VHUB_EPN(20) + EPN_DESC_BASE, 0x1234);
++    g_assert_cmphex(qtest_readl(qts, VHUB_EPN(20) + EPN_DESC_BASE), ==,
++                    0x1234);
++    qtest_writel(qts, VHUB_DEV(6) + DEV_EP0_DATA, 0x5678);
++    g_assert_cmphex(qtest_readl(qts, VHUB_DEV(6) + DEV_EP0_DATA), ==, 0x5678);
++    /* past them nothing is stored */
++    qtest_writel(qts, VHUB_EPN(21) + EPN_DESC_BASE, 0x1234);
++    g_assert_cmphex(qtest_readl(qts, VHUB_EPN(21) + EPN_DESC_BASE), ==, 0);
++    qtest_writel(qts, VHUB_DEV(7) + DEV_EP0_DATA, 0x5678);
++    g_assert_cmphex(qtest_readl(qts, VHUB_DEV(7) + DEV_EP0_DATA), ==, 0);
++
++    /* SETUP buffers belong to the hardware */
++    qtest_writel(qts, VHUB_SETUP(3), 0xffffffff);
++    g_assert_cmphex(qtest_readl(qts, VHUB_SETUP(3)), ==, 0);
++
++    /* the soft reset clears the pool and the devices it names, only */
++    qtest_writel(qts, VHUB_EPN(0) + EPN_CONFIG,
++                 EPN_CFG(0, 1, 0, EPN_BULK, 64));
++    qtest_writel(qts, VHUB_DEV(0), DEV_EN_EP0_IRQS);
++    qtest_writel(qts, VHUB_DEV(1), DEV_EN_EP0_IRQS);
++    qtest_writel(qts, VHUB_CONF, 0x12);
++    qtest_writel(qts, VHUB_SW_RESET, 1 << 9 | 1 << 1);
++    qtest_writel(qts, VHUB_SW_RESET, 0);
++    g_assert_cmphex(qtest_readl(qts, VHUB_EPN(0) + EPN_CONFIG), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, VHUB_DEV(0)), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, VHUB_DEV(1)), ==, DEV_EN_EP0_IRQS);
++    g_assert_cmphex(qtest_readl(qts, VHUB_CONF), ==, 0x12);
++
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    if (!qtest_has_machine("ast2600-evb")) {
++        g_test_skip("ast2600-evb not available");
++        return g_test_run();
++    }
++
++    qtest_add_func("/aspeed-vhub/registers", test_registers);
++    qtest_add_func("/aspeed-vhub/pullup", test_pullup);
++    qtest_add_func("/aspeed-vhub/pullup-without-hub", test_pullup_without_hub);
++    qtest_add_func("/aspeed-vhub/bus-reset", test_bus_reset);
++    qtest_add_func("/aspeed-vhub/hub-descriptor", test_hub_descriptor);
++    qtest_add_func("/aspeed-vhub/set-address", test_set_address);
++    qtest_add_func("/aspeed-vhub/hub-stall", test_hub_stall);
++    qtest_add_func("/aspeed-vhub/hub-status-change", test_hub_status_change);
++    qtest_add_func("/aspeed-vhub/port-enable", test_port_enable);
++    qtest_add_func("/aspeed-vhub/bus-reset-drops-devices",
++                   test_bus_reset_drops_devices);
++    qtest_add_func("/aspeed-vhub/ep0-out", test_ep0_out);
++    qtest_add_func("/aspeed-vhub/bulk-in", test_bulk_in);
++    qtest_add_func("/aspeed-vhub/bulk-in-drop", test_bulk_in_drop);
++    qtest_add_func("/aspeed-vhub/bulk-in-unmatched", test_bulk_in_unmatched);
++    qtest_add_func("/aspeed-vhub/bulk-out", test_bulk_out);
++    qtest_add_func("/aspeed-vhub/out-stop-drops-buffer",
++                   test_out_stop_drops_buffer);
++    qtest_add_func("/aspeed-vhub/interrupt-in-parks", test_interrupt_in_parks);
++    qtest_add_func("/aspeed-vhub/disable-stalls-parked",
++                   test_disable_stalls_parked);
++    qtest_add_func("/aspeed-vhub/iso-refused", test_iso_refused);
++    qtest_add_func("/aspeed-vhub/hub-unplug", test_hub_unplug);
++    qtest_add_func("/aspeed-vhub/migration", test_migration);
++
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 1bbf01b..6b8ef76 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -224,6 +224,7 @@ qtests_npcm8xx = \
+   ['npcm_gmac-test']
+ qtests_aspeed = \
+   ['aspeed_gpio-test',
++   'aspeed-vhub-test',
+    'aspeed_hace-test',
+    'aspeed_lpc-test',
+    'aspeed_scu-test',

@@ -1,0 +1,593 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sun, 20 Dec 2026 06:35:42 -0500
+Subject: [PATCH] hw/i2c/aspeed: let another master read from the firmware, and
+ be refused
+
+In the old register mode, the model lets another device on the bus write to the
+firmware as a target, which i2c-echo uses. The other half is missing: a device
+cannot read from the firmware, so neither can a host that talks IPMI over SMBus
+(SSIF), where each answer is a block read. Firmware that refuses a byte because
+it is busy, as Linux does for SSIF, hangs the transfer, because the model
+takes the command for a receive of the firmware's own.
+
+Add the read to the I2C core, like the asynchronous write: the target says with
+i2c_ack() that a byte is there. Let the asynchronous write report a NAK. Refuse
+asynchronous starts to devices that would never answer them.
+
+In the old register mode of the Aspeed model:
+- Send the byte that the firmware gives with its transmit command, and report the
+  master's ACK and NAK of it.
+- Take the command to refuse the next byte for that while a target.
+- Do not answer at the address before the firmware has enabled the target, which
+  it does late in its boot. Refuse the rest of a transfer when it is turned off.
+- Hold a stop or a start back until the firmware has cleared the interrupts
+  before it. A wire leaves time between them, and Linux loses a byte that it
+  finds together with a stop.
+
+In both modes:
+- Keep the firmware's own commands off a transfer of another master. They acted
+  on that one's target, and could end its transfer. A start now reports lost
+  arbitration. The hardware would keep it until the bus is free.
+- Handle the stop in a command whose start was refused.
+- Do not show the firmware a stop for a start that it refused.
+
+The new register mode still only receives. There, refuse bytes that the receive
+buffer has no room for, which went into the memory after it, and an address that
+is not memory, which was an assertion.
+---
+ hw/i2c/aspeed_i2c.c         | 255 +++++++++++++++++++++++++++++++-----
+ hw/i2c/core.c               |  36 ++++-
+ include/hw/i2c/aspeed_i2c.h |  19 +++
+ include/hw/i2c/i2c.h        |  26 +++-
+ 4 files changed, 297 insertions(+), 39 deletions(-)
+
+diff --git a/hw/i2c/aspeed_i2c.c b/hw/i2c/aspeed_i2c.c
+index 27afcae..50bb70f 100644
+--- a/hw/i2c/aspeed_i2c.c
++++ b/hw/i2c/aspeed_i2c.c
+@@ -521,6 +521,26 @@ static void aspeed_i2c_bus_cmd_dump(AspeedI2CBus *bus)
+                              bus->regs[reg_intr_sts]);
+ }
+ 
++/*
++ * A command while another master has the bus would act on that one's transfer.
++ * The hardware keeps a start until the bus is free. Here it is lost at once.
++ */
++static bool aspeed_i2c_bus_is_taken(AspeedI2CBus *bus, uint64_t cmd)
++{
++    uint32_t reg_intr_sts = aspeed_i2c_bus_intr_sts_offset(bus);
++
++    if (!i2c_bus_busy(bus->bus) ||
++        (aspeed_i2c_get_state(bus) & I2CD_MACTIVE)) {
++        return false;
++    }
++    if (SHARED_FIELD_EX32(cmd, M_START_CMD)) {
++        SHARED_ARRAY_FIELD_DP32(bus->regs, reg_intr_sts, ARBIT_LOSS, 1);
++    } else if (SHARED_FIELD_EX32(cmd, M_STOP_CMD)) {
++        SHARED_ARRAY_FIELD_DP32(bus->regs, reg_intr_sts, ABNORMAL, 1);
++    }
++    return true;
++}
++
+ /*
+  * The state machine needs some refinement. It is only used to track
+  * invalid STOP commands for the moment.
+@@ -539,6 +559,17 @@ static void aspeed_i2c_bus_handle_cmd(AspeedI2CBus *bus, uint64_t value)
+         aspeed_i2c_bus_cmd_dump(bus);
+     }
+ 
++    if (aspeed_i2c_bus_is_taken(bus, bus->regs[reg_cmd])) {
++        if (aspeed_i2c_bus_pkt_mode_en(bus)) {
++            ARRAY_FIELD_DP32(bus->regs, I2CM_INTR_STS, PKT_CMD_FAIL, 1);
++            ARRAY_FIELD_DP32(bus->regs, I2CM_INTR_STS, PKT_CMD_DONE, 1);
++        }
++        bus->regs[reg_cmd] &= ~(M_START_CMD_MASK | M_TX_CMD_MASK |
++                                M_RX_CMD_MASK | M_S_RX_CMD_LAST_MASK |
++                                M_STOP_CMD_MASK);
++        return;
++    }
++
+     if (SHARED_ARRAY_FIELD_EX32(bus->regs, reg_cmd, M_START_CMD)) {
+         uint8_t state = aspeed_i2c_get_state(bus) & I2CD_MACTIVE ?
+             I2CD_MSTARTR : I2CD_MSTART;
+@@ -575,6 +606,15 @@ static void aspeed_i2c_bus_handle_cmd(AspeedI2CBus *bus, uint64_t value)
+             if (aspeed_i2c_bus_pkt_mode_en(bus)) {
+                 ARRAY_FIELD_DP32(bus->regs, I2CM_INTR_STS, PKT_CMD_FAIL, 1);
+                 ARRAY_FIELD_DP32(bus->regs, I2CM_INTR_STS, PKT_CMD_DONE, 1);
++            } else if (SHARED_ARRAY_FIELD_EX32(bus->regs, reg_cmd,
++                                               M_STOP_CMD)) {
++                SHARED_ARRAY_FIELD_DP32(bus->regs, reg_intr_sts, NORMAL_STOP,
++                                        1);
++            }
++            if (SHARED_ARRAY_FIELD_EX32(bus->regs, reg_cmd, M_STOP_CMD)) {
++                SHARED_ARRAY_FIELD_DP32(bus->regs, reg_cmd, M_STOP_CMD, 0);
++                aspeed_i2c_set_state(bus, I2CD_IDLE);
++                i2c_schedule_pending_master(bus->bus);
+             }
+             return;
+         }
+@@ -860,6 +900,57 @@ static void aspeed_i2c_bus_new_write(AspeedI2CBus *bus, hwaddr offset,
+     }
+ }
+ 
++/*
++ * On a wire there is time between a byte, a stop and the next start. Firmware
++ * that finds them in one interrupt may miss some.
++ */
++static void aspeed_i2c_bus_slave_deliver(AspeedI2CBus *bus)
++{
++    uint32_t dev_addr = SHARED_ARRAY_FIELD_EX32(bus->regs, R_I2CD_DEV_ADDR,
++                                                SLAVE_DEV_ADDR1);
++
++    if (bus->slave_stop && !bus->regs[R_I2CD_INTR_STS]) {
++        bus->slave_stop = false;
++        SHARED_ARRAY_FIELD_DP32(bus->regs, R_I2CD_INTR_STS, NORMAL_STOP, 1);
++        aspeed_i2c_bus_raise_interrupt(bus);
++    }
++    if (bus->slave_start && !bus->regs[R_I2CD_INTR_STS]) {
++        bus->slave_start = false;
++        bus->slave_active = true;
++        /* Bit[0] == 0 indicates "send". */
++        SHARED_ARRAY_FIELD_DP32(bus->regs, R_I2CD_BYTE_BUF, RX_BUF,
++                                dev_addr << 1 | bus->slave_start_recv);
++        ARRAY_FIELD_DP32(bus->regs, I2CD_INTR_STS, SLAVE_ADDR_RX_MATCH, 1);
++        SHARED_ARRAY_FIELD_DP32(bus->regs, R_I2CD_INTR_STS, RX_DONE, 1);
++        aspeed_i2c_set_state(bus, bus->slave_start_recv ? I2CD_STXD
++                                                        : I2CD_SRXD);
++        aspeed_i2c_bus_raise_interrupt(bus);
++    }
++}
++
++/* From here on neither a command nor a cleared RX_DONE moves the master on */
++static void aspeed_i2c_bus_slave_idle(AspeedI2CBus *bus)
++{
++    SHARED_ARRAY_FIELD_DP32(bus->regs, R_I2CD_CMD, S_TX_CMD, 0);
++    SHARED_ARRAY_FIELD_DP32(bus->regs, R_I2CD_CMD, M_S_RX_CMD_LAST, 0);
++    aspeed_i2c_set_state(bus, I2CD_IDLE);
++    bus->slave_tx_wanted = false;
++    bus->slave_tx_unacked = false;
++}
++
++/* The firmware is no target any more, perhaps in the middle of a transfer */
++static void aspeed_i2c_bus_slave_off(AspeedI2CBus *bus)
++{
++    if (bus->slave_active || bus->slave_start) {
++        aspeed_i2c_bus_slave_idle(bus);
++        /* What the master waits for was taken. The next byte is refused. */
++        i2c_ack(bus->bus);
++    }
++    bus->slave_active = false;
++    bus->slave_start = false;
++    bus->slave_stop = false;
++}
++
+ static void aspeed_i2c_bus_old_write(AspeedI2CBus *bus, hwaddr offset,
+                                      uint64_t value, unsigned size)
+ {
+@@ -876,6 +967,9 @@ static void aspeed_i2c_bus_old_write(AspeedI2CBus *bus, hwaddr offset,
+             i2c_slave_set_address(bus->slave, bus->regs[R_I2CD_DEV_ADDR]);
+         }
+         bus->regs[R_I2CD_FUN_CTRL] = value & 0x0071C3FF;
++        if (!aspeed_i2c_bus_is_slave(bus)) {
++            aspeed_i2c_bus_slave_off(bus);
++        }
+         break;
+     case A_I2CD_AC_TIMING1:
+         bus->regs[R_I2CD_AC_TIMING1] = value & 0xFFFFF0F;
+@@ -906,15 +1000,18 @@ static void aspeed_i2c_bus_old_write(AspeedI2CBus *bus, hwaddr offset,
+             qemu_irq_lower(aic->bus_get_irq(bus));
+         }
+         if (handle_rx) {
+-            if (SHARED_ARRAY_FIELD_EX32(bus->regs, R_I2CD_CMD, M_RX_CMD) ||
+-                SHARED_ARRAY_FIELD_EX32(bus->regs, R_I2CD_CMD,
+-                                        M_S_RX_CMD_LAST)) {
++            if (aspeed_i2c_get_state(bus) == I2CD_SRXD ||
++                aspeed_i2c_get_state(bus) == I2CD_STXD) {
++                i2c_ack(bus->bus);
++            } else if (SHARED_ARRAY_FIELD_EX32(bus->regs, R_I2CD_CMD,
++                                               M_RX_CMD) ||
++                       SHARED_ARRAY_FIELD_EX32(bus->regs, R_I2CD_CMD,
++                                               M_S_RX_CMD_LAST)) {
+                 aspeed_i2c_handle_rx_cmd(bus);
+                 aspeed_i2c_bus_raise_interrupt(bus);
+-            } else if (aspeed_i2c_get_state(bus) == I2CD_STXD) {
+-                i2c_ack(bus->bus);
+             }
+         }
++        aspeed_i2c_bus_slave_deliver(bus);
+         break;
+     case A_I2CD_DEV_ADDR:
+         bus->regs[R_I2CD_DEV_ADDR] = value;
+@@ -932,6 +1029,26 @@ static void aspeed_i2c_bus_old_write(AspeedI2CBus *bus, hwaddr offset,
+             break;
+         }
+ 
++        if (aspeed_i2c_get_state(bus) == I2CD_STXD &&
++            SHARED_FIELD_EX32(value, S_TX_CMD)) {
++            SHARED_ARRAY_FIELD_DP32(bus->regs, R_I2CD_CMD, S_TX_CMD, 1);
++            if (bus->slave_tx_wanted) {
++                i2c_ack(bus->bus);
++            }
++            break;
++        }
++        if (aspeed_i2c_get_state(bus) == I2CD_SRXD &&
++            SHARED_FIELD_EX32(value, M_S_RX_CMD_LAST) &&
++            !SHARED_FIELD_EX32(value, M_START_CMD)) {
++            SHARED_ARRAY_FIELD_DP32(bus->regs, R_I2CD_CMD, M_S_RX_CMD_LAST, 1);
++            break;
++        }
++        if (aspeed_i2c_bus_is_taken(bus, value)) {
++            /* The register keeps what the target was told */
++            aspeed_i2c_bus_raise_interrupt(bus);
++            break;
++        }
++
+         if (!aspeed_i2c_bus_is_master(bus)) {
+             qemu_log_mask(LOG_GUEST_ERROR, "%s: Master mode is not enabled\n",
+                           __func__);
+@@ -1388,9 +1505,19 @@ static int aspeed_i2c_bus_new_slave_event(AspeedI2CBus *bus,
+                       bus->regs[R_I2CS_DMA_RX_ADDR] & aic->dma_addr_lo_mask);
+         bus->regs[R_I2CC_DMA_LEN] =
+             ARRAY_FIELD_EX32(bus->regs, I2CS_DMA_LEN, RX_BUF_LEN) + 1;
++        bus->slave_active = true;
+         i2c_ack(bus->bus);
+         break;
++    case I2C_START_RECV_ASYNC:
++        qemu_log_mask(LOG_UNIMP, "%s: Slave mode TX is not implemented in the "
++                      "new register mode\n", __func__);
++        return -1;
+     case I2C_FINISH:
++        if (!bus->slave_active) {
++            /* Also comes after a start that was refused */
++            return 0;
++        }
++        bus->slave_active = false;
+         ARRAY_FIELD_DP32(bus->regs, I2CS_INTR_STS, PKT_CMD_DONE, 1);
+         ARRAY_FIELD_DP32(bus->regs, I2CS_INTR_STS, SLAVE_ADDR_RX_MATCH, 1);
+         SHARED_ARRAY_FIELD_DP32(bus->regs, R_I2CS_INTR_STS, NORMAL_STOP, 1);
+@@ -1410,11 +1537,6 @@ static int aspeed_i2c_bus_slave_event(I2CSlave *slave, enum i2c_event event)
+ {
+     BusState *qbus = qdev_get_parent_bus(DEVICE(slave));
+     AspeedI2CBus *bus = ASPEED_I2C_BUS(qbus->parent);
+-    uint32_t reg_intr_sts = aspeed_i2c_bus_intr_sts_offset(bus);
+-    uint32_t reg_byte_buf = aspeed_i2c_bus_byte_buf_offset(bus);
+-    uint32_t reg_dev_addr = aspeed_i2c_bus_dev_addr_offset(bus);
+-    uint32_t dev_addr = SHARED_ARRAY_FIELD_EX32(bus->regs, reg_dev_addr,
+-                                                SLAVE_DEV_ADDR1);
+ 
+     if (aspeed_i2c_is_new_mode(bus->controller)) {
+         return aspeed_i2c_bus_new_slave_event(bus, event);
+@@ -1422,46 +1544,67 @@ static int aspeed_i2c_bus_slave_event(I2CSlave *slave, enum i2c_event event)
+ 
+     switch (event) {
+     case I2C_START_SEND_ASYNC:
+-        /* Bit[0] == 0 indicates "send". */
+-        SHARED_ARRAY_FIELD_DP32(bus->regs, reg_byte_buf, RX_BUF, dev_addr << 1);
+-
+-        ARRAY_FIELD_DP32(bus->regs, I2CD_INTR_STS, SLAVE_ADDR_RX_MATCH, 1);
+-        SHARED_ARRAY_FIELD_DP32(bus->regs, reg_intr_sts, RX_DONE, 1);
+-
+-        aspeed_i2c_set_state(bus, I2CD_STXD);
+-
+-        break;
++    case I2C_START_RECV_ASYNC:
++        /* After a NAK the bus is the firmware's until it sends the stop */
++        if (!aspeed_i2c_bus_is_slave(bus) ||
++            (aspeed_i2c_get_state(bus) & I2CD_MACTIVE)) {
++            return -1;
++        }
++        aspeed_i2c_bus_slave_idle(bus);
++        bus->slave_start = true;
++        bus->slave_start_recv = event == I2C_START_RECV_ASYNC;
++        aspeed_i2c_bus_slave_deliver(bus);
++        return 0;
++
++    case I2C_NACK:
++        if (!bus->slave_active) {
++            return 0;
++        }
++        aspeed_i2c_bus_slave_idle(bus);
++        SHARED_ARRAY_FIELD_DP32(bus->regs, R_I2CD_INTR_STS, TX_NAK, 1);
++        aspeed_i2c_bus_raise_interrupt(bus);
++        return 0;
+ 
+     case I2C_FINISH:
+-        SHARED_ARRAY_FIELD_DP32(bus->regs, reg_intr_sts, NORMAL_STOP, 1);
+-
+-        aspeed_i2c_set_state(bus, I2CD_IDLE);
+-
+-        break;
++        if (!bus->slave_active && !bus->slave_start) {
++            /* Also comes after a start that was refused */
++            return 0;
++        }
++        aspeed_i2c_bus_slave_idle(bus);
++        bus->slave_start = false;
++        if (bus->slave_active) {
++            bus->slave_active = false;
++            bus->slave_stop = true;
++            aspeed_i2c_bus_slave_deliver(bus);
++        }
++        return 0;
+ 
+     default:
+         return -1;
+     }
+-
+-    aspeed_i2c_bus_raise_interrupt(bus);
+-
+-    return 0;
+ }
+ 
+-static void aspeed_i2c_bus_new_slave_send_async(AspeedI2CBus *bus, uint8_t data)
++static int aspeed_i2c_bus_new_slave_send_async(AspeedI2CBus *bus, uint8_t data)
+ {
+-    assert(address_space_write(&bus->controller->dram_as,
+-                               bus->dma_dram_offset,
+-                               MEMTXATTRS_UNSPECIFIED, &data, 1) == MEMTX_OK);
++    if (!bus->slave_active || !bus->regs[R_I2CC_DMA_LEN]) {
++        return -1;
++    }
++    if (address_space_write(&bus->controller->dram_as, bus->dma_dram_offset,
++                            MEMTXATTRS_UNSPECIFIED, &data, 1) != MEMTX_OK) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "%s: Slave mode RX DMA to a bad address\n", __func__);
++        return -1;
++    }
+ 
+     bus->dma_dram_offset++;
+     bus->regs[R_I2CC_DMA_LEN]--;
+     ARRAY_FIELD_DP32(bus->regs, I2CS_DMA_LEN_STS, RX_LEN,
+                      ARRAY_FIELD_EX32(bus->regs, I2CS_DMA_LEN_STS, RX_LEN) + 1);
+     i2c_ack(bus->bus);
++    return 0;
+ }
+ 
+-static void aspeed_i2c_bus_slave_send_async(I2CSlave *slave, uint8_t data)
++static int aspeed_i2c_bus_slave_send_async(I2CSlave *slave, uint8_t data)
+ {
+     BusState *qbus = qdev_get_parent_bus(DEVICE(slave));
+     AspeedI2CBus *bus = ASPEED_I2C_BUS(qbus->parent);
+@@ -1472,10 +1615,50 @@ static void aspeed_i2c_bus_slave_send_async(I2CSlave *slave, uint8_t data)
+         return aspeed_i2c_bus_new_slave_send_async(bus, data);
+     }
+ 
++    if (!bus->slave_active) {
++        return -1;
++    }
++
+     SHARED_ARRAY_FIELD_DP32(bus->regs, reg_byte_buf, RX_BUF, data);
+     SHARED_ARRAY_FIELD_DP32(bus->regs, reg_intr_sts, RX_DONE, 1);
+ 
+     aspeed_i2c_bus_raise_interrupt(bus);
++    return SHARED_ARRAY_FIELD_EX32(bus->regs, R_I2CD_CMD, M_S_RX_CMD_LAST) ?
++        -1 : 0;
++}
++
++static void aspeed_i2c_bus_slave_recv_async(I2CSlave *slave)
++{
++    BusState *qbus = qdev_get_parent_bus(DEVICE(slave));
++    AspeedI2CBus *bus = ASPEED_I2C_BUS(qbus->parent);
++
++    if (!bus->slave_active) {
++        i2c_ack(bus->bus);
++        return;
++    }
++    bus->slave_tx_wanted = true;
++    if (bus->slave_tx_unacked) {
++        bus->slave_tx_unacked = false;
++        SHARED_ARRAY_FIELD_DP32(bus->regs, R_I2CD_INTR_STS, TX_ACK, 1);
++        aspeed_i2c_bus_raise_interrupt(bus);
++    } else if (SHARED_ARRAY_FIELD_EX32(bus->regs, R_I2CD_CMD, S_TX_CMD)) {
++        i2c_ack(bus->bus);
++    }
++}
++
++static uint8_t aspeed_i2c_bus_slave_recv(I2CSlave *slave)
++{
++    BusState *qbus = qdev_get_parent_bus(DEVICE(slave));
++    AspeedI2CBus *bus = ASPEED_I2C_BUS(qbus->parent);
++
++    if (!bus->slave_active) {
++        /* Nobody drives the bus */
++        return 0xff;
++    }
++    SHARED_ARRAY_FIELD_DP32(bus->regs, R_I2CD_CMD, S_TX_CMD, 0);
++    bus->slave_tx_wanted = false;
++    bus->slave_tx_unacked = true;
++    return SHARED_ARRAY_FIELD_EX32(bus->regs, R_I2CD_BYTE_BUF, TX_BUF);
+ }
+ 
+ static void aspeed_i2c_bus_slave_class_init(ObjectClass *klass,
+@@ -1488,6 +1671,8 @@ static void aspeed_i2c_bus_slave_class_init(ObjectClass *klass,
+ 
+     sc->event = aspeed_i2c_bus_slave_event;
+     sc->send_async = aspeed_i2c_bus_slave_send_async;
++    sc->recv_async = aspeed_i2c_bus_slave_recv_async;
++    sc->recv = aspeed_i2c_bus_slave_recv;
+ }
+ 
+ static void aspeed_i2c_bus_reset_hold(Object *obj, ResetType type)
+@@ -1496,6 +1681,10 @@ static void aspeed_i2c_bus_reset_hold(Object *obj, ResetType type)
+ 
+     memset(s->regs, 0, sizeof(s->regs));
+     s->pending_intr_sts = 0;
++    /* The firmware starts anew, so it gets no stop */
++    s->slave_active = false;
++    s->slave_start = false;
++    s->slave_stop = false;
+     i2c_end_transfer(s->bus);
+ }
+ 
+diff --git a/hw/i2c/core.c b/hw/i2c/core.c
+index 54f6bdc..2fa57c6 100644
+--- a/hw/i2c/core.c
++++ b/hw/i2c/core.c
+@@ -116,7 +116,7 @@ bool i2c_scan_bus(I2CBus *bus, uint8_t address, bool broadcast,
+  * without releasing the bus.  If that fails, the bus is still
+  * in a transaction.
+  *
+- * @event must be I2C_START_RECV or I2C_START_SEND.
++ * @event must be one of the I2C_START_* events.
+  */
+ static int i2c_do_start_transfer(I2CBus *bus, uint8_t address,
+                                  enum i2c_event event)
+@@ -156,6 +156,15 @@ static int i2c_do_start_transfer(I2CBus *bus, uint8_t address,
+         int rv;
+ 
+         sc = I2C_SLAVE_GET_CLASS(s);
++        if ((event == I2C_START_SEND_ASYNC && !sc->send_async) ||
++            (event == I2C_START_RECV_ASYNC && !sc->recv_async)) {
++            /* It would never call i2c_ack() */
++            if (bus_scanned) {
++                i2c_end_transfer(bus);
++            }
++            return -1;
++        }
++
+         /* If the bus is already busy, assume this is a repeated
+            start condition.  */
+ 
+@@ -234,6 +243,11 @@ int i2c_start_send_async(I2CBus *bus, uint8_t address)
+     return i2c_do_start_transfer(bus, address, I2C_START_SEND_ASYNC);
+ }
+ 
++int i2c_start_recv_async(I2CBus *bus, uint8_t address)
++{
++    return i2c_do_start_transfer(bus, address, I2C_START_RECV_ASYNC);
++}
++
+ void i2c_end_transfer(I2CBus *bus)
+ {
+     I2CSlaveClass *sc;
+@@ -276,17 +290,31 @@ int i2c_send(I2CBus *bus, uint8_t data)
+ int i2c_send_async(I2CBus *bus, uint8_t data)
+ {
+     I2CNode *node = QLIST_FIRST(&bus->current_devs);
+-    I2CSlave *slave = node->elt;
+-    I2CSlaveClass *sc = I2C_SLAVE_GET_CLASS(slave);
++    I2CSlave *slave;
++    I2CSlaveClass *sc;
+ 
++    if (!node) {
++        return -1;
++    }
++    slave = node->elt;
++    sc = I2C_SLAVE_GET_CLASS(slave);
+     if (!sc->send_async) {
+         return -1;
+     }
+ 
+     trace_i2c_send_async(slave->address, data);
+ 
+-    sc->send_async(slave, data);
++    return sc->send_async(slave, data);
++}
+ 
++int i2c_recv_async(I2CBus *bus)
++{
++    I2CNode *node = QLIST_FIRST(&bus->current_devs);
++
++    if (!node) {
++        return -1;
++    }
++    I2C_SLAVE_GET_CLASS(node->elt)->recv_async(node->elt);
+     return 0;
+ }
+ 
+diff --git a/include/hw/i2c/aspeed_i2c.h b/include/hw/i2c/aspeed_i2c.h
+index 156998e..1f09906 100644
+--- a/include/hw/i2c/aspeed_i2c.h
++++ b/include/hw/i2c/aspeed_i2c.h
+@@ -254,6 +254,19 @@ struct AspeedI2CBus {
+ 
+     uint32_t regs[ASPEED_I2C_NEW_NUM_REG];
+     uint32_t pending_intr_sts;
++    /*
++     * As a target: the firmware has seen a start, and no stop was sent to it
++     * yet. In the old register mode also: the master waits for a byte, or has
++     * one that it did not acknowledge yet; a stop or a start that is held back
++     * until the firmware has cleared the interrupts before it. None of this is
++     * migrated, so a transfer on the way then is lost.
++     */
++    bool slave_active;
++    bool slave_tx_wanted;
++    bool slave_tx_unacked;
++    bool slave_stop;
++    bool slave_start;
++    bool slave_start_recv;
+     uint8_t pool[ASPEED_I2C_BUS_POOL_SIZE];
+     uint64_t dma_dram_offset;
+ };
+@@ -386,6 +399,12 @@ static inline bool aspeed_i2c_bus_is_master(AspeedI2CBus *bus)
+                                    MASTER_EN);
+ }
+ 
++static inline bool aspeed_i2c_bus_is_slave(AspeedI2CBus *bus)
++{
++    return SHARED_ARRAY_FIELD_EX32(bus->regs, aspeed_i2c_bus_ctrl_offset(bus),
++                                   SLAVE_EN);
++}
++
+ static inline bool aspeed_i2c_bus_is_enabled(AspeedI2CBus *bus)
+ {
+     uint32_t ctrl_reg = aspeed_i2c_bus_ctrl_offset(bus);
+diff --git a/include/hw/i2c/i2c.h b/include/hw/i2c/i2c.h
+index dd5930f..ca76884 100644
+--- a/include/hw/i2c/i2c.h
++++ b/include/hw/i2c/i2c.h
+@@ -13,6 +13,7 @@ enum i2c_event {
+     I2C_START_RECV,
+     I2C_START_SEND,
+     I2C_START_SEND_ASYNC,
++    I2C_START_RECV_ASYNC,
+     I2C_FINISH,
+     I2C_NACK /* Masker NACKed a receive byte.  */
+ };
+@@ -29,8 +30,18 @@ struct I2CSlaveClass {
+     /* Master to slave. Returns non-zero for a NAK, 0 for success. */
+     int (*send)(I2CSlave *s, uint8_t data);
+ 
+-    /* Master to slave (asynchronous). Receiving slave must call i2c_ack(). */
+-    void (*send_async)(I2CSlave *s, uint8_t data);
++    /*
++     * Master to slave (asynchronous). Returns non-zero for a NAK. Otherwise
++     * the receiving slave must call i2c_ack().
++     */
++    int (*send_async)(I2CSlave *s, uint8_t data);
++
++    /*
++     * Slave to master (asynchronous). The slave must call i2c_ack() once the
++     * byte is there for recv to return. Asking for another byte acknowledges
++     * the last one, and i2c_nack() refuses it.
++     */
++    void (*recv_async)(I2CSlave *s);
+ 
+     /*
+      * Slave to master.  This cannot fail, the device should always
+@@ -141,6 +152,16 @@ int i2c_start_send(I2CBus *bus, uint8_t address);
+  */
+ int i2c_start_send_async(I2CBus *bus, uint8_t address);
+ 
++/**
++ * i2c_start_recv_async: start an asynchronous 'receive' transfer on an I2C bus.
++ *
++ * @bus: #I2CBus to be used
++ * @address: address of the slave
++ *
++ * Return: 0 on success, -1 on error
++ */
++int i2c_start_recv_async(I2CBus *bus, uint8_t address);
++
+ void i2c_schedule_pending_master(I2CBus *bus);
+ 
+ void i2c_end_transfer(I2CBus *bus);
+@@ -150,6 +171,7 @@ void i2c_bus_master(I2CBus *bus, QEMUBH *bh);
+ void i2c_bus_release(I2CBus *bus);
+ int i2c_send(I2CBus *bus, uint8_t data);
+ int i2c_send_async(I2CBus *bus, uint8_t data);
++int i2c_recv_async(I2CBus *bus);
+ uint8_t i2c_recv(I2CBus *bus);
+ bool i2c_scan_bus(I2CBus *bus, uint8_t address, bool broadcast,
+                   I2CNodeList *current_devs);

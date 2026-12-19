@@ -1,0 +1,366 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Fri, 18 Dec 2026 17:08:33 -0500
+Subject: [PATCH] hw/sd/sdhci: resume SDMA when the next address is written
+
+An SDMA transfer stops at each buffer boundary, raises the DMA interrupt
+and waits for the driver to write the next address to the SDMA System
+Address register.  Since writes to that register are ignored while data
+is transferring, and a paused transfer counts as transferring, it never
+resumes: a driver that uses SDMA across a boundary times out.
+
+Note the pause and accept the address then.  Block size and count stay
+protected while it lasts, as does the address while data is moving.
+
+The new test reads and writes an eMMC across two 4 KiB boundaries.
+---
+ hw/sd/sdhci.c                  |  29 ++++-
+ include/hw/sd/sdhci.h          |   1 +
+ tests/qtest/aspeed-emmc-test.c | 231 +++++++++++++++++++++++++++++++++
+ tests/qtest/meson.build        |   1 +
+ 4 files changed, 261 insertions(+), 1 deletion(-)
+ create mode 100644 tests/qtest/aspeed-emmc-test.c
+
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index a612e5c..d6ae216 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -306,6 +306,7 @@ static void sdhci_reset(SDHCIState *s)
+ 
+     s->data_count = 0;
+     s->stopped_state = sdhc_not_stopped;
++    s->sdma_paused = false;
+     s->pending_insert_state = false;
+     if (object_dynamic_cast(OBJECT(s), TYPE_FSL_ESDHC_BE) ||
+             object_dynamic_cast(OBJECT(s), TYPE_FSL_ESDHC_LE)) {
+@@ -681,6 +682,7 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
+     if (s->blkcnt == 0) {
+         sdhci_end_transfer(s);
+     } else {
++        s->sdma_paused = true;
+         sdhci_update_irq(s);
+     }
+ }
+@@ -710,6 +712,7 @@ static void sdhci_sdma_transfer_single_block(SDHCIState *s)
+ 
+ static void sdhci_sdma_transfer(SDHCIState *s)
+ {
++    s->sdma_paused = false;
+     if ((s->blkcnt == 1) || !(s->trnmod & SDHC_TRNS_MULTI)) {
+         sdhci_sdma_transfer_single_block(s);
+     } else {
+@@ -1164,6 +1167,7 @@ static inline void sdhci_reset_write(SDHCIState *s, uint8_t value)
+                 SDHC_DATA_INHIBIT | SDHC_DAT_LINE_ACTIVE);
+         s->blkgap &= ~(SDHC_STOP_AT_GAP_REQ | SDHC_CONTINUE_REQ);
+         s->stopped_state = sdhc_not_stopped;
++        s->sdma_paused = false;
+         s->norintsts &= ~(SDHC_NIS_WBUFRDY | SDHC_NIS_RBUFRDY |
+                 SDHC_NIS_DMA | SDHC_NIS_TRSCMP | SDHC_NIS_BLKGAP);
+         break;
+@@ -1185,7 +1189,11 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
+ 
+     switch (offset & ~0x3) {
+     case SDHC_SYSAD:
+-        if (!TRANSFERRING_DATA(s->prnsts)) {
++        /*
++         * A transfer paused at a buffer boundary is still in progress, but
++         * this write is what resumes it.
++         */
++        if (!TRANSFERRING_DATA(s->prnsts) || s->sdma_paused) {
+             s->sdmasysad = (s->sdmasysad & mask) | value;
+             MASKED_WRITE(s->sdmasysad, mask, value);
+             /* Writing to last byte of sdmasysad might trigger transfer */
+@@ -1489,6 +1497,24 @@ static const VMStateDescription sdhci_pending_insert_vmstate = {
+     },
+ };
+ 
++static bool sdhci_sdma_paused_vmstate_needed(void *opaque)
++{
++    SDHCIState *s = opaque;
++
++    return s->sdma_paused;
++}
++
++static const VMStateDescription sdhci_sdma_paused_vmstate = {
++    .name = "sdhci/sdma-paused",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = sdhci_sdma_paused_vmstate_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(sdma_paused, SDHCIState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
+ const VMStateDescription sdhci_vmstate = {
+     .name = "sdhci",
+     .version_id = 1,
+@@ -1526,6 +1552,7 @@ const VMStateDescription sdhci_vmstate = {
+     },
+     .subsections = (const VMStateDescription * const []) {
+         &sdhci_pending_insert_vmstate,
++        &sdhci_sdma_paused_vmstate,
+         NULL
+     },
+ };
+diff --git a/include/hw/sd/sdhci.h b/include/hw/sd/sdhci.h
+index a9da620..0c95753 100644
+--- a/include/hw/sd/sdhci.h
++++ b/include/hw/sd/sdhci.h
+@@ -87,6 +87,7 @@ struct SDHCIState {
+     uint16_t data_count;   /* current element in FIFO buffer */
+     uint8_t  stopped_state;/* Current SDHC state */
+     bool     pending_insert_state;
++    bool     sdma_paused;  /* SDMA waits at a buffer boundary for SDMASYSAD */
+     /* Buffer Data Port Register - virtual access point to R and W buffers */
+     /* Software Reset Register - always reads as 0 */
+     /* Force Event Auto CMD12 Error Interrupt Reg - write only */
+diff --git a/tests/qtest/aspeed-emmc-test.c b/tests/qtest/aspeed-emmc-test.c
+new file mode 100644
+index 0000000..f616475
+--- /dev/null
++++ b/tests/qtest/aspeed-emmc-test.c
+@@ -0,0 +1,231 @@
++/*
++ * QTest testcase for the eMMC on an ASPEED AST2600 and its SDHCI controller
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "libqtest.h"
++#include "libqos/sdhci-cmd.h"
++
++#define EMMC_BASE       0x1e750100
++#define DRAM_BASE       0x80000000
++
++#define SDHC_SYSAD      0x00
++#define SDHC_NORINTSTS  0x30
++#define SDHC_INTSTSEN   0x34
++#define SDHC_TRNS_DMA   0x0001
++#define SDHC_RESET_DATA 0x04
++
++#define NIS_TRSCMP      0x0002
++#define NIS_DMA         0x0008
++
++#define CMD(n)          ((n) << 8)
++#define CMD_R1          0x2     /* 48 bits, no busy signal */
++#define R1_OCR_SECTOR   0x40ff8080
++#define RCA             1
++
++#define BLOCK           512
++#define BOUNDARY        (4 * KiB)       /* BLKSIZE[14:12] = 0 */
++#define IMAGE_SIZE      (4 * MiB)
++
++static char *image;
++
++static void emmc_cmd(QTestState *qts, int cmd, uint32_t arg, uint16_t flags)
++{
++    sdhci_cmd_regs(qts, EMMC_BASE, 0, 0, arg, 0, CMD(cmd) | flags);
++}
++
++static QTestState *emmc_start(const char *args)
++{
++    QTestState *qts = qtest_initf("-machine ast2600-evb %s "
++                                  "-drive file=%s,if=sd,index=2,format=raw",
++                                  args, image);
++
++    qtest_writeb(qts, EMMC_BASE + SDHC_SWRST, SDHC_RESET_ALL);
++    qtest_writew(qts, EMMC_BASE + SDHC_CLKCON, SDHC_CLOCK_SDCLK_EN |
++                 SDHC_CLOCK_INT_STABLE | SDHC_CLOCK_INT_EN);
++    qtest_writel(qts, EMMC_BASE + SDHC_INTSTSEN, 0xffffffff);
++
++    emmc_cmd(qts, 0, 0, 0);
++    emmc_cmd(qts, 1, R1_OCR_SECTOR, SDHC_CMD_RESPONSE);
++    emmc_cmd(qts, 2, 0, SDHC_CMD_RESPONSE);
++    emmc_cmd(qts, 3, RCA << 16, SDHC_CMD_RESPONSE);
++    emmc_cmd(qts, 7, RCA << 16, SDHC_CMD_RESPONSE);
++    return qts;
++}
++
++/* Interrupt status, cleared as it is read */
++static uint16_t take_status(QTestState *qts)
++{
++    uint16_t sts = qtest_readw(qts, EMMC_BASE + SDHC_NORINTSTS);
++
++    qtest_writew(qts, EMMC_BASE + SDHC_NORINTSTS, sts);
++    return sts & (NIS_DMA | NIS_TRSCMP);
++}
++
++static void start_sdma(QTestState *qts, uint32_t addr, int blocks, bool read)
++{
++    take_status(qts);
++    qtest_writel(qts, EMMC_BASE + SDHC_SYSAD, addr);
++    sdhci_cmd_regs(qts, EMMC_BASE, BLOCK, blocks, 0,
++                   SDHC_TRNS_DMA | SDHC_TRNS_BLK_CNT_EN | SDHC_TRNS_MULTI |
++                   (read ? SDHC_TRNS_READ : 0),
++                   CMD(read ? 18 : 25) | SDHC_CMD_DATA_PRESENT | CMD_R1);
++}
++
++static void fill(uint8_t *buf, size_t len, uint8_t seed)
++{
++    for (size_t i = 0; i < len; i++) {
++        buf[i] = seed + i / BLOCK * 7 + i;
++    }
++}
++
++static void image_io(uint8_t *buf, size_t len, bool write)
++{
++    int fd = open(image, O_RDWR);
++
++    g_assert_cmpint(fd, >=, 0);
++    g_assert_cmpint(write ? pwrite(fd, buf, len, 0) : pread(fd, buf, len, 0),
++                    ==, len);
++    close(fd);
++}
++
++/*
++ * 17 blocks stop at two 4 KiB boundaries and end with a single block. The
++ * driver may resume at any address, so each part uses its own buffer.
++ */
++#define BLOCKS  17
++#define LEN     (BLOCKS * BLOCK)
++#define PARTS   3
++
++static uint32_t part_addr(int part)
++{
++    return DRAM_BASE + MiB * (part + 1);
++}
++
++static size_t part_len(int part)
++{
++    return MIN(BOUNDARY, LEN - part * BOUNDARY);
++}
++
++static void run_parts(QTestState *qts, bool read)
++{
++    for (int i = 0; i < PARTS; i++) {
++        if (i == 0) {
++            start_sdma(qts, part_addr(i), BLOCKS, read);
++        } else {
++            qtest_writel(qts, EMMC_BASE + SDHC_SYSAD, part_addr(i));
++        }
++        if (i < PARTS - 1) {
++            g_assert_cmphex(take_status(qts), ==, NIS_DMA);
++            g_assert_cmphex(qtest_readl(qts, EMMC_BASE + SDHC_SYSAD), ==,
++                            part_addr(i) + BOUNDARY);
++        } else {
++            g_assert_cmphex(take_status(qts) & NIS_TRSCMP, ==, NIS_TRSCMP);
++        }
++        g_assert_cmpint(qtest_readw(qts, EMMC_BASE + SDHC_BLKCNT), ==,
++                        BLOCKS - MIN(BLOCKS, (i + 1) * BOUNDARY / BLOCK));
++    }
++}
++
++/*
++ * With no transfer paused, one in progress keeps its address. This one has no
++ * DMA, so it stays in progress until the data port is read.
++ */
++static void check_address_kept(QTestState *qts)
++{
++    uint32_t addr = qtest_readl(qts, EMMC_BASE + SDHC_SYSAD);
++
++    emmc_cmd(qts, 12, 0, CMD_R1);
++    sdhci_cmd_regs(qts, EMMC_BASE, BLOCK, BLOCKS, 0,
++                   SDHC_TRNS_BLK_CNT_EN | SDHC_TRNS_MULTI | SDHC_TRNS_READ,
++                   CMD(18) | SDHC_CMD_DATA_PRESENT | CMD_R1);
++    qtest_writel(qts, EMMC_BASE + SDHC_SYSAD, DRAM_BASE);
++    g_assert_cmphex(qtest_readl(qts, EMMC_BASE + SDHC_SYSAD), ==, addr);
++    g_assert_cmpint(qtest_readw(qts, EMMC_BASE + SDHC_BLKCNT), ==, BLOCKS);
++}
++
++static void test_sdma_read(void)
++{
++    g_autofree uint8_t *want = g_malloc(LEN);
++    g_autofree uint8_t *got = g_malloc(LEN);
++    QTestState *qts;
++
++    fill(want, LEN, 0x11);
++    image_io(want, LEN, true);
++    qts = emmc_start("");
++    run_parts(qts, true);
++    for (int i = 0; i < PARTS; i++) {
++        qtest_memread(qts, part_addr(i), got + i * BOUNDARY, part_len(i));
++    }
++    g_assert_cmpmem(got, LEN, want, LEN);
++    check_address_kept(qts);
++    qtest_quit(qts);
++}
++
++static void test_sdma_write(void)
++{
++    g_autofree uint8_t *want = g_malloc(LEN);
++    g_autofree uint8_t *got = g_malloc(LEN);
++    QTestState *qts = emmc_start("");
++
++    fill(want, LEN, 0x55);
++    for (int i = 0; i < PARTS; i++) {
++        qtest_memwrite(qts, part_addr(i), want + i * BOUNDARY, part_len(i));
++    }
++    run_parts(qts, false);
++    qtest_quit(qts);
++    image_io(got, LEN, false);
++    g_assert_cmpmem(got, LEN, want, LEN);
++}
++
++/* While it is paused, a transfer keeps its block size and count */
++static void test_sdma_paused_blksize(void)
++{
++    QTestState *qts = emmc_start("");
++
++    start_sdma(qts, part_addr(0), BLOCKS, true);
++    g_assert_cmphex(take_status(qts), ==, NIS_DMA);
++    qtest_writew(qts, EMMC_BASE + SDHC_BLKSIZE, 16);
++    qtest_writew(qts, EMMC_BASE + SDHC_BLKCNT, 99);
++    g_assert_cmpint(qtest_readw(qts, EMMC_BASE + SDHC_BLKSIZE), ==, BLOCK);
++    g_assert_cmpint(qtest_readw(qts, EMMC_BASE + SDHC_BLKCNT), ==,
++                    BLOCKS - BOUNDARY / BLOCK);
++    qtest_quit(qts);
++}
++
++/* A data reset ends the pause */
++static void test_sdma_paused_reset(void)
++{
++    QTestState *qts = emmc_start("");
++
++    start_sdma(qts, part_addr(0), BLOCKS, true);
++    g_assert_cmphex(take_status(qts), ==, NIS_DMA);
++    qtest_writeb(qts, EMMC_BASE + SDHC_SWRST, SDHC_RESET_DATA);
++    check_address_kept(qts);
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    int fd, ret;
++
++    g_test_init(&argc, &argv, NULL);
++    fd = g_file_open_tmp("aspeed-emmc-XXXXXX", &image, NULL);
++    g_assert_cmpint(fd, >=, 0);
++    g_assert_cmpint(ftruncate(fd, IMAGE_SIZE), ==, 0);
++    close(fd);
++
++    qtest_add_func("/aspeed-emmc/sdma/read", test_sdma_read);
++    qtest_add_func("/aspeed-emmc/sdma/write", test_sdma_write);
++    qtest_add_func("/aspeed-emmc/sdma/paused-blksize",
++                   test_sdma_paused_blksize);
++    qtest_add_func("/aspeed-emmc/sdma/paused-reset", test_sdma_paused_reset);
++
++    ret = g_test_run();
++    unlink(image);
++    g_free(image);
++    return ret;
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 49c66f0..5c3e37f 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -226,6 +226,7 @@ qtests_npcm8xx = \
+   ['npcm_gmac-test']
+ qtests_aspeed = \
+   ['aspeed_gpio-test',
++   'aspeed-emmc-test',
+    'aspeed-vhub-test',
+    'aspeed_hace-test',
+    'aspeed_lpc-test',

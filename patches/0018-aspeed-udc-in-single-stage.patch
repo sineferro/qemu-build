@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 16:54:45 -0500
+Subject: [PATCH] hw/usb/aspeed-udc: support IN endpoints in single-stage DMA
+ mode
+
+The model ran IN endpoints only in descriptor mode.  With descriptor
+mode off (single-stage, one buffer per kick), a kick on an IN endpoint
+was taken for an OUT kick: a parked host IN packet was treated as OUT
+data, and no IN data ever reached the host.  The hardware offers the mode
+for both directions.
+
+Add the IN half of single-stage mode, mirroring OUT: the driver writes
+the buffer address to DMA_BUFF and arms it by writing PKT_SIZE with the
+kick to DMA_STS; the model sends PKT_SIZE bytes as one packet, clears
+the kick, reports the engine idle and raises the endpoint ack.  A short
+packet ends the transfer; a full-sized one keeps the host packet parked
+for the next kick.  The mode follows the endpoint's direction, so OUT
+is unchanged.
+
+The qtest runs a single-stage IN endpoint three ways:
+armed before the host asks, armed after the host packet is parked, and
+a full-sized packet followed by a short one in one transfer.  All three
+fail without this change.
+---
+ hw/usb/aspeed-udc.c               |  64 ++++++++++++++----
+ tests/qtest/aspeed-udc-dma-test.c | 107 ++++++++++++++++++++++++++++++
+ 2 files changed, 157 insertions(+), 14 deletions(-)
+
+diff --git a/hw/usb/aspeed-udc.c b/hw/usb/aspeed-udc.c
+index 450b340..90b6af9 100644
+--- a/hw/usb/aspeed-udc.c
++++ b/hw/usb/aspeed-udc.c
+@@ -566,6 +566,37 @@ static AspeedUDCXferResult aspeed_udc_ep_xfer_in(AspeedUDCState *s, int ep,
+     return done ? ASPEED_UDC_XFER_DONE : ASPEED_UDC_XFER_MORE;
+ }
+ 
++/*
++ * IN transfer, single-stage mode: send the PKT_SIZE bytes the guest gadget
++ * driver armed at the endpoint's buffer, as one packet per kick.  A packet
++ * shorter than the maximum packet size ends the transfer.
++ */
++static AspeedUDCXferResult aspeed_udc_ep_xfer_in_single(AspeedUDCState *s,
++                                                        int ep, USBPacket *p)
++{
++    AspeedUDCEP *e = &s->ep[ep];
++    uint32_t mps = FIELD_EX32(e->regs[R_EP_CONFIG], EP_CONFIG, MAX_PKT);
++    uint32_t len = FIELD_EX32(e->regs[R_EP_DMA_STS], EP_DMA_STS, PKT_SIZE);
++    uint32_t space = p->iov.size - (uint32_t)p->actual_length;
++
++    if (mps == 0) {
++        mps = ASPEED_UDC_EP_MAXPKT;
++    }
++    if (!aspeed_udc_ep_copy_to_pkt(s, ep, e->regs[R_EP_DMA_BUFF],
++                                   MIN(len, space), p)) {
++        return ASPEED_UDC_XFER_ERROR;
++    }
++    e->regs[R_EP_DMA_STS] = FIELD_DP32(e->regs[R_EP_DMA_STS],
++                                       EP_DMA_STS, WPTR, 0);
++    e->regs[R_EP_DMA_CTRL] = FIELD_DP32(e->regs[R_EP_DMA_CTRL], EP_DMA_CTRL,
++                                        PROC_STS, EP_DMA_CTRL_STS_TX_IDLE);
++    aspeed_udc_raise_ep_ack(s, ep);
++    if (len < mps || (uint32_t)p->actual_length >= p->iov.size) {
++        return ASPEED_UDC_XFER_DONE;
++    }
++    return ASPEED_UDC_XFER_MORE;
++}
++
+ /*
+  * OUT transfer: receive data from the host by copying its OUT packet into the
+  * buffer the guest gadget driver set up (single-stage mode).
+@@ -666,22 +697,24 @@ static void aspeed_udc_ep_in_kick(AspeedUDCState *s, int ep, uint32_t val)
+ }
+ 
+ /*
+- * OUT kick: the guest gadget driver wrote EP_DMA_STS to give us a buffer for
+- * OUT data. If an OUT packet is already waiting (parked because there was no
+- * buffer before), copy its data into the buffer now and finish it. If the
+- * packet has more data than fits, keep it parked and wait for the next buffer.
++ * Single-stage kick: the guest gadget driver wrote EP_DMA_STS to arm the
++ * endpoint's buffer, with OUT room or IN data.  If a packet is already
++ * waiting (parked because nothing was armed before), move its data now and
++ * finish it.  If it needs more, keep it parked and wait for the next kick.
+  */
+-static void aspeed_udc_ep_out_kick(AspeedUDCState *s, int ep)
++static void aspeed_udc_ep_single_kick(AspeedUDCState *s, int ep)
+ {
+     AspeedUDCEP *e = &s->ep[ep];
+     USBPacket *p = e->pkt;
++    bool out = FIELD_EX32(e->regs[R_EP_CONFIG], EP_CONFIG, DIR_OUT);
+ 
+-    /* nothing to do unless an OUT packet is waiting and a buffer is ready */
++    /* nothing to do unless a packet is waiting and the buffer is armed */
+     if (!p || !FIELD_EX32(e->regs[R_EP_DMA_STS], EP_DMA_STS, WPTR)) {
+         return;
+     }
+ 
+-    switch (aspeed_udc_ep_xfer_out(s, ep, p)) {
++    switch (out ? aspeed_udc_ep_xfer_out(s, ep, p) :
++                  aspeed_udc_ep_xfer_in_single(s, ep, p)) {
+     case ASPEED_UDC_XFER_DONE:
+         e->pkt = NULL;
+         p->status = USB_RET_SUCCESS;
+@@ -737,9 +770,9 @@ static void aspeed_udc_ep_write(void *opaque, hwaddr offset, uint64_t data,
+             /* IN, descriptor-list mode */
+             aspeed_udc_ep_in_kick(s, e->index, val);
+         } else {
+-            /* OUT, single-stage mode */
++            /* single-stage mode, OUT or IN by the endpoint's direction */
+             e->regs[reg] = val;
+-            aspeed_udc_ep_out_kick(s, e->index);
++            aspeed_udc_ep_single_kick(s, e->index);
+         }
+         break;
+     default:
+@@ -891,20 +924,23 @@ static void aspeed_udc_ep_data_in(AspeedUDCState *s, int ep, USBPacket *p)
+     AspeedUDCEP *e = &s->ep[ep];
+     uint32_t rptr = FIELD_EX32(e->regs[R_EP_DMA_STS], EP_DMA_STS, RPTR);
+     uint32_t wptr = FIELD_EX32(e->regs[R_EP_DMA_STS], EP_DMA_STS, WPTR);
++    bool single = !FIELD_EX32(e->regs[R_EP_DMA_CTRL], EP_DMA_CTRL,
++                              DESC_OP_EN);
+ 
+-    if (rptr == wptr) {
++    if (single ? !wptr : rptr == wptr) {
+         /*
+          * No IN data is queued yet. Save the packet and return ASYNC
+          * instead of NAK. A NAK would make the host retry slowly.
+-         * aspeed_udc_ep_in_kick() serves and completes this packet later,
+-         * once the guest gadget driver queues descriptors.
++         * The next kick serves and completes this packet, once the guest
++         * gadget driver queues descriptors or arms the buffer.
+          */
+         e->pkt = p;
+         p->status = USB_RET_ASYNC;
+         return;
+     }
+ 
+-    switch (aspeed_udc_ep_xfer_in(s, ep, p)) {
++    switch (single ? aspeed_udc_ep_xfer_in_single(s, ep, p) :
++                     aspeed_udc_ep_xfer_in(s, ep, p)) {
+     case ASPEED_UDC_XFER_DONE:
+         p->status = USB_RET_SUCCESS;
+         break;
+@@ -932,7 +968,7 @@ static void aspeed_udc_ep_data_out(AspeedUDCState *s, int ep, USBPacket *p)
+          * No OUT buffer is ready yet. Save the packet and return ASYNC
+          * instead of NAK. Writing now could use an old buffer address and
+          * lose the data (for example a mass-storage CBW). A NAK would make
+-         * the host retry slowly. aspeed_udc_ep_out_kick() delivers this
++         * the host retry slowly. aspeed_udc_ep_single_kick() delivers this
+          * packet later, once the guest gadget driver sets up a buffer.
+          */
+         e->pkt = p;
+diff --git a/tests/qtest/aspeed-udc-dma-test.c b/tests/qtest/aspeed-udc-dma-test.c
+index 416d3d6..2cba9b0 100644
+--- a/tests/qtest/aspeed-udc-dma-test.c
++++ b/tests/qtest/aspeed-udc-dma-test.c
+@@ -65,6 +65,15 @@ static bool udc_irq(QTestState *qts)
+     return qtest_get_irq(qts, 1);
+ }
+ 
++static void fill(uint8_t *buf, int len, uint8_t seed)
++{
++    int i;
++
++    for (i = 0; i < len; i++) {
++        buf[i] = seed + i * 7;
++    }
++}
++
+ /* One descriptor-mode bulk IN transfer on pool endpoint 0 */
+ static void bulk_in_desc(EhciMini *e)
+ {
+@@ -118,6 +127,100 @@ static void test_pool_ack_masked_endpoint(void)
+     qtest_quit(qts);
+ }
+ 
++/* Pool endpoint 0 as a single-stage (descriptor mode off) IN endpoint */
++static void in_single_setup(QTestState *qts, uint16_t mps)
++{
++    qtest_writel(qts, UDC_EP(0, EP_CONFIG),
++                 EP_CFG_ENABLE | EP_CFG_NUM(1) | EP_CFG_MPS(mps));
++    qtest_writel(qts, UDC_EP(0, EP_DMA_CTRL), 0);
++    qtest_writel(qts, UDC_EP(0, EP_DMA_BUFF), EP_BUF);
++}
++
++/* What a driver does to send @len bytes: size, then size with the kick */
++static void in_single_kick(QTestState *qts, const uint8_t *buf, uint32_t len)
++{
++    qtest_memwrite(qts, EP_BUF, buf, len);
++    qtest_writel(qts, UDC_EP(0, EP_DMA_STS), EP_STS_SIZE(len));
++    qtest_writel(qts, UDC_EP(0, EP_DMA_STS), EP_STS_SIZE(len) | EP_STS_KICK);
++}
++
++static void test_in_single_armed(void)
++{
++    uint8_t data[90], got[512];
++    EhciMini e;
++    QTestState *qts = start(&e, EP_ACK_IER_ALL);
++
++    fill(data, sizeof(data), 1);
++    in_single_setup(qts, 512);
++    in_single_kick(qts, data, sizeof(data));
++    g_assert_cmpint(ehci_mini_bulk(&e, 0, 1, 512, true, got, sizeof(got)), ==,
++                    sizeof(data));
++    g_assert_cmpmem(got, sizeof(data), data, sizeof(data));
++    g_assert_cmphex(qtest_readl(qts, UDC_EP_ACK_ISR), ==, 1);
++    g_assert_cmphex(qtest_readl(qts, UDC_EP(0, EP_DMA_STS)) & 0xff, ==, 0);
++    qtest_quit(qts);
++}
++
++/* The host asks first: the packet waits for the driver's kick */
++typedef struct Kick {
++    QTestState *qts;
++    const uint8_t *buf;
++    uint32_t len[2];
++    int polls;
++    int sent;
++} Kick;
++
++static void kick_poll(void *opaque)
++{
++    Kick *k = opaque;
++
++    if (++k->polls % 3 || k->sent == ARRAY_SIZE(k->len) ||
++        !k->len[k->sent]) {
++        return;
++    }
++    in_single_kick(k->qts, k->buf + (k->sent ? k->len[0] : 0),
++                   k->len[k->sent]);
++    qtest_writel(k->qts, UDC_EP_ACK_ISR, 1);
++    k->sent++;
++}
++
++static void test_in_single_parked(void)
++{
++    uint8_t data[100], got[512];
++    EhciMini e;
++    QTestState *qts = start(&e, EP_ACK_IER_ALL);
++    Kick k = { .qts = qts, .buf = data, .len = { 40 } };
++
++    fill(data, sizeof(data), 2);
++    in_single_setup(qts, 64);
++    e.poll = kick_poll;
++    e.poll_opaque = &k;
++    g_assert_cmpint(ehci_mini_bulk(&e, 0, 1, 64, true, got, sizeof(got)), ==,
++                    40);
++    g_assert_cmpint(k.sent, ==, 1);
++    g_assert_cmpmem(got, 40, data, 40);
++    qtest_quit(qts);
++}
++
++/* A full-sized packet does not end the transfer; the short one does */
++static void test_in_single_two_kicks(void)
++{
++    uint8_t data[100], got[512];
++    EhciMini e;
++    QTestState *qts = start(&e, EP_ACK_IER_ALL);
++    Kick k = { .qts = qts, .buf = data, .len = { 64, 36 } };
++
++    fill(data, sizeof(data), 3);
++    in_single_setup(qts, 64);
++    e.poll = kick_poll;
++    e.poll_opaque = &k;
++    g_assert_cmpint(ehci_mini_bulk(&e, 0, 1, 64, true, got, sizeof(got)), ==,
++                    100);
++    g_assert_cmpint(k.sent, ==, 2);
++    g_assert_cmpmem(got, 100, data, 100);
++    qtest_quit(qts);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -131,6 +234,10 @@ int main(int argc, char **argv)
+                    test_pool_ack_follows_endpoints);
+     qtest_add_func("/aspeed-udc/dma/pool-ack-masked-endpoint",
+                    test_pool_ack_masked_endpoint);
++    qtest_add_func("/aspeed-udc/dma/in-single-armed", test_in_single_armed);
++    qtest_add_func("/aspeed-udc/dma/in-single-parked", test_in_single_parked);
++    qtest_add_func("/aspeed-udc/dma/in-single-two-kicks",
++                   test_in_single_two_kicks);
+ 
+     return g_test_run();
+ }

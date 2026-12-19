@@ -1,0 +1,10 @@
+# Downloads, trees and outputs. Nothing built or fetched is committed.
+# /dl and /tools have no trailing slash so that symlinks to them in clones match too.
+/dl
+/src/
+/build/
+/out/
+/tools
+/logs/
+/tmp/
+/dist/

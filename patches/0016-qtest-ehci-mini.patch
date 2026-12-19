@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 12:49:11 -0500
+Subject: [PATCH] tests/qtest/libqos: add a minimal EHCI driver
+
+Device models that sit behind an EHCI, such as USB device controllers
+and redirected devices, can only be tested by driving the controller's
+asynchronous schedule from the test.  libqos has no such driver; each
+test would otherwise carry its own copy.
+
+ehci-mini runs one queue head on the asynchronous schedule: high-speed
+control transfers (setup, optional data, status) and single bulk qTDs,
+plus port reset and connect status.  It polls against a wall-clock
+deadline, not a step count, so a device that completes from another
+process (a usbredir peer) gets the time it needs, and an optional poll
+hook lets a test serve the device side while the host side waits.
+---
+ tests/qtest/libqos/ehci-mini.c | 193 +++++++++++++++++++++++++++++++++
+ tests/qtest/libqos/ehci-mini.h |  51 +++++++++
+ tests/qtest/libqos/meson.build |   1 +
+ 3 files changed, 245 insertions(+)
+ create mode 100644 tests/qtest/libqos/ehci-mini.c
+ create mode 100644 tests/qtest/libqos/ehci-mini.h
+
+diff --git a/tests/qtest/libqos/ehci-mini.c b/tests/qtest/libqos/ehci-mini.c
+new file mode 100644
+index 0000000..b3d9d38
+--- /dev/null
++++ b/tests/qtest/libqos/ehci-mini.c
+@@ -0,0 +1,193 @@
++/*
++ * A minimal EHCI driver for qtests: one queue head on the asynchronous
++ * schedule, high-speed control and bulk transfers.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "ehci-mini.h"
++#include "hw/usb/ehci-regs.h"
++
++#define QH_OFF              0x0000
++#define SETUP_OFF           0x0100
++#define TD_OFF(n)           (0x0200 + (n) * 0x20)
++#define DATA_OFF            0x2000
++
++#define NLPTR_T             1
++#define NLPTR_QH            (1 << 1)
++#define QH_EPCHAR_H         (1 << 15)
++#define QH_EPCHAR_DTC       (1 << 14)
++#define QH_EPCHAR_EPS_HIGH  (2 << 12)
++#define QTD_PID_OUT         (0 << 8)
++#define QTD_PID_IN          (1 << 8)
++#define QTD_PID_SETUP       (2 << 8)
++#define QTD_ACTIVE          (1 << 7)
++#define QTD_HALTED          (1 << 6)
++#define QTD_CERR3           (3 << 10)
++#define QTD_TOGGLE          (1u << 31)
++#define QTD_BYTES(t)        (((t) >> 16) & 0x7fff)
++
++#define PORTSC(e, n)        ((e)->op + 0x44 + 4 * (n))
++
++void ehci_mini_init(EhciMini *e, QTestState *qts, uint64_t base, uint64_t mem)
++{
++    e->qts = qts;
++    e->op = base + (qtest_readl(qts, base + CAPLENGTH) & 0xff);
++    e->mem = mem;
++    e->poll = NULL;
++    e->poll_opaque = NULL;
++    e->timeout_us = 10 * G_USEC_PER_SEC;
++}
++
++bool ehci_mini_connected(EhciMini *e, int port)
++{
++    return qtest_readl(e->qts, PORTSC(e, port)) & PORTSC_CONNECT;
++}
++
++bool ehci_mini_port_reset(EhciMini *e, int port)
++{
++    qtest_writel(e->qts, PORTSC(e, port), PORTSC_PPOWER | PORTSC_PRESET);
++    qtest_writel(e->qts, PORTSC(e, port), PORTSC_PPOWER);
++    return qtest_readl(e->qts, PORTSC(e, port)) & PORTSC_PED;
++}
++
++static void qtd(EhciMini *e, int n, bool last, uint32_t token, uint32_t len,
++                uint64_t buf)
++{
++    uint64_t at = e->mem + TD_OFF(n);
++
++    qtest_writel(e->qts, at + 0x00, last ? NLPTR_T : e->mem + TD_OFF(n + 1));
++    qtest_writel(e->qts, at + 0x04, NLPTR_T);
++    qtest_writel(e->qts, at + 0x08,
++                 token | (len << 16) | QTD_CERR3 | QTD_ACTIVE);
++    qtest_writel(e->qts, at + 0x0c, buf);
++    qtest_writel(e->qts, at + 0x10, (buf & ~0xfffULL) + 0x1000);
++    qtest_writel(e->qts, at + 0x14, (buf & ~0xfffULL) + 0x2000);
++    qtest_writel(e->qts, at + 0x18, (buf & ~0xfffULL) + 0x3000);
++    qtest_writel(e->qts, at + 0x1c, (buf & ~0xfffULL) + 0x4000);
++}
++
++static uint32_t qtd_token(EhciMini *e, int n)
++{
++    return qtest_readl(e->qts, e->mem + TD_OFF(n) + 0x08);
++}
++
++static bool any_halted(EhciMini *e, int last)
++{
++    int i;
++
++    for (i = 0; i <= last; i++) {
++        if (qtd_token(e, i) & QTD_HALTED) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool retired(EhciMini *e, int last)
++{
++    return any_halted(e, last) || !(qtd_token(e, last) & QTD_ACTIVE);
++}
++
++/*
++ * Runs the qTD chain from TD 0 until TD @last retires, a qTD halts or the
++ * time is up.
++ */
++static bool run(EhciMini *e, uint8_t addr, uint8_t ep, uint16_t mps, int last)
++{
++    uint64_t qh = e->mem + QH_OFF;
++    int64_t deadline = g_get_monotonic_time() + e->timeout_us;
++    bool done = false;
++
++    qtest_writel(e->qts, qh + 0x00, qh | NLPTR_QH);
++    qtest_writel(e->qts, qh + 0x04, (mps << 16) | (ep << 8) | addr |
++                 QH_EPCHAR_H | QH_EPCHAR_DTC | QH_EPCHAR_EPS_HIGH);
++    qtest_writel(e->qts, qh + 0x08, 1u << 30);
++    qtest_writel(e->qts, qh + 0x0c, 0);
++    qtest_writel(e->qts, qh + 0x10, e->mem + TD_OFF(0));
++    qtest_writel(e->qts, qh + 0x14, NLPTR_T);
++    qtest_writel(e->qts, qh + 0x18, 0);
++
++    qtest_writel(e->qts, e->op + ASYNCLISTADDR, qh);
++    qtest_writel(e->qts, e->op + USBCMD, USBCMD_RUNSTOP | USBCMD_ASE);
++    while (!done && g_get_monotonic_time() < deadline) {
++        qtest_clock_step(e->qts, 1000 * 1000);
++        if (e->poll) {
++            e->poll(e->poll_opaque);
++        }
++        done = retired(e, last);
++    }
++    qtest_writel(e->qts, e->op + USBCMD, 0);
++    qtest_clock_step(e->qts, 1000 * 1000);
++    return done;
++}
++
++static int result(EhciMini *e, int n, uint32_t len, bool done)
++{
++    uint32_t token = qtd_token(e, n);
++
++    if (!done) {
++        return EHCI_MINI_TIMEOUT;
++    }
++    if (token & QTD_HALTED) {
++        return EHCI_MINI_HALTED;
++    }
++    return len - QTD_BYTES(token);
++}
++
++int ehci_mini_control(EhciMini *e, uint8_t addr, const uint8_t setup[8],
++                      void *data)
++{
++    uint16_t len = setup[6] | setup[7] << 8;
++    bool in = setup[0] & 0x80;
++    uint64_t buf = e->mem + DATA_OFF;
++    int n = 0, got;
++    bool done;
++
++    g_assert_cmpint(len, <=, EHCI_MINI_DATA_MAX);
++    qtest_memwrite(e->qts, e->mem + SETUP_OFF, setup, 8);
++    qtd(e, n++, false, QTD_PID_SETUP, 8, e->mem + SETUP_OFF);
++    if (len) {
++        if (!in) {
++            qtest_memwrite(e->qts, buf, data, len);
++        }
++        qtd(e, n++, false, QTD_TOGGLE | (in ? QTD_PID_IN : QTD_PID_OUT),
++            len, buf);
++    }
++    qtd(e, n, true, QTD_TOGGLE | (len && in ? QTD_PID_OUT : QTD_PID_IN),
++        0, 0);
++    done = run(e, addr, 0, 64, n);
++    if (!done) {
++        return EHCI_MINI_TIMEOUT;
++    }
++    if (any_halted(e, n)) {
++        return EHCI_MINI_HALTED;
++    }
++    if (!len) {
++        return 0;
++    }
++    got = result(e, 1, len, true);
++    if (got > 0 && in) {
++        qtest_memread(e->qts, buf, data, got);
++    }
++    return got;
++}
++
++int ehci_mini_bulk(EhciMini *e, uint8_t addr, uint8_t ep, uint16_t mps,
++                   bool in, void *buf, uint32_t len)
++{
++    uint64_t at = e->mem + DATA_OFF;
++    int got;
++
++    g_assert_cmpint(len, <=, EHCI_MINI_DATA_MAX);
++    if (!in && len) {
++        qtest_memwrite(e->qts, at, buf, len);
++    }
++    qtd(e, 0, true, in ? QTD_PID_IN : QTD_PID_OUT, len, at);
++    got = result(e, 0, len, run(e, addr, ep, mps, 0));
++    if (got > 0 && in) {
++        qtest_memread(e->qts, at, buf, got);
++    }
++    return got;
++}
+diff --git a/tests/qtest/libqos/ehci-mini.h b/tests/qtest/libqos/ehci-mini.h
+new file mode 100644
+index 0000000..cf106bd
+--- /dev/null
++++ b/tests/qtest/libqos/ehci-mini.h
+@@ -0,0 +1,51 @@
++/*
++ * A minimal EHCI driver for qtests: one queue head on the asynchronous
++ * schedule, high-speed control and bulk transfers.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef LIBQOS_EHCI_MINI_H
++#define LIBQOS_EHCI_MINI_H
++
++#include "../libqtest.h"
++
++#define EHCI_MINI_MEM_SIZE  0x6000
++#define EHCI_MINI_DATA_MAX  0x4000
++
++/* Results of a transfer, besides a non-negative byte count */
++#define EHCI_MINI_HALTED    (-1)
++#define EHCI_MINI_TIMEOUT   (-2)
++
++typedef void EhciMiniPoll(void *opaque);
++
++typedef struct EhciMini {
++    QTestState *qts;
++    uint64_t op;
++    uint64_t mem;
++    /* Called on every polling round, e.g. to serve another QEMU */
++    EhciMiniPoll *poll;
++    void *poll_opaque;
++    /* Wall-clock bound on one transfer */
++    int64_t timeout_us;
++} EhciMini;
++
++/*
++ * @base is the controller's capability registers; @mem is
++ * EHCI_MINI_MEM_SIZE bytes of guest RAM the driver may use.
++ */
++void ehci_mini_init(EhciMini *e, QTestState *qts, uint64_t base, uint64_t mem);
++bool ehci_mini_connected(EhciMini *e, int port);
++/* Resets @port; returns whether it came out enabled. */
++bool ehci_mini_port_reset(EhciMini *e, int port);
++/*
++ * Runs one control transfer; @data is read for OUT and written for IN.
++ * Returns the data stage length, or EHCI_MINI_HALTED or EHCI_MINI_TIMEOUT.
++ */
++int ehci_mini_control(EhciMini *e, uint8_t addr, const uint8_t setup[8],
++                      void *data);
++/* Runs one bulk qTD of @len bytes; same results as ehci_mini_control(). */
++int ehci_mini_bulk(EhciMini *e, uint8_t addr, uint8_t ep, uint16_t mps,
++                   bool in, void *buf, uint32_t len);
++
++#endif
+diff --git a/tests/qtest/libqos/meson.build b/tests/qtest/libqos/meson.build
+index 96f2fc4..3c5bae8 100644
+--- a/tests/qtest/libqos/meson.build
++++ b/tests/qtest/libqos/meson.build
+@@ -24,6 +24,7 @@ libqos_srcs = files(
+ 
+         # usb
+         'usb.c',
++        'ehci-mini.c',
+ 
+         # qgraph devices:
+         'e1000e.c',

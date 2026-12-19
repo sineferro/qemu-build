@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 16:53:06 -0500
+Subject: [PATCH] hw/usb/aspeed-udc: derive the endpoint pool interrupt bits
+
+ISR bits 16 and 17 summarise the per-endpoint ack and nak status
+registers.  The model latched bit 16 on every endpoint ack and cleared
+it only on a write to ISR.  After an endpoint is acknowledged in
+EP_ACK_ISR, the interrupt line therefore stays high with no endpoint
+pending.
+
+Derive both bits from EP_ACK_ISR & EP_ACK_IER and EP_NAK_ISR &
+EP_NAK_IER, on reads of ISR and for the interrupt level, as the
+summary they are.
+
+The qtest enables the interrupts, runs one bulk IN transfer, then
+acknowledges it in EP_ACK_ISR only.
+The pool bit and the interrupt must drop; with the endpoint's ack
+interrupt disabled, the pool bit must not be set at all.  Both cases
+fail without this change.
+---
+ hw/usb/aspeed-udc.c               |  29 ++++++-
+ tests/qtest/aspeed-udc-dma-test.c | 136 ++++++++++++++++++++++++++++++
+ tests/qtest/meson.build           |   3 +-
+ 3 files changed, 163 insertions(+), 5 deletions(-)
+ create mode 100644 tests/qtest/aspeed-udc-dma-test.c
+
+diff --git a/hw/usb/aspeed-udc.c b/hw/usb/aspeed-udc.c
+index fb9b72d..450b340 100644
+--- a/hw/usb/aspeed-udc.c
++++ b/hw/usb/aspeed-udc.c
+@@ -35,6 +35,7 @@ REG32(UDC_FUNC_CTRL, 0x00)
+     FIELD(UDC_FUNC_CTRL, UPSTREAM_EN,       0, 1)
+ REG32(UDC_IER, 0x08)
+ REG32(UDC_ISR, 0x0C)
++    FIELD(UDC_ISR, EP_POOL_NAK,            17, 1)
+     FIELD(UDC_ISR, EP_POOL_ACK,            16, 1)
+     FIELD(UDC_ISR, BUS_RESET,               6, 1)
+     FIELD(UDC_ISR, EP0_IN_ACK,              3, 1)
+@@ -104,15 +105,35 @@ typedef enum {
+     ASPEED_UDC_XFER_ERROR,
+ } AspeedUDCXferResult;
+ 
++/*
++ * The pool bits summarise the per-endpoint status registers: they are set
++ * while an enabled endpoint bit is, and clearing the endpoint bits clears
++ * them.  A driver need not write them back.
++ */
++static uint32_t aspeed_udc_isr(AspeedUDCState *s)
++{
++    uint32_t isr = s->regs[R_UDC_ISR] & ~(R_UDC_ISR_EP_POOL_ACK_MASK |
++                                          R_UDC_ISR_EP_POOL_NAK_MASK);
++
++    if (s->regs[R_UDC_EP_ACK_ISR] & s->regs[R_UDC_EP_ACK_IER]) {
++        isr |= R_UDC_ISR_EP_POOL_ACK_MASK;
++    }
++    if (s->regs[R_UDC_EP_NAK_ISR] & s->regs[R_UDC_EP_NAK_IER]) {
++        isr |= R_UDC_ISR_EP_POOL_NAK_MASK;
++    }
++    return isr;
++}
++
+ static void aspeed_udc_update_irq(AspeedUDCState *s)
+ {
++    uint32_t isr = aspeed_udc_isr(s);
+     bool level;
+ 
+-    level = (s->regs[R_UDC_ISR] & s->regs[R_UDC_IER]) ||
++    level = (isr & s->regs[R_UDC_IER]) ||
+             (s->regs[R_UDC_EP_ACK_ISR] & s->regs[R_UDC_EP_ACK_IER]) ||
+             (s->regs[R_UDC_EP_NAK_ISR] & s->regs[R_UDC_EP_NAK_IER]);
+ 
+-    trace_aspeed_udc_irq(s->regs[R_UDC_ISR], s->regs[R_UDC_IER], level);
++    trace_aspeed_udc_irq(isr, s->regs[R_UDC_IER], level);
+     qemu_set_irq(s->irq, level);
+ }
+ 
+@@ -126,7 +147,6 @@ static void aspeed_udc_raise_ep_ack(AspeedUDCState *s, int ep)
+ {
+     trace_aspeed_udc_ep_ack(ep);
+     s->regs[R_UDC_EP_ACK_ISR] |= BIT(ep);
+-    s->regs[R_UDC_ISR] |= R_UDC_ISR_EP_POOL_ACK_MASK;
+     aspeed_udc_update_irq(s);
+ }
+ 
+@@ -318,7 +338,8 @@ static uint64_t aspeed_udc_read(void *opaque, hwaddr offset, unsigned size)
+     uint32_t reg = offset >> 2;
+     uint32_t val;
+ 
+-    val = aspeed_udc_narrow_read(s->regs[reg], offset, size);
++    val = reg == R_UDC_ISR ? aspeed_udc_isr(s) : s->regs[reg];
++    val = aspeed_udc_narrow_read(val, offset, size);
+     trace_aspeed_udc_read(offset, val);
+ 
+     return val;
+diff --git a/tests/qtest/aspeed-udc-dma-test.c b/tests/qtest/aspeed-udc-dma-test.c
+new file mode 100644
+index 0000000..416d3d6
+--- /dev/null
++++ b/tests/qtest/aspeed-udc-dma-test.c
+@@ -0,0 +1,136 @@
++/*
++ * QTest testcase for the ASPEED UDC endpoint interrupts and DMA modes
++ *
++ * The test plays the gadget driver through the controller's registers,
++ * and the host through EHCI2, on the bus that the gadget is plugged
++ * into.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "libqos/ehci-mini.h"
++
++#define UDC                 0x1E6A2000
++#define UDC_FUNC_CTRL       (UDC + 0x00)
++#define UDC_IER             (UDC + 0x08)
++#define UDC_ISR             (UDC + 0x0c)
++#define UDC_EP_ACK_IER      (UDC + 0x10)
++#define UDC_EP_ACK_ISR      (UDC + 0x18)
++#define UDC_EP(i, r)        (UDC + 0x200 + (i) * 0x10 + (r))
++#define EP_CONFIG           0x0
++#define EP_DMA_CTRL         0x4
++#define EP_DMA_BUFF         0x8
++#define EP_DMA_STS          0xc
++
++#define ISR_BUS_RESET       (1 << 6)
++#define ISR_EP_POOL_ACK     (1 << 16)
++#define IER_DRIVER          0x1ffeb
++#define EP_ACK_IER_ALL      0x7ffff
++#define EP_CFG_ENABLE       (1 << 0)
++#define EP_CFG_NUM(n)       ((n) << 8)
++#define EP_CFG_MPS(n)       ((n) << 16)
++#define EP_DESC_OP_EN       (1 << 0)
++#define EP_STS_KICK         1
++#define EP_STS_SIZE(n)      ((n) << 16)
++#define DESC_INTR           (1u << 31)
++
++#define EHCI2               0x1E6A3000
++#define ORGATE              "/machine/soc/ehci2-udc-orgate"
++#define DRAM                0x80000000
++#define EHCI_MEM            (DRAM + 0x10000)
++#define RING                (DRAM + 0x21000)
++#define EP_BUF              (DRAM + 0x22000)
++
++static QTestState *start(EhciMini *e, uint32_t ep_ack_ier)
++{
++    QTestState *qts = qtest_init("-machine ast2600-evb -device "
++                                 "aspeed.udc-gadget,udc=/machine/soc/udc,"
++                                 "bus=usb-bus.1");
++
++    qtest_irq_intercept_in(qts, ORGATE);
++    ehci_mini_init(e, qts, EHCI2, EHCI_MEM);
++    qtest_writel(qts, UDC_IER, IER_DRIVER);
++    qtest_writel(qts, UDC_EP_ACK_IER, ep_ack_ier);
++    qtest_writel(qts, UDC_FUNC_CTRL, 1);
++    g_assert_true(ehci_mini_port_reset(e, 0));
++    qtest_writel(qts, UDC_ISR, ISR_BUS_RESET);
++    g_assert_false(qtest_get_irq(qts, 1));
++    return qts;
++}
++
++static bool udc_irq(QTestState *qts)
++{
++    return qtest_get_irq(qts, 1);
++}
++
++/* One descriptor-mode bulk IN transfer on pool endpoint 0 */
++static void bulk_in_desc(EhciMini *e)
++{
++    uint8_t data[100], got[512];
++
++    memset(data, 0x5a, sizeof(data));
++    qtest_writel(e->qts, UDC_EP(0, EP_CONFIG),
++                 EP_CFG_ENABLE | EP_CFG_NUM(1) | EP_CFG_MPS(512));
++    qtest_writel(e->qts, UDC_EP(0, EP_DMA_CTRL), EP_DESC_OP_EN);
++    qtest_writel(e->qts, UDC_EP(0, EP_DMA_BUFF), RING);
++    qtest_memwrite(e->qts, EP_BUF, data, sizeof(data));
++    qtest_writel(e->qts, RING, EP_BUF);
++    qtest_writel(e->qts, RING + 4, sizeof(data) | DESC_INTR);
++    qtest_writel(e->qts, UDC_EP(0, EP_DMA_STS), 1);
++    g_assert_cmpint(ehci_mini_bulk(e, 0, 1, 512, true, got, sizeof(got)), ==,
++                    sizeof(data));
++}
++
++/*
++ * Once an endpoint is acknowledged in EP_ACK_ISR, the pool bit in ISR,
++ * and the interrupt, must drop by themselves.
++ */
++static void test_pool_ack_follows_endpoints(void)
++{
++    EhciMini e;
++    QTestState *qts = start(&e, EP_ACK_IER_ALL);
++
++    bulk_in_desc(&e);
++    g_assert_cmphex(qtest_readl(qts, UDC_EP_ACK_ISR), ==, 1);
++    g_assert_cmphex(qtest_readl(qts, UDC_ISR) & ISR_EP_POOL_ACK, ==,
++                    ISR_EP_POOL_ACK);
++    g_assert_true(udc_irq(qts));
++
++    qtest_writel(qts, UDC_EP_ACK_ISR, 1);
++    g_assert_cmphex(qtest_readl(qts, UDC_EP_ACK_ISR), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, UDC_ISR) & ISR_EP_POOL_ACK, ==, 0);
++    g_assert_false(udc_irq(qts));
++    qtest_quit(qts);
++}
++
++/* An endpoint whose ack interrupt is disabled sets no pool bit */
++static void test_pool_ack_masked_endpoint(void)
++{
++    EhciMini e;
++    QTestState *qts = start(&e, 0);
++
++    bulk_in_desc(&e);
++    g_assert_cmphex(qtest_readl(qts, UDC_EP_ACK_ISR), ==, 1);
++    g_assert_cmphex(qtest_readl(qts, UDC_ISR) & ISR_EP_POOL_ACK, ==, 0);
++    g_assert_false(udc_irq(qts));
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    if (!qtest_has_machine("ast2600-evb")) {
++        g_test_skip("ast2600-evb not available");
++        return g_test_run();
++    }
++
++    qtest_add_func("/aspeed-udc/dma/pool-ack-follows-endpoints",
++                   test_pool_ack_follows_endpoints);
++    qtest_add_func("/aspeed-udc/dma/pool-ack-masked-endpoint",
++                   test_pool_ack_masked_endpoint);
++
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 31a0f7d..c28e38b 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -228,7 +228,8 @@ qtests_aspeed = \
+    'aspeed_lpc-test',
+    'aspeed_scu-test',
+    'aspeed_smc-test',
+-   'aspeed-udc-mmio-test']
++   'aspeed-udc-mmio-test',
++   'aspeed-udc-dma-test']
+ qtests_aspeed64 = \
+   ['ast2700-gpio-test',
+    'ast2700-hace-test',

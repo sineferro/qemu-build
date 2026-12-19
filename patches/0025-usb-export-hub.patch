@@ -1,0 +1,1118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 13:34:42 -0500
+Subject: [PATCH] hw/usb/export: drive a hub on the root port and export its
+ ports
+
+The export controller only reaches the device on its root port, so a
+device behind a hub cannot be exported: a usbredir channel carries one
+device, never a hub, and nothing would enumerate the hub, power and
+reset its ports.  Device controllers that present a hub of their own
+(a virtual hub with one gadget per downstream port) need exactly that.
+
+usb-export-hc now runs a USB 2.0 chapter 11 hub driver, one level deep,
+when channels watch ports "1.1" to "1.15": it resets and addresses the
+hub, checks its class, sets configuration 1, reads the hub descriptor,
+powers each port, then follows the status-change endpoint, reading port
+status and acknowledging each change before reading more, and polling
+the endpoint only while nothing is pending.  A device behind the hub is
+offered once its port shows a connection; a reset of it is a port reset,
+waited for until the port is enabled, then the device gets the watch's
+address.  The hub is run only while a channel below it has a peer, and
+is reset when the last one leaves, as when a host leaves the bus.
+Exporting the root port and hub ports of the same controller, or ports
+deeper than one hub, is refused.
+
+The qtest exports usb-net behind a stock usb-hub over the raw usbredir
+peer: full-speed identity, descriptors and bulk both ways; an empty port
+offers nothing; hotplug and unplug on a hub port; a peer leaving another
+port keeps the hub and the configured device; the last peer leaving
+resets it; a peer reset is a port reset; bad port combinations fail.
+When the ASPEED virtual hub model is built in, a further case exports
+the gadget on its port 1 with the test playing the hub's guest driver,
+which enables the port a few polling rounds after the reset, so the
+wait for an enabled port is exercised.
+---
+ hw/usb/export-hc.c            | 391 ++++++++++++++++++++++++++++++-
+ hw/usb/redirect-export.c      |   2 +
+ hw/usb/trace-events           |   5 +
+ include/hw/usb/export.h       |  25 ++
+ tests/qtest/usb-export-test.c | 420 +++++++++++++++++++++++++++++++++-
+ 5 files changed, 829 insertions(+), 14 deletions(-)
+
+diff --git a/hw/usb/export-hc.c b/hw/usb/export-hc.c
+index afd1a1e..4aaa297 100644
+--- a/hw/usb/export-hc.c
++++ b/hw/usb/export-hc.c
+@@ -13,6 +13,7 @@
+ #include "qapi/error.h"
+ #include "qemu/bitmap.h"
+ #include "qemu/bswap.h"
++#include "qemu/cutils.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/module.h"
+ #include "hw/core/qdev-properties.h"
+@@ -170,11 +171,15 @@ static void usb_export_fail(USBExportHC *hc, USBDevice *dev, int status)
+     }
+ }
+ 
++static void usb_export_hub_step(USBExportHC *hc);
++static int usb_export_hub_port(const char *path);
++
+ static void usb_export_notify_bh(void *opaque)
+ {
+     USBExportHC *hc = opaque;
+     USBExportWatch *w, *next;
+ 
++    usb_export_hub_step(hc);
+     QTAILQ_FOREACH_SAFE(w, &hc->watches, next, next) {
+         w->changed(w->opaque);
+     }
+@@ -195,11 +200,21 @@ bool usb_export_hc_watch(USBExportHC *hc, USBExportWatch *w, Error **errp)
+ {
+     USBExportWatch *o;
+ 
++    if (strcmp(w->path, hc->root.path) && !usb_export_hub_port(w->path)) {
++        error_setg(errp, "port %s is not 1 or 1.1 to 1.%d", w->path,
++                   USB_EXPORT_HUB_PORTS);
++        return false;
++    }
+     QTAILQ_FOREACH(o, &hc->watches, next) {
+         if (!strcmp(o->path, w->path)) {
+             error_setg(errp, "port %s is already exported", w->path);
+             return false;
+         }
++        if (!usb_export_hub_port(o->path) != !usb_export_hub_port(w->path)) {
++            error_setg(errp, "port %s and port %s cannot both be exported",
++                       o->path, w->path);
++            return false;
++        }
+     }
+     w->addr = usb_export_alloc_addr(hc);
+     if (!w->addr) {
+@@ -217,19 +232,11 @@ void usb_export_hc_unwatch(USBExportHC *hc, USBExportWatch *w)
+     usb_export_hc_reset_cancel(hc, w);
+     clear_bit(w->addr, hc->addrs);
+     QTAILQ_REMOVE(&hc->watches, w, next);
+-}
+-
+-USBDevice *usb_export_hc_find(USBExportHC *hc, const char *path)
+-{
+-    USBDevice *dev = hc->root.dev;
+-
+-    if (!dev || !dev->attached || strcmp(path, hc->root.path)) {
+-        return NULL;
+-    }
+-    return dev;
++    usb_export_hub_step(hc);
+ }
+ 
+ static void usb_export_reset_next(USBExportHC *hc);
++static void usb_export_reset_later(USBExportHC *hc, bool ok);
+ 
+ static void usb_export_reset_finish(USBExportHC *hc, bool ok)
+ {
+@@ -262,6 +269,351 @@ static void usb_export_reset_later(USBExportHC *hc, bool ok)
+     qemu_bh_schedule(hc->reset_bh);
+ }
+ 
++/*
++ * The hub driver: USB 2.0 chapter 11, one level deep.  The hub on the
++ * root port is enumerated while a user of one of its ports is active,
++ * and reset when the last one goes, as a host leaving the bus would.
++ */
++
++#define PORT_STAT_CONNECTION    0x0001
++#define PORT_STAT_ENABLE        0x0002
++#define PORT_STAT_RESET         0x0010
++#define PORT_RESET              4
++#define PORT_POWER              8
++#define PORT_C_CONNECTION       16
++#define HUB_POLL_NS             (8 * SCALE_MS)
++#define HUB_RESET_POLLS         500
++
++enum {
++    HUB_IDLE,
++    HUB_STARTING,
++    HUB_RUNNING,
++    HUB_FAILED,
++};
++
++enum {
++    OP_SET_ADDRESS,
++    OP_DEVICE,
++    OP_CONFIG,
++    OP_HUB_DESC,
++    OP_POWER,
++    OP_STATUS,
++    OP_CLEAR,
++    OP_RESET,
++};
++
++/* The hub port of @path ("1.<n>"), or 0 */
++static int usb_export_hub_port(const char *path)
++{
++    unsigned long n;
++    const char *end;
++
++    if (strncmp(path, "1.", 2) || qemu_strtoul(path + 2, &end, 10, &n) ||
++        *end || n < 1 || n > USB_EXPORT_HUB_PORTS) {
++        return 0;
++    }
++    return n;
++}
++
++static bool usb_export_hub_wanted(USBExportHC *hc)
++{
++    USBExportWatch *w;
++
++    QTAILQ_FOREACH(w, &hc->watches, next) {
++        if (w->active && usb_export_hub_port(w->path)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void usb_export_hub_ctl(USBExportHC *hc, int op, int port,
++                               uint8_t type, uint8_t req, uint16_t value,
++                               uint16_t len)
++{
++    uint8_t *setup = hc->hub_ctl.setup;
++
++    hc->hub_ctl_op = op;
++    hc->hub_ctl_port = port;
++    setup[0] = type;
++    setup[1] = req;
++    stw_le_p(setup + 2, value);
++    stw_le_p(setup + 4, port);
++    stw_le_p(setup + 6, len);
++    usb_export_xfer_submit(&hc->hub_ctl, op == OP_SET_ADDRESS ? 0 :
++                           hc->hub_addr, 0, hc->hub_buf, len, SCALE_MS);
++}
++
++static void usb_export_hub_stop(USBExportHC *hc, bool reset)
++{
++    USBDevice *dev = hc->root.dev;
++
++    if (hc->hub_state == HUB_IDLE) {
++        return;
++    }
++    trace_usb_export_hub_stop(reset);
++    usb_export_xfer_cancel(&hc->hub_ctl);
++    usb_export_xfer_cancel(&hc->hub_int);
++    timer_del(hc->hub_timer);
++    if (hc->hub_reset_port) {
++        hc->hub_reset_port = 0;
++        usb_export_reset_later(hc, false);
++    }
++    clear_bit(hc->hub_addr, hc->addrs);
++    hc->hub_state = HUB_IDLE;
++    hc->hub_ports = 0;
++    hc->hub_dirty = 0;
++    memset(hc->hub_status, 0, sizeof(hc->hub_status));
++    memset(hc->hub_change, 0, sizeof(hc->hub_change));
++    if (reset && dev && dev->attached) {
++        usb_export_fail(hc, NULL, USB_RET_IOERROR);
++        usb_device_reset(dev);
++    }
++    qemu_bh_schedule(hc->notify_bh);
++}
++
++static void usb_export_hub_int(USBExportHC *hc)
++{
++    usb_export_xfer_submit(&hc->hub_int, hc->hub_addr, USB_DIR_IN | 1,
++                           hc->hub_int_buf, DIV_ROUND_UP(hc->hub_ports + 1, 8),
++                           HUB_POLL_NS);
++}
++
++static void usb_export_hub_int_done(USBExportXfer *x)
++{
++    USBExportHC *hc = x->hc;
++    uint32_t bits;
++
++    if (hc->hub_state != HUB_RUNNING) {
++        return;
++    }
++    if (x->packet.status == USB_RET_SUCCESS) {
++        bits = hc->hub_int_buf[0] | hc->hub_int_buf[1] << 8;
++        hc->hub_dirty |= (bits >> 1) & MAKE_64BIT_MASK(0, hc->hub_ports);
++    }
++    usb_export_hub_step(hc);
++}
++
++static void usb_export_hub_timer(void *opaque)
++{
++    USBExportHC *hc = opaque;
++
++    if (hc->hub_reset_port) {
++        hc->hub_dirty |= 1 << (hc->hub_reset_port - 1);
++    }
++    usb_export_hub_step(hc);
++}
++
++static void usb_export_hub_fail(USBExportHC *hc)
++{
++    trace_usb_export_hub_failed(hc->hub_ctl_op);
++    usb_export_hub_stop(hc, false);
++    hc->hub_state = HUB_FAILED;
++}
++
++static void usb_export_hub_ctl_done(USBExportXfer *x)
++{
++    USBExportHC *hc = x->hc;
++    int p = hc->hub_ctl_port, len = x->packet.actual_length;
++    uint8_t *d = hc->hub_buf;
++    uint16_t old;
++
++    if (x->packet.status != USB_RET_SUCCESS) {
++        usb_export_hub_fail(hc);
++        return;
++    }
++    switch (hc->hub_ctl_op) {
++    case OP_SET_ADDRESS:
++        usb_export_hub_ctl(hc, OP_DEVICE, 0, 0x80, 6, USB_DT_DEVICE << 8, 18);
++        return;
++    case OP_DEVICE:
++        if (len != 18 || d[1] != USB_DT_DEVICE || d[4] != USB_CLASS_HUB) {
++            usb_export_hub_fail(hc);
++            return;
++        }
++        usb_export_hub_ctl(hc, OP_CONFIG, 0, 0x00, 9, 1, 0);
++        return;
++    case OP_CONFIG:
++        usb_export_hub_ctl(hc, OP_HUB_DESC, 0, 0xa0, 6, 0x29 << 8,
++                           sizeof(hc->hub_buf));
++        return;
++    case OP_HUB_DESC:
++        if (len < 3 || d[1] != 0x29 || !d[2]) {
++            usb_export_hub_fail(hc);
++            return;
++        }
++        hc->hub_ports = MIN(d[2], USB_EXPORT_HUB_PORTS);
++        usb_export_hub_ctl(hc, OP_POWER, 1, 0x23, 3, PORT_POWER, 0);
++        return;
++    case OP_POWER:
++        if (p < hc->hub_ports) {
++            usb_export_hub_ctl(hc, OP_POWER, p + 1, 0x23, 3, PORT_POWER, 0);
++            return;
++        }
++        hc->hub_state = HUB_RUNNING;
++        hc->hub_dirty = MAKE_64BIT_MASK(0, hc->hub_ports);
++        trace_usb_export_hub_running(hc->hub_ports);
++        break;
++    case OP_STATUS:
++        if (len != 4) {
++            usb_export_hub_fail(hc);
++            return;
++        }
++        old = hc->hub_status[p];
++        hc->hub_status[p] = lduw_le_p(d);
++        hc->hub_change[p] = lduw_le_p(d + 2);
++        trace_usb_export_hub_port(p, hc->hub_status[p], hc->hub_change[p]);
++        if ((old ^ hc->hub_status[p]) &
++            (PORT_STAT_CONNECTION | PORT_STAT_ENABLE)) {
++            qemu_bh_schedule(hc->notify_bh);
++        }
++        break;
++    case OP_CLEAR:
++        hc->hub_change[p] &= ~(1 << (x->setup[2] - PORT_C_CONNECTION));
++        break;
++    case OP_RESET:
++        hc->hub_dirty |= 1 << (p - 1);
++        break;
++    }
++    usb_export_hub_step(hc);
++}
++
++static void usb_export_hub_start(USBExportHC *hc)
++{
++    hc->hub_addr = usb_export_alloc_addr(hc);
++    if (!hc->hub_addr) {
++        hc->hub_state = HUB_FAILED;
++        return;
++    }
++    hc->hub_state = HUB_STARTING;
++    trace_usb_export_hub_start(hc->hub_addr);
++    usb_export_fail(hc, NULL, USB_RET_IOERROR);
++    usb_device_reset(hc->root.dev);
++    usb_export_hub_ctl(hc, OP_SET_ADDRESS, 0, 0x00, 5, hc->hub_addr, 0);
++}
++
++/* The port reset a user asked for: reset, wait for enable, address */
++static void usb_export_hub_reset_step(USBExportHC *hc)
++{
++    static const uint8_t set_address[8] = { 0x00, 5 };
++    int p = hc->hub_reset_port;
++    uint16_t st = hc->hub_status[p];
++
++    if (!(st & PORT_STAT_CONNECTION)) {
++        hc->hub_reset_port = 0;
++        usb_export_reset_later(hc, false);
++        return;
++    }
++    if (!hc->hub_reset_sent) {
++        hc->hub_reset_sent = true;
++        usb_export_hub_ctl(hc, OP_RESET, p, 0x23, 3, PORT_RESET, 0);
++        return;
++    }
++    if (!(st & PORT_STAT_ENABLE) || (st & PORT_STAT_RESET)) {
++        if (++hc->hub_reset_polls > HUB_RESET_POLLS) {
++            hc->hub_reset_port = 0;
++            usb_export_reset_later(hc, false);
++            return;
++        }
++        timer_mod(hc->hub_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
++        return;
++    }
++    hc->hub_reset_port = 0;
++    if (!hc->resetting->reset_address) {
++        usb_export_reset_later(hc, true);
++        return;
++    }
++    memcpy(hc->reset_xfer.setup, set_address, 8);
++    hc->reset_xfer.setup[2] = hc->resetting->addr;
++    usb_export_xfer_submit(&hc->reset_xfer, 0, 0, NULL, 0, SCALE_MS);
++}
++
++static void usb_export_hub_step(USBExportHC *hc)
++{
++    USBDevice *root = hc->root.dev;
++    int p;
++
++    if (hc->hub_state != HUB_IDLE && !usb_export_hub_wanted(hc)) {
++        usb_export_hub_stop(hc, true);
++        return;
++    }
++    if (hc->hub_ctl.state != USB_EXPORT_XFER_IDLE) {
++        return;
++    }
++    switch (hc->hub_state) {
++    case HUB_IDLE:
++        if (usb_export_hub_wanted(hc) && root && root->attached) {
++            usb_export_hub_start(hc);
++        }
++        return;
++    case HUB_RUNNING:
++        break;
++    default:
++        return;
++    }
++    /* Changes are acknowledged before more status is read */
++    for (p = 1; p <= hc->hub_ports; p++) {
++        if (hc->hub_change[p] & 0x1f) {
++            usb_export_hub_ctl(hc, OP_CLEAR, p, 0x23, 1, PORT_C_CONNECTION +
++                               ctz32(hc->hub_change[p] & 0x1f), 0);
++            return;
++        }
++    }
++    if (hc->hub_dirty) {
++        p = ctz32(hc->hub_dirty) + 1;
++        hc->hub_dirty &= ~(1 << (p - 1));
++        usb_export_hub_ctl(hc, OP_STATUS, p, 0xa3, 0, 0, 4);
++        return;
++    }
++    if (hc->hub_reset_port && !timer_pending(hc->hub_timer)) {
++        usb_export_hub_reset_step(hc);
++        return;
++    }
++    /* The status-change endpoint is polled only while nothing is pending */
++    if (hc->hub_int.state == USB_EXPORT_XFER_IDLE && !hc->hub_reset_port) {
++        usb_export_hub_int(hc);
++    }
++}
++
++void usb_export_hc_set_active(USBExportHC *hc, USBExportWatch *w, bool on)
++{
++    w->active = on;
++    usb_export_hub_step(hc);
++}
++
++static USBDevice *usb_export_hub_child(USBExportHC *hc, int p)
++{
++    g_autofree char *path = g_strdup_printf("1.%d", p);
++    USBPort *port;
++
++    if (hc->hub_state != HUB_RUNNING || p > hc->hub_ports ||
++        !(hc->hub_status[p] & PORT_STAT_CONNECTION)) {
++        return NULL;
++    }
++    QTAILQ_FOREACH(port, &hc->bus.used, next) {
++        if (!strcmp(port->path, path) && port->dev->attached) {
++            return port->dev;
++        }
++    }
++    return NULL;
++}
++
++
++USBDevice *usb_export_hc_find(USBExportHC *hc, const char *path)
++{
++    USBDevice *dev = hc->root.dev;
++    int p = usb_export_hub_port(path);
++
++    if (p) {
++        return usb_export_hub_child(hc, p);
++    }
++    if (!dev || !dev->attached || strcmp(path, hc->root.path)) {
++        return NULL;
++    }
++    return dev;
++}
++
+ static void usb_export_reset_next(USBExportHC *hc)
+ {
+     static const uint8_t set_address[8] = { 0x00, 5 };
+@@ -283,6 +635,14 @@ static void usb_export_reset_next(USBExportHC *hc)
+         return;
+     }
+     trace_usb_export_reset(w->path);
++    if (usb_export_hub_port(w->path)) {
++        usb_export_fail(hc, dev, USB_RET_IOERROR);
++        hc->hub_reset_port = usb_export_hub_port(w->path);
++        hc->hub_reset_sent = false;
++        hc->hub_reset_polls = 0;
++        usb_export_hub_step(hc);
++        return;
++    }
+     usb_export_fail(hc, NULL, USB_RET_IOERROR);
+     usb_device_reset(dev);
+     if (!w->reset_address) {
+@@ -329,6 +689,7 @@ static void usb_export_port_detach(USBPort *port)
+     USBExportHC *hc = port->opaque;
+ 
+     trace_usb_export_detach(port->path);
++    usb_export_hub_stop(hc, false);
+     usb_export_fail(hc, NULL, USB_RET_NODEV);
+     qemu_bh_schedule(hc->notify_bh);
+ }
+@@ -338,6 +699,9 @@ static void usb_export_port_child_detach(USBPort *port, USBDevice *child)
+     USBExportHC *hc = port->opaque;
+ 
+     usb_export_fail(hc, child, USB_RET_NODEV);
++    if (hc->hub_state == HUB_RUNNING) {
++        hc->hub_dirty = MAKE_64BIT_MASK(0, hc->hub_ports);
++    }
+     qemu_bh_schedule(hc->notify_bh);
+ }
+ 
+@@ -397,6 +761,7 @@ static void usb_export_hc_reset_hold(Object *obj, ResetType type)
+ {
+     USBExportHC *hc = USB_EXPORT_HC(obj);
+ 
++    usb_export_hub_stop(hc, false);
+     usb_export_fail(hc, NULL, USB_RET_IOERROR);
+     hc->generation++;
+     qemu_bh_schedule(hc->notify_bh);
+@@ -419,6 +784,9 @@ static void usb_export_hc_realize(DeviceState *dev, Error **errp)
+     hc->reset_bh = qemu_bh_new_guarded(usb_export_reset_bh, hc,
+                                        &dev->mem_reentrancy_guard);
+     usb_export_xfer_init(&hc->reset_xfer, hc, usb_export_reset_xfer_done);
++    usb_export_xfer_init(&hc->hub_ctl, hc, usb_export_hub_ctl_done);
++    usb_export_xfer_init(&hc->hub_int, hc, usb_export_hub_int_done);
++    hc->hub_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, usb_export_hub_timer, hc);
+     usb_bus_new(&hc->bus, sizeof(hc->bus), &usb_export_bus_ops, dev);
+     usb_register_port(&hc->bus, &hc->root, hc, 0, &usb_export_port_ops,
+                       USB_SPEED_MASK_LOW | USB_SPEED_MASK_FULL |
+@@ -436,6 +804,9 @@ static void usb_export_hc_unrealize(DeviceState *dev)
+     qemu_bh_delete(hc->wake_bh);
+     qemu_bh_delete(hc->reset_bh);
+     usb_export_xfer_cleanup(&hc->reset_xfer);
++    usb_export_xfer_cleanup(&hc->hub_ctl);
++    usb_export_xfer_cleanup(&hc->hub_int);
++    timer_free(hc->hub_timer);
+ }
+ 
+ /* Packets in flight belong to the devices and cannot be migrated */
+diff --git a/hw/usb/redirect-export.c b/hw/usb/redirect-export.c
+index e761afb..b4124de 100644
+--- a/hw/usb/redirect-export.c
++++ b/hw/usb/redirect-export.c
+@@ -879,6 +879,7 @@ static void export_hello(void *priv, struct usb_redir_hello_header *h)
+ 
+     s->peer_ready = true;
+     trace_usb_redir_export_hello(s->port);
++    usb_export_hc_set_active(s->hc, &s->watch, true);
+     export_kick(s);
+ }
+ 
+@@ -1399,6 +1400,7 @@ static void export_close(USBRedirExport *s)
+         export_forget_device(s);
+         usb_export_hc_reset(s->hc, &s->watch, false, NULL);
+     }
++    usb_export_hc_set_active(s->hc, &s->watch, false);
+     trace_usb_redir_export_closed(s->port);
+ }
+ 
+diff --git a/hw/usb/trace-events b/hw/usb/trace-events
+index 1043efd..fa4bf75 100644
+--- a/hw/usb/trace-events
++++ b/hw/usb/trace-events
+@@ -417,6 +417,11 @@ usb_export_xfer_done(uint8_t addr, uint8_t ep, int status, int len) "addr %u ep
+ usb_export_reset(const char *path) "port %s"
+ usb_export_attach(const char *path) "port %s"
+ usb_export_detach(const char *path) "port %s"
++usb_export_hub_start(uint8_t addr) "addr %u"
++usb_export_hub_running(int ports) "%d ports"
++usb_export_hub_port(int port, uint16_t status, uint16_t change) "port %d status 0x%04x change 0x%04x"
++usb_export_hub_failed(int op) "op %d"
++usb_export_hub_stop(bool reset) "reset %d"
+ 
+ # redirect-export.c
+ usb_redir_export_hello(const char *port) "port %s"
+diff --git a/include/hw/usb/export.h b/include/hw/usb/export.h
+index a4ffb0f..150dae0 100644
+--- a/include/hw/usb/export.h
++++ b/include/hw/usb/export.h
+@@ -14,6 +14,8 @@
+ #include "qemu/timer.h"
+ 
+ #define TYPE_USB_EXPORT_HC "usb-export-hc"
++/* Ports of a hub on the root port that can be exported, "1.1" to "1.15" */
++#define USB_EXPORT_HUB_PORTS 15
+ OBJECT_DECLARE_SIMPLE_TYPE(USBExportHC, USB_EXPORT_HC)
+ 
+ typedef struct USBExportXfer USBExportXfer;
+@@ -60,6 +62,8 @@ typedef struct USBExportWatch {
+     USBExportWatchFn *changed;
+     void *opaque;
+     uint8_t addr;
++    /* Set while the user has a peer: a hub is run only for active users */
++    bool active;
+     USBExportResetDone *reset_done;
+     bool reset_address;
+     bool reset_queued;
+@@ -89,6 +93,25 @@ struct USBExportHC {
+     void *reset_opaque;
+     bool reset_ok;
+     QEMUBH *reset_bh;
++
++    /* A hub on the root port, driven for the users of its ports */
++    int hub_state;
++    uint8_t hub_addr;
++    int hub_ports;
++    int hub_step_port;
++    uint32_t hub_dirty;
++    uint16_t hub_status[USB_EXPORT_HUB_PORTS + 1];
++    uint16_t hub_change[USB_EXPORT_HUB_PORTS + 1];
++    int hub_reset_port;
++    bool hub_reset_sent;
++    int hub_reset_polls;
++    int hub_ctl_op;
++    int hub_ctl_port;
++    USBExportXfer hub_ctl;
++    USBExportXfer hub_int;
++    uint8_t hub_buf[64];
++    uint8_t hub_int_buf[2];
++    QEMUTimer *hub_timer;
+ };
+ 
+ void usb_export_xfer_init(USBExportXfer *x, USBExportHC *hc,
+@@ -107,6 +130,8 @@ void usb_export_xfer_cancel(USBExportXfer *x);
+ 
+ bool usb_export_hc_watch(USBExportHC *hc, USBExportWatch *w, Error **errp);
+ void usb_export_hc_unwatch(USBExportHC *hc, USBExportWatch *w);
++/* Marks whether @w has a peer; a hub is run while a user below it does. */
++void usb_export_hc_set_active(USBExportHC *hc, USBExportWatch *w, bool on);
+ /* The device at @path, if attached; NULL otherwise. */
+ USBDevice *usb_export_hc_find(USBExportHC *hc, const char *path);
+ /*
+diff --git a/tests/qtest/usb-export-test.c b/tests/qtest/usb-export-test.c
+index aaa894b..bbfb393 100644
+--- a/tests/qtest/usb-export-test.c
++++ b/tests/qtest/usb-export-test.c
+@@ -77,6 +77,12 @@ typedef struct Ctx {
+     char *sock;
+     int net[2];
+     int peer;
++    /* The exported port, and its bulk packet size; "1" and 512 if unset */
++    const char *port;
++    uint16_t mps;
++    /* A second channel on port 1.3, at sock2 */
++    bool second;
++    char *sock2;
+     EhciMini ehci;
+     /* A's gadget driver, when A exports the UDC gadget */
+     bool gadget;
+@@ -85,6 +91,11 @@ typedef struct Ctx {
+     int cfg_len;
+     uint8_t last_setup[8];
+     int setups;
++    /* A's vhub guest driver, when A exports a port of the virtual hub */
++    bool vhub;
++    uint16_t vport_status;
++    uint16_t vport_change;
++    int venable_in;
+ } Ctx;
+ 
+ static Pkt pkt;
+@@ -135,13 +146,20 @@ static void test_hc_not_on_machine(void)
+ static void start_a(Ctx *c, const char *dev)
+ {
+     c->dir = g_dir_make_tmp("usbexp-XXXXXX", NULL);
++    g_autofree char *second = NULL;
++
+     c->sock = g_strdup_printf("%s/x.sock", c->dir);
++    c->sock2 = g_strdup_printf("%s/y.sock", c->dir);
++    second = g_strdup_printf("-chardev socket,id=y,path=%s,server=on,wait=off "
++                             "-device usb-redir-export,hc=ux,port=1.3,"
++                             "chardev=y", c->sock2);
+     g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, c->net), ==, 0);
+     c->a = qtest_initf("-machine ast2600-evb -netdev socket,fd=%d,id=n0 "
+                        "-device usb-export-hc,id=ux %s "
+                        "-chardev socket,id=x,path=%s,server=on,wait=off "
+-                       "-device usb-redir-export,hc=ux,port=1,chardev=x",
+-                       c->net[1], dev, c->sock);
++                       "-device usb-redir-export,hc=ux,port=%s,chardev=x %s",
++                       c->net[1], dev, c->sock, c->port ? c->port : "1",
++                       c->second ? second : "");
+     close(c->net[1]);
+     c->peer = -1;
+ }
+@@ -157,8 +175,10 @@ static void stop(Ctx *c)
+     qtest_quit(c->a);
+     close(c->net[0]);
+     unlink(c->sock);
++    unlink(c->sock2);
+     g_rmdir(c->dir);
+     g_free(c->sock);
++    g_free(c->sock2);
+     g_free(c->dir);
+ }
+ 
+@@ -205,11 +225,14 @@ static void gadget_poll(Ctx *c)
+     }
+ }
+ 
+-/* One polling round: time for A's retries, and A's gadget driver. */
++static void vhub_poll(Ctx *c);
++
++/* One polling round: time for A's retries, and A's guest drivers. */
+ static void pump_a(Ctx *c)
+ {
+     qtest_clock_step(c->a, 1000 * 1000);
+     gadget_poll(c);
++    vhub_poll(c);
+ }
+ 
+ static void pump_b(void *opaque)
+@@ -406,7 +429,8 @@ static void peer_configure(Ctx *c)
+     peer_expect(c, T_EP_INFO);
+     g_assert_cmpint(pkt.data[EP2I(0x82)], ==, EP_TYPE_BULK);
+     g_assert_cmpint(pkt.data[EP2I(0x02)], ==, EP_TYPE_BULK);
+-    g_assert_cmpint(lduw_le_p(pkt.data + 96 + 2 * EP2I(0x82)), ==, 512);
++    g_assert_cmpint(lduw_le_p(pkt.data + 96 + 2 * EP2I(0x82)), ==,
++                    c->mps ? c->mps : 512);
+     peer_expect(c, T_ALT_STATUS);
+     g_assert_cmpint(pkt.data[0], ==, ST_SUCCESS);
+ }
+@@ -803,6 +827,195 @@ static void test_raw_garbage(void)
+     stop(&c);
+ }
+ 
++/*
++ * Behind a stock usb-hub (full speed) on the root port
++ */
++
++#define HUB "-device usb-hub,bus=ux.0,port=1 "
++#define HUB_NET HUB "-device usb-net,bus=ux.0,port=1.2,netdev=n0"
++
++static void start_hub(Ctx *c, const char *dev, const char *port)
++{
++    c->port = port;
++    c->mps = 64;
++    start_a(c, dev);
++}
++
++static void test_hub_connect(void)
++{
++    uint8_t frame[FRAME_LEN], got[2048];
++    Ctx c = { 0 };
++
++    start_hub(&c, HUB_NET, "1.2");
++    peer_attach(&c);
++    g_assert_cmpint(pkt.data[0], ==, 1);
++    g_assert_cmphex(lduw_le_p(pkt.data + 4), ==, NET_VID);
++    peer_control(&c, 1, 0x80, 6, 0x0100, 0, 18, NULL);
++    g_assert_cmpint(peer_reply(&c, T_CONTROL, 1), ==, ST_SUCCESS);
++    g_assert_cmphex(lduw_le_p(pkt.data + 10 + 10), ==, NET_PID);
++    peer_configure(&c);
++
++    fill(frame, sizeof(frame), 6);
++    peer_bulk(&c, 2, 0x02, sizeof(frame), frame);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 2), ==, ST_SUCCESS);
++    g_assert_cmpint(net_recv(&c, got), ==, sizeof(frame));
++    g_assert_cmpmem(got, sizeof(frame), frame, sizeof(frame));
++    fill(frame, sizeof(frame), 7);
++    peer_bulk(&c, 3, 0x82, 2048, NULL);
++    net_send(&c, frame, sizeof(frame));
++    g_assert_cmpint(peer_reply(&c, T_BULK, 3), ==, ST_SUCCESS);
++    g_assert_cmpmem(pkt.data + 10, pkt.len - 10, frame, sizeof(frame));
++    stop(&c);
++}
++
++static void test_hub_empty_port(void)
++{
++    Ctx c = { 0 };
++
++    start_hub(&c, HUB_NET, "1.3");
++    peer_connect(&c);
++    peer_hello(&c);
++    g_assert_false(peer_recv(&c, QUIET_US));
++    stop(&c);
++}
++
++static void test_hub_hotplug(void)
++{
++    Ctx c = { 0 };
++    QDict *r;
++
++    start_hub(&c, HUB, "1.3");
++    peer_connect(&c);
++    peer_hello(&c);
++    g_assert_false(peer_recv(&c, QUIET_US));
++    r = qtest_qmp(c.a, "{'execute': 'device_add', 'arguments': {"
++                  " 'driver': 'usb-net', 'id': 'hot', 'bus': 'ux.0',"
++                  " 'port': '1.3'}}");
++    g_assert(qdict_haskey(r, "return"));
++    qobject_unref(r);
++    peer_expect(&c, T_IFACE_INFO);
++    peer_expect(&c, T_EP_INFO);
++    peer_expect(&c, T_CONNECT);
++    g_assert_cmpint(pkt.data[0], ==, 1);
++    qtest_qmp_device_del(c.a, "hot");
++    peer_expect(&c, T_DISCONNECT);
++    stop(&c);
++}
++
++/* Whether `info usb` shows the hub at address 0, i.e. reset */
++static bool hub_at_default_address(Ctx *c)
++{
++    g_autofree char *info = qtest_hmp(c->a, "info usb");
++    char *hub = strstr(info, "Product QEMU USB Hub");
++    char *line;
++
++    g_assert(hub);
++    *hub = 0;
++    line = strrchr(info, '\n') ? strrchr(info, '\n') + 1 : info;
++    return strstr(line, ".0, Port 1,") != NULL;
++}
++
++/* A peer leaving port 1.3 leaves the hub, and port 1.2's device, alone */
++static void test_hub_two_ports(void)
++{
++    uint8_t frame[FRAME_LEN], got[2048];
++    char *sock;
++    Ctx c = { .second = true };
++    int first;
++
++    start_hub(&c, HUB_NET, "1.2");
++    peer_attach(&c);
++    peer_configure(&c);
++    first = c.peer;
++    sock = c.sock;
++    c.sock = c.sock2;
++    peer_connect(&c);
++    peer_hello(&c);
++    close(c.peer);
++    c.sock = sock;
++    c.peer = first;
++    check_a_alive(&c);
++    g_assert_false(hub_at_default_address(&c));
++
++    fill(frame, sizeof(frame), 8);
++    peer_bulk(&c, 9, 0x02, sizeof(frame), frame);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 9), ==, ST_SUCCESS);
++    g_assert_cmpint(net_recv(&c, got), ==, sizeof(frame));
++    g_assert_cmpmem(got, sizeof(frame), frame, sizeof(frame));
++    stop(&c);
++}
++
++/* The last peer leaving resets the hub; the next one finds it again */
++static void test_hub_reconnect(void)
++{
++    int64_t deadline;
++    Ctx c = { 0 };
++
++    start_hub(&c, HUB_NET, "1.2");
++    peer_attach(&c);
++    peer_configure(&c);
++    g_assert_false(hub_at_default_address(&c));
++    close(c.peer);
++    deadline = g_get_monotonic_time() + WAIT_US;
++    while (!hub_at_default_address(&c)) {
++        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
++        pump_a(&c);
++    }
++    peer_attach(&c);
++    peer_bulk(&c, 4, 0x82, 2048, NULL);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 4), ==, ST_INVAL);
++    peer_configure(&c);
++    stop(&c);
++}
++
++/* A peer reset reaches the device as a hub port reset */
++static void test_hub_reset(void)
++{
++    Ctx c = { 0 };
++
++    start_hub(&c, HUB_NET, "1.2");
++    peer_attach(&c);
++    peer_configure(&c);
++    peer_send(&c, T_RESET, 0, NULL, 0, NULL, 0);
++    peer_control(&c, 5, 0x80, 6, 0x0100, 0, 18, NULL);
++    g_assert_cmpint(peer_reply(&c, T_CONTROL, 5), ==, ST_SUCCESS);
++    peer_bulk(&c, 6, 0x82, 2048, NULL);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 6), ==, ST_INVAL);
++    stop(&c);
++}
++
++/* Runs A's binary with @args; returns its stderr, asserting it fails */
++static char *run_failing(const char *args)
++{
++    g_autofree char *cmd = g_strdup_printf("%s -machine ast2600-evb "
++                                           "-display none -S %s",
++                                           g_getenv("QTEST_QEMU_BINARY"),
++                                           args);
++    g_auto(GStrv) argv = NULL;
++    char *err = NULL;
++    int status;
++
++    g_assert_true(g_shell_parse_argv(cmd, NULL, &argv, NULL));
++    g_assert_true(g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH,
++                               NULL, NULL, NULL, &err, &status, NULL));
++    g_assert_false(WIFEXITED(status) && WEXITSTATUS(status) == 0);
++    return err;
++}
++
++static void test_hub_bad_ports(void)
++{
++    g_autofree char *mixed = run_failing(
++        "-device usb-export-hc,id=ux -chardev null,id=a -chardev null,id=b "
++        "-device usb-redir-export,hc=ux,port=1.2,chardev=a "
++        "-device usb-redir-export,hc=ux,port=1,chardev=b");
++    g_autofree char *deep = run_failing(
++        "-device usb-export-hc,id=ux -chardev null,id=a "
++        "-device usb-redir-export,hc=ux,port=1.2.1,chardev=a");
++
++    g_assert(strstr(mixed, "port 1.2 and port 1 cannot both be exported"));
++    g_assert(strstr(deep, "port 1.2.1 is not 1 or 1.1 to 1.15"));
++}
++
+ /*
+  * Instance B: a stock usb-redir on EHCI1
+  */
+@@ -902,6 +1115,195 @@ static const uint8_t gadget_cfg[32] = {
+     7, 5, 0x02, 2, 0x00, 0x02, 0,
+ };
+ 
++/*
++ * A's virtual hub guest driver, playing the hub in software as the Linux
++ * driver does: one gadget on port 1, whose port comes up a few polling
++ * rounds after the host resets it.
++ */
++
++#define VHUB                    0x1E6A0000
++#define VHUB_CTRL               (VHUB + 0x00)
++#define VHUB_IER                (VHUB + 0x08)
++#define VHUB_ISR                (VHUB + 0x0c)
++#define VHUB_EP0_CTRL           (VHUB + 0x30)
++#define VHUB_EP0_DATA           (VHUB + 0x34)
++#define VHUB_EP1_CTRL           (VHUB + 0x38)
++#define VHUB_EP1_STS_CHG        (VHUB + 0x3c)
++#define VHUB_SETUP(e)           (VHUB + 0x80 + 8 * (e))
++#define VHUB_DEV0               (VHUB + 0x100)
++#define VHUB_DEV0_ISR           (VHUB_DEV0 + 0x4)
++#define VHUB_DEV0_EP0_CTRL      (VHUB_DEV0 + 0x8)
++#define VHUB_DEV0_EP0_DATA      (VHUB_DEV0 + 0xc)
++#define VHUB_ISR_SETUP          (1 << 0)
++#define VHUB_ISR_OUT_ACK        (1 << 1)
++#define VHUB_ISR_IN_ACK         (1 << 3)
++#define VHUB_ISR_BUS_RESET      (1 << 6)
++#define VHUB_ISR_DEVICE0        (1 << 9)
++#define VHUB_EP0_STALL          (1 << 0)
++#define VHUB_EP0_TX_RDY         (1 << 1)
++#define VHUB_EP0_RX_RDY         (1 << 2)
++#define VHUB_DEV_ENABLE         (1 << 0)
++#define VHUB_DEV_EP0_IRQS       ((1 << 2) | (1 << 3) | (1 << 5))
++#define VHUB_EP0_BUF(e)         (0x80030000 + 64 * (e))
++#define VPORT_CONNECTION        0x0001
++#define VPORT_ENABLE            0x0002
++#define VPORT_RESET             0x0010
++#define VPORT_POWER             0x0100
++#define VPORT_HIGH_SPEED        0x0400
++#define VPORT_C_CONNECTION      0x0001
++#define VPORT_C_RESET           0x0010
++#define VPORT_ENABLE_ROUNDS     3
++
++static const uint8_t vhub_dev_desc[18] = {
++    18, 1, 0x00, 0x02, 9, 0, 1, 64, 0x6b, 0x1d, 0x07, 0x01, 0, 1, 0, 0, 0, 1,
++};
++
++static const uint8_t vhub_hub_desc[9] = { 9, 0x29, 7, 0, 0, 10, 0, 0, 0xff };
++
++static void vhub_in(Ctx *c, uint32_t ctrl, uint32_t isr, int e,
++                    const uint8_t *buf, int len)
++{
++    int off = 0, n;
++
++    do {
++        n = MIN(len - off, 64);
++        qtest_memwrite(c->a, VHUB_EP0_BUF(e), buf + off, n);
++        qtest_writel(c->a, ctrl, EP0_TX_LEN(n));
++        qtest_writel(c->a, ctrl, EP0_TX_LEN(n) | VHUB_EP0_TX_RDY);
++        qtest_writel(c->a, isr, VHUB_ISR_IN_ACK);
++        off += n;
++    } while (n == 64);
++    qtest_writel(c->a, ctrl, VHUB_EP0_RX_RDY);
++    qtest_writel(c->a, isr, VHUB_ISR_OUT_ACK);
++}
++
++static void vhub_status(Ctx *c, uint32_t ctrl, uint32_t isr)
++{
++    qtest_writel(c->a, ctrl, VHUB_EP0_TX_RDY);
++    qtest_writel(c->a, isr, VHUB_ISR_IN_ACK);
++}
++
++static void vhub_change(Ctx *c)
++{
++    qtest_writel(c->a, VHUB_EP1_STS_CHG, c->vport_change ? 1 << 1 : 0);
++}
++
++/* Answers @req on the hub's EP0 */
++static void vhub_hub_request(Ctx *c, const uint8_t *req)
++{
++    uint16_t value = req[2] | req[3] << 8, port = req[4];
++    uint8_t st[4];
++    int len = req[6] | req[7] << 8;
++
++    if (req[0] == 0x80 && req[1] == 6 && req[3] == 1) {
++        vhub_in(c, VHUB_EP0_CTRL, VHUB_ISR, 0, vhub_dev_desc, MIN(len, 18));
++    } else if (req[0] == 0xa0 && req[1] == 6) {
++        vhub_in(c, VHUB_EP0_CTRL, VHUB_ISR, 0, vhub_hub_desc, MIN(len, 9));
++    } else if (req[0] == 0xa3 && req[1] == 0) {
++        stw_le_p(st, port == 1 ? c->vport_status : VPORT_POWER);
++        stw_le_p(st + 2, port == 1 ? c->vport_change : 0);
++        vhub_in(c, VHUB_EP0_CTRL, VHUB_ISR, 0, st, 4);
++    } else if (req[0] == 0x23 && req[1] == 1 && port == 1) {
++        c->vport_change &= ~(1 << (value - 16));
++        vhub_change(c);
++        vhub_status(c, VHUB_EP0_CTRL, VHUB_ISR);
++    } else if (req[0] == 0x23 && req[1] == 3 && value == 4 && port == 1) {
++        c->vport_status |= VPORT_RESET;
++        c->venable_in = VPORT_ENABLE_ROUNDS;
++        vhub_status(c, VHUB_EP0_CTRL, VHUB_ISR);
++    } else if (req[0] == 0x00 || req[0] == 0x23) {
++        vhub_status(c, VHUB_EP0_CTRL, VHUB_ISR);
++    } else {
++        qtest_writel(c->a, VHUB_EP0_CTRL, VHUB_EP0_STALL);
++    }
++}
++
++/* Answers @req on the gadget's EP0 */
++static void vhub_dev_request(Ctx *c, const uint8_t *req)
++{
++    int len = req[6] | req[7] << 8;
++
++    c->setups++;
++    memcpy(c->last_setup, req, 8);
++    if (req[0] == 0x80 && req[1] == 6 && req[3] == 1) {
++        vhub_in(c, VHUB_DEV0_EP0_CTRL, VHUB_DEV0_ISR, 1, gadget_dev,
++                MIN(len, 18));
++    } else if (req[0] == 0x80 && req[1] == 6 && req[3] == 2) {
++        vhub_in(c, VHUB_DEV0_EP0_CTRL, VHUB_DEV0_ISR, 1, gadget_cfg,
++                MIN(len, (int)sizeof(gadget_cfg)));
++    } else if (req[0] == 0x00) {
++        vhub_status(c, VHUB_DEV0_EP0_CTRL, VHUB_DEV0_ISR);
++    } else {
++        qtest_writel(c->a, VHUB_DEV0_EP0_CTRL, VHUB_EP0_STALL);
++    }
++}
++
++static void vhub_poll(Ctx *c)
++{
++    uint8_t req[8];
++
++    if (!c->vhub) {
++        return;
++    }
++    if (qtest_readl(c->a, VHUB_ISR) & VHUB_ISR_BUS_RESET) {
++        qtest_writel(c->a, VHUB_ISR, VHUB_ISR_BUS_RESET);
++    }
++    if (qtest_readl(c->a, VHUB_ISR) & VHUB_ISR_SETUP) {
++        qtest_memread(c->a, VHUB_SETUP(0), req, 8);
++        qtest_writel(c->a, VHUB_ISR, VHUB_ISR_SETUP);
++        vhub_hub_request(c, req);
++    }
++    if (qtest_readl(c->a, VHUB_DEV0_ISR) & VHUB_ISR_SETUP) {
++        qtest_memread(c->a, VHUB_SETUP(1), req, 8);
++        qtest_writel(c->a, VHUB_DEV0_ISR, VHUB_ISR_SETUP);
++        vhub_dev_request(c, req);
++    }
++    if (c->venable_in && !--c->venable_in) {
++        qtest_writel(c->a, VHUB_DEV0, VHUB_DEV_ENABLE | VHUB_DEV_EP0_IRQS);
++        qtest_writel(c->a, VHUB_IER, qtest_readl(c->a, VHUB_IER) |
++                     VHUB_ISR_DEVICE0);
++        c->vport_status = (c->vport_status & ~VPORT_RESET) | VPORT_ENABLE |
++                          VPORT_HIGH_SPEED;
++        c->vport_change |= VPORT_C_RESET;
++        vhub_change(c);
++    }
++}
++
++/* The gadget on virtual hub port 1, exported as port 1.1 */
++static void test_hub_vhub(void)
++{
++    static const uint8_t get_dev[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
++    Ctx c = { 0 };
++    int e;
++
++    start_hub(&c, "-device aspeed.vhub-hub,vhub=/machine/soc/vhub,"
++              "bus=ux.0,port=1", "1.1");
++    c.vport_status = VPORT_POWER | VPORT_CONNECTION;
++    c.vport_change = VPORT_C_CONNECTION;
++    qtest_writel(c.a, VHUB_EP0_DATA, VHUB_EP0_BUF(0));
++    qtest_writel(c.a, VHUB_DEV0_EP0_DATA, VHUB_EP0_BUF(1));
++    for (e = 1; e < 7; e++) {
++        qtest_writel(c.a, VHUB_DEV0 + 0x10 * e + 0xc, VHUB_EP0_BUF(e + 1));
++    }
++    qtest_writel(c.a, VHUB_EP1_CTRL, 1);
++    qtest_writel(c.a, VHUB_IER, VHUB_ISR_SETUP | VHUB_ISR_OUT_ACK |
++                 VHUB_ISR_IN_ACK | VHUB_ISR_BUS_RESET);
++    vhub_change(&c);
++    qtest_writel(c.a, VHUB_CTRL, 1);
++    c.vhub = true;
++
++    peer_attach(&c);
++    g_assert_cmpint(pkt.data[0], ==, 2);
++    g_assert_cmphex(lduw_le_p(pkt.data + 4), ==, 0x1234);
++    g_assert_cmphex(lduw_le_p(pkt.data + 6), ==, 0x5678);
++    g_assert_cmpint(c.vport_status & VPORT_ENABLE, ==, VPORT_ENABLE);
++    peer_control(&c, 1, 0x80, 6, 0x0100, 0, 18, NULL);
++    g_assert_cmpint(peer_reply(&c, T_CONTROL, 1), ==, ST_SUCCESS);
++    g_assert_cmpmem(pkt.data + 10, pkt.len - 10, gadget_dev, 18);
++    g_assert_cmpmem(c.last_setup, 8, get_dev, 8);
++    stop(&c);
++}
++
+ static void start_udc(Ctx *c)
+ {
+     start_a(c, "-device aspeed.udc-gadget,udc=/machine/soc/udc,"
+@@ -998,6 +1400,16 @@ int main(int argc, char **argv)
+     qtest_add_func("/usb-export/raw/system-reset", test_raw_system_reset);
+     qtest_add_func("/usb-export/raw/oversize", test_raw_oversize);
+     qtest_add_func("/usb-export/raw/garbage", test_raw_garbage);
++    qtest_add_func("/usb-export/hub/connect", test_hub_connect);
++    qtest_add_func("/usb-export/hub/empty-port", test_hub_empty_port);
++    qtest_add_func("/usb-export/hub/hotplug", test_hub_hotplug);
++    qtest_add_func("/usb-export/hub/two-ports", test_hub_two_ports);
++    qtest_add_func("/usb-export/hub/reconnect", test_hub_reconnect);
++    qtest_add_func("/usb-export/hub/reset", test_hub_reset);
++    qtest_add_func("/usb-export/hub/bad-ports", test_hub_bad_ports);
++    if (qtest_has_device("aspeed.vhub-hub")) {
++        qtest_add_func("/usb-export/hub/vhub", test_hub_vhub);
++    }
+     qtest_add_func("/usb-export/peer/usb-net", test_peer_usb_net);
+     qtest_add_func("/usb-export/peer/late-exporter", test_peer_late_exporter);
+     qtest_add_func("/usb-export/peer/udc", test_peer_udc);

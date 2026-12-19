@@ -1,0 +1,799 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 19 Dec 2026 21:21:47 -0500
+Subject: [PATCH] hw/i2c: add a target that a program outside QEMU plays
+
+A management controller finds most of a board's parts on I2C: sensors,
+identity EEPROMs, power regulators, port expanders, and a CPLD whose
+registers are the board's own. QEMU has models of some common parts, and
+their values can be set over QMP. It has none of a board's own parts, and
+no way to supply one without writing a device for it and building QEMU.
+
+Add i2c-extern, a target that passes each step of a transfer over a
+socket: start, byte written, byte read, NAK and stop. The program at the
+other end answers the starts and the bytes, so that it can play any part,
+refuse a transfer where the part would, and keep the part's state with the
+rest of what it simulates. It is to I2C what ipmi-bmc-extern is to IPMI.
+
+I2C targets answer at once in QEMU, so the machine is held up while it waits
+for the peer. Each wait is bounded. A peer that does not answer in
+time, or sends what was not asked for, is disconnected, since its next byte
+could be taken for another answer. Without a peer the address does not
+answer, as if the part was not fitted. The socket's events are handled in a
+context of their own, so no other part of QEMU is entered during the wait.
+
+The new test plays the peer behind the AST2600's controller: a register
+written and read with a repeated start, refusals, no peer, a peer that
+leaves, one replaced in the middle of a transfer, one that hangs, one that
+answers twice, and one that never stops sending.
+---
+ docs/system/device-emulation.rst     |   1 +
+ docs/system/devices/i2c-extern.rst   |  60 +++++
+ hw/i2c/Kconfig                       |   5 +
+ hw/i2c/i2c-extern.c                  | 276 ++++++++++++++++++++++
+ hw/i2c/meson.build                   |   1 +
+ hw/i2c/trace-events                  |   3 +
+ tests/qtest/aspeed-i2c-extern-test.c | 341 +++++++++++++++++++++++++++
+ tests/qtest/meson.build              |   1 +
+ 8 files changed, 688 insertions(+)
+ create mode 100644 docs/system/devices/i2c-extern.rst
+ create mode 100644 hw/i2c/i2c-extern.c
+ create mode 100644 tests/qtest/aspeed-i2c-extern-test.c
+
+diff --git a/docs/system/device-emulation.rst b/docs/system/device-emulation.rst
+index 40054bb..668ba9f 100644
+--- a/docs/system/device-emulation.rst
++++ b/docs/system/device-emulation.rst
+@@ -89,6 +89,7 @@ Emulated Devices
+    devices/ccid.rst
+    devices/cxl.rst
+    devices/emmc.rst
++   devices/i2c-extern.rst
+    devices/igb.rst
+    devices/ivshmem-flat.rst
+    devices/ivshmem.rst
+diff --git a/docs/system/devices/i2c-extern.rst b/docs/system/devices/i2c-extern.rst
+new file mode 100644
+index 0000000..46ed6ef
+--- /dev/null
++++ b/docs/system/devices/i2c-extern.rst
+@@ -0,0 +1,60 @@
++I2C target outside QEMU
++=======================
++
++``i2c-extern`` is an I2C target whose behaviour a program outside QEMU
++supplies, over a socket. It serves for a part that QEMU has no model of, or one
++whose state belongs to a larger simulation. QEMU's side of the bus has to be
++the controller: the target cannot start a transfer itself.
++
++.. code-block:: console
++
++    -chardev socket,id=part0,path=part0.sock,server=on,wait=off
++    -device i2c-extern,chardev=part0,bus=aspeed.i2c.bus.4,address=0x48
++
++Each target has a socket chardev of its own. QEMU should be the server. As a
++client it connects again only with ``reconnect-ms``, and only gets on with it
++during transfers to the address, so that the first of them finds no peer.
++
++``timeout-ms``
++    How long to wait for each answer, in milliseconds of host time. The default
++    is 1000.
++
++Protocol
++--------
++
++QEMU sends requests of two bytes. The first says what happened on the bus, and
++the second is the data of a ``w`` and otherwise 0. The peer answers some of
++them with one byte:
++
++======  ===========================================  =======================
++Byte    Meaning                                      Answer
++======  ===========================================  =======================
++``W``   Start, or repeated start, to write           0 to acknowledge, any
++                                                     other value to refuse
++``R``   Start, or repeated start, to read            as for ``W``
++``w``   The controller writes the second byte        as for ``W``
++``r``   The controller reads a byte                  The byte
++``n``   The controller refused the last byte read    None
++``p``   Stop                                         None
++======  ===========================================  =======================
++
++A read of register 5 that yields 0x2a, by a device with one-byte registers, is
++``W``, ``w`` 5, ``R``, ``r``, ``n``, ``p``, answered by 0, 0, 0, 0x2a. Some
++controllers leave out the ``n``. A refused start is followed by a ``p`` too.
++After a refused repeated start the transfer stays open until the controller
++stops, and an ``r`` or ``w`` may still come before the ``p``. A general call,
++to address 0, looks like any other ``W``.
++
++The peer has to answer at once, because **the machine is held up meanwhile**:
++the processor that started the transfer, every device, all timers and the
++monitor. The guest's time goes on, so timers are late by the length of the wait.
++In particular the peer must not wait for a QMP command before it answers.
++
++While no peer is connected, the address does not answer, as if the part was not
++there. If the peer disconnects during a transfer, the rest of the transfer is
++refused, and reads give 0xff. A peer that does not answer in time, or that sends
++a byte nobody asked for, is disconnected, so that a late answer is never taken
++for the next one. It may connect again. A connection is only noticed at the next
++transfer to the address.
++
++A machine with such a device cannot be migrated or saved.
+diff --git a/hw/i2c/Kconfig b/hw/i2c/Kconfig
+index 0766130..e5861e2 100644
+--- a/hw/i2c/Kconfig
++++ b/hw/i2c/Kconfig
+@@ -6,6 +6,11 @@ config I2C_DEVICES
+     # to any board's i2c bus
+     bool
+ 
++config I2C_EXTERN
++    bool
++    depends on I2C
++    default y if I2C_DEVICES
++
+ config SMBUS
+     bool
+     select I2C
+diff --git a/hw/i2c/i2c-extern.c b/hw/i2c/i2c-extern.c
+new file mode 100644
+index 0000000..1306dcf
+--- /dev/null
++++ b/hw/i2c/i2c-extern.c
+@@ -0,0 +1,276 @@
++/*
++ * An I2C target that a program outside QEMU plays, over a socket
++ *
++ * docs/system/devices/i2c-extern.rst describes the protocol.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "qemu/module.h"
++#include "chardev/char-fe.h"
++#include "chardev/char-socket.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/i2c/i2c.h"
++#include "migration/vmstate.h"
++#include "trace.h"
++
++#define TYPE_I2C_EXTERN "i2c-extern"
++OBJECT_DECLARE_SIMPLE_TYPE(I2CExternState, I2C_EXTERN)
++
++/* A request is one of these and a data byte, which is 0 except for a write */
++enum {
++    REQ_START_WRITE = 'W',  /* answered by RSP_ACK, or anything else to NAK */
++    REQ_START_READ = 'R',   /* likewise */
++    REQ_WRITE = 'w',        /* likewise */
++    REQ_READ = 'r',         /* answered by the byte read */
++    REQ_NAK = 'n',          /* not answered */
++    REQ_STOP = 'p',         /* not answered */
++};
++
++#define RSP_ACK 0
++
++struct I2CExternState {
++    I2CSlave parent_obj;
++
++    CharFrontend chr;
++    uint32_t timeout_ms;
++
++    /*
++     * The socket's events are handled here and nowhere else, so that waiting
++     * for an answer runs no other part of QEMU.
++     */
++    GMainContext *context;
++    bool connected;
++    bool waiting;
++    bool expired;
++    /* The peer sent something that no request asked for */
++    bool unasked;
++    uint8_t answer;
++    bool started;
++    /* The peer has been there since the transfer's start */
++    bool transfer;
++};
++
++static int i2c_extern_can_receive(void *opaque)
++{
++    I2CExternState *s = opaque;
++
++    /* Reading on from a peer that never stops sending would not end */
++    return !s->unasked;
++}
++
++static void i2c_extern_receive(void *opaque, const uint8_t *buf, int size)
++{
++    I2CExternState *s = opaque;
++
++    if (!s->waiting) {
++        s->unasked = true;
++        return;
++    }
++    s->answer = buf[0];
++    s->waiting = false;
++}
++
++static void i2c_extern_chr_event(void *opaque, QEMUChrEvent event)
++{
++    I2CExternState *s = opaque;
++
++    switch (event) {
++    case CHR_EVENT_OPENED:
++        s->connected = true;
++        s->unasked = false;
++        break;
++    case CHR_EVENT_CLOSED:
++        s->connected = false;
++        s->transfer = false;
++        break;
++    default:
++        break;
++    }
++}
++
++static gboolean i2c_extern_expire(gpointer opaque)
++{
++    I2CExternState *s = opaque;
++
++    s->expired = true;
++    return G_SOURCE_REMOVE;
++}
++
++/* A later answer would be taken for that of the next request */
++static void i2c_extern_drop(I2CExternState *s, const char *why)
++{
++    warn_report("%s at 0x%02x: %s, disconnecting",
++                object_get_canonical_path_component(OBJECT(s)),
++                I2C_SLAVE(s)->address, why);
++    qemu_chr_fe_disconnect(&s->chr);
++    s->connected = false;
++}
++
++static void i2c_extern_poll(I2CExternState *s)
++{
++    while (g_main_context_iteration(s->context, false)) {
++        /* also accepts a peer that has connected */
++    }
++    if (s->connected && s->unasked) {
++        i2c_extern_drop(s, "the peer sent a byte that was not asked for");
++    }
++}
++
++static bool i2c_extern_request(I2CExternState *s, uint8_t op, uint8_t data)
++{
++    uint8_t req[] = { op, data };
++
++    i2c_extern_poll(s);
++    s->transfer = s->transfer && s->connected &&
++        qemu_chr_fe_write_all(&s->chr, req, sizeof(req)) == sizeof(req);
++    return s->transfer;
++}
++
++static bool i2c_extern_ask(I2CExternState *s, uint8_t op, uint8_t data)
++{
++    GSource *timer;
++
++    if (!i2c_extern_request(s, op, data)) {
++        return false;
++    }
++
++    s->waiting = true;
++    s->expired = false;
++    timer = g_timeout_source_new(s->timeout_ms);
++    g_source_set_callback(timer, i2c_extern_expire, s, NULL);
++    g_source_attach(timer, s->context);
++    while (s->waiting && s->connected && !s->expired) {
++        g_main_context_iteration(s->context, true);
++    }
++    g_source_destroy(timer);
++    g_source_unref(timer);
++
++    if (s->waiting) {
++        s->waiting = false;
++        s->transfer = false;
++        if (s->connected) {
++            i2c_extern_drop(s, "no answer from the peer");
++        }
++        return false;
++    }
++    trace_i2c_extern(I2C_SLAVE(s)->address, op, data, s->answer);
++    return true;
++}
++
++static int i2c_extern_event(I2CSlave *i2c, enum i2c_event event)
++{
++    I2CExternState *s = I2C_EXTERN(i2c);
++    uint8_t op;
++
++    switch (event) {
++    case I2C_START_SEND:
++        op = REQ_START_WRITE;
++        break;
++    case I2C_START_RECV:
++        op = REQ_START_READ;
++        break;
++    case I2C_NACK:
++        i2c_extern_request(s, REQ_NAK, 0);
++        return 0;
++    case I2C_FINISH:
++        i2c_extern_request(s, REQ_STOP, 0);
++        s->started = false;
++        return 0;
++    default:
++        return -1;
++    }
++
++    if (!s->started) {
++        i2c_extern_poll(s);
++        s->started = true;
++        s->transfer = s->connected;
++    }
++    return i2c_extern_ask(s, op, 0) && s->answer == RSP_ACK ? 0 : -1;
++}
++
++static int i2c_extern_send(I2CSlave *i2c, uint8_t data)
++{
++    I2CExternState *s = I2C_EXTERN(i2c);
++
++    return i2c_extern_ask(s, REQ_WRITE, data) && s->answer == RSP_ACK ? 0 : -1;
++}
++
++static uint8_t i2c_extern_recv(I2CSlave *i2c)
++{
++    I2CExternState *s = I2C_EXTERN(i2c);
++
++    /* Nobody drives the bus when the peer has gone */
++    return i2c_extern_ask(s, REQ_READ, 0) ? s->answer : 0xff;
++}
++
++static void i2c_extern_realize(DeviceState *dev, Error **errp)
++{
++    I2CExternState *s = I2C_EXTERN(dev);
++    Chardev *chr = qemu_chr_fe_get_driver(&s->chr);
++
++    if (!chr || !object_dynamic_cast(OBJECT(chr), TYPE_CHARDEV_SOCKET)) {
++        error_setg(errp, TYPE_I2C_EXTERN " requires a socket chardev");
++        return;
++    }
++    if (!s->timeout_ms) {
++        error_setg(errp, "timeout-ms must not be 0");
++        return;
++    }
++
++    s->context = g_main_context_new();
++    qemu_chr_fe_set_handlers(&s->chr, i2c_extern_can_receive,
++                             i2c_extern_receive, i2c_extern_chr_event, NULL,
++                             s, s->context, true);
++}
++
++static void i2c_extern_unrealize(DeviceState *dev)
++{
++    I2CExternState *s = I2C_EXTERN(dev);
++
++    qemu_chr_fe_set_handlers(&s->chr, NULL, NULL, NULL, NULL, NULL, NULL,
++                             false);
++    g_main_context_unref(s->context);
++}
++
++/* The state of a transfer is the peer's, and QEMU cannot save it */
++static const VMStateDescription vmstate_i2c_extern = {
++    .name = TYPE_I2C_EXTERN,
++    .unmigratable = 1,
++};
++
++static const Property i2c_extern_properties[] = {
++    DEFINE_PROP_CHR("chardev", I2CExternState, chr),
++    DEFINE_PROP_UINT32("timeout-ms", I2CExternState, timeout_ms, 1000),
++};
++
++static void i2c_extern_class_init(ObjectClass *oc, const void *data)
++{
++    I2CSlaveClass *sc = I2C_SLAVE_CLASS(oc);
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    dc->desc = "I2C target played by a program outside QEMU";
++    dc->realize = i2c_extern_realize;
++    dc->unrealize = i2c_extern_unrealize;
++    dc->vmsd = &vmstate_i2c_extern;
++    device_class_set_props(dc, i2c_extern_properties);
++
++    sc->event = i2c_extern_event;
++    sc->send = i2c_extern_send;
++    sc->recv = i2c_extern_recv;
++}
++
++static const TypeInfo i2c_extern_types[] = {
++    {
++        .name = TYPE_I2C_EXTERN,
++        .parent = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(I2CExternState),
++        .class_init = i2c_extern_class_init,
++    },
++};
++
++DEFINE_TYPES(i2c_extern_types)
+diff --git a/hw/i2c/meson.build b/hw/i2c/meson.build
+index 88aea35..42c9761 100644
+--- a/hw/i2c/meson.build
++++ b/hw/i2c/meson.build
+@@ -1,5 +1,6 @@
+ i2c_ss = ss.source_set()
+ i2c_ss.add(when: 'CONFIG_I2C', if_true: files('core.c'))
++i2c_ss.add(when: 'CONFIG_I2C_EXTERN', if_true: files('i2c-extern.c'))
+ i2c_ss.add(when: 'CONFIG_SMBUS', if_true: files('smbus_slave.c', 'smbus_master.c'))
+ i2c_ss.add(when: 'CONFIG_ACPI_SMBUS', if_true: files('pm_smbus.c'))
+ i2c_ss.add(when: 'CONFIG_ACPI_ICH9', if_true: files('smbus_ich9.c'))
+diff --git a/hw/i2c/trace-events b/hw/i2c/trace-events
+index 1ad0e95..f3e7cf6 100644
+--- a/hw/i2c/trace-events
++++ b/hw/i2c/trace-events
+@@ -61,3 +61,6 @@ pca954x_read_data(uint8_t value) "PCA954X read data: 0x%02x"
+ 
+ imx_i2c_read(const char *id, const char *reg, uint64_t ofs, uint64_t value) "%s:[%s (0x%" PRIx64 ")] -> 0x%02" PRIx64
+ imx_i2c_write(const char *id, const char *reg, uint64_t ofs, uint64_t value) "%s:[%s (0x%" PRIx64 ")] <- 0x%02" PRIx64
++
++# i2c-extern.c
++i2c_extern(uint8_t address, uint8_t op, uint8_t data, uint8_t answer) "addr 0x%02x request %c 0x%02x answer 0x%02x"
+diff --git a/tests/qtest/aspeed-i2c-extern-test.c b/tests/qtest/aspeed-i2c-extern-test.c
+new file mode 100644
+index 0000000..4a01188
+--- /dev/null
++++ b/tests/qtest/aspeed-i2c-extern-test.c
+@@ -0,0 +1,341 @@
++/*
++ * QTest testcase for i2c-extern, behind the I2C controller of an AST2600
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/sockets.h"
++#include "libqtest.h"
++
++/* Bus 4, in the controller's byte mode */
++#define BUS             (0x1e78a000 + 0x80 * 5)
++#define FUN_CTRL        0x00
++#define INTR_CTRL       0x0c
++#define INTR_STS        0x10
++#define TX_NAK          (1u << 1)
++#define TX_ACK          (1u << 0)
++#define CMD             0x14
++#define CMD_STOP        (1u << 5)
++#define CMD_RX_LAST     (1u << 4)
++#define CMD_RX          (1u << 3)
++#define CMD_TX          (1u << 1)
++#define CMD_START       (1u << 0)
++#define BYTE_BUF        0x20
++
++#define ADDR            0x48
++#define HANG            0x100
++#define EXTRA           0x200
++#define FLOOD           0x400
++#define LEAVE           0x800
++
++typedef struct {
++    QTestState *qts;
++    char *dir, *path;
++    int fd;
++    GThread *thread;
++    const int *answers;
++    GString *seen;
++} Part;
++
++static void part_open(Part *p, const char *opts)
++{
++    g_autoptr(GError) err = NULL;
++
++    p->dir = g_dir_make_tmp("i2c-extern-XXXXXX", &err);
++    g_assert_no_error(err);
++    p->path = g_build_filename(p->dir, "s", NULL);
++    p->qts = qtest_initf("-machine ast2600-evb "
++                         "-chardev socket,id=c,path=%s,server=on,wait=off "
++                         "-device i2c-extern,chardev=c,bus=aspeed.i2c.bus.4,"
++                         "address=%d%s", p->path, ADDR, opts);
++    qtest_writel(p->qts, BUS + FUN_CTRL, 1);
++    /* The status shows only what may interrupt */
++    qtest_writel(p->qts, BUS + INTR_CTRL, TX_NAK | TX_ACK);
++}
++
++static void part_close(Part *p)
++{
++    qtest_quit(p->qts);
++    unlink(p->path);
++    rmdir(p->dir);
++    g_free(p->path);
++    g_free(p->dir);
++}
++
++/* Answers the requests from a list, until QEMU or the list ends it */
++static gpointer part_run(gpointer opaque)
++{
++    Part *p = opaque;
++    const int *a = p->answers;
++    uint8_t req[2], bytes[4096];
++
++    while (recv(p->fd, req, sizeof(req), MSG_WAITALL) == sizeof(req)) {
++        g_string_append_c(p->seen, req[0]);
++        if (req[0] == 'w') {
++            g_string_append_printf(p->seen, "%02x", req[1]);
++        } else {
++            g_assert_cmphex(req[1], ==, 0);
++        }
++        if (req[0] == 'n' || req[0] == 'p') {
++            continue;
++        }
++        if (*a < 0) {
++            break;
++        }
++        if (*a != HANG) {
++            int n = *a & (EXTRA | FLOOD) ? 2 : 1;
++
++            memset(bytes, *a, sizeof(bytes));
++            g_assert_cmpint(send(p->fd, bytes, n, 0), ==, n);
++        }
++        if (*a & FLOOD) {
++            gint64 end = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
++
++            while (send(p->fd, bytes, sizeof(bytes), MSG_NOSIGNAL) > 0) {
++                g_assert_cmpint(g_get_monotonic_time(), <, end);
++            }
++        }
++        if (*a++ & LEAVE) {
++            break;
++        }
++    }
++    close(p->fd);
++    return NULL;
++}
++
++/* @answers ends with -1, at which the peer disconnects */
++static void peer_start(Part *p, const int *answers)
++{
++    struct timeval limit = { .tv_sec = 30 };
++
++    p->fd = unix_connect(p->path, &error_abort);
++    setsockopt(p->fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
++    p->answers = answers;
++    p->seen = g_string_new(NULL);
++    p->thread = g_thread_new("peer", part_run, p);
++}
++
++static void peer_check(Part *p, const char *want)
++{
++    g_thread_join(p->thread);
++    g_assert_cmpstr(p->seen->str, ==, want);
++    g_string_free(p->seen, true);
++}
++
++/* Runs a command and says whether it was acknowledged */
++static bool bus_cmd(Part *p, uint32_t cmd)
++{
++    uint32_t sts;
++
++    qtest_writel(p->qts, BUS + INTR_STS, ~0u);
++    qtest_writel(p->qts, BUS + CMD, cmd);
++    sts = qtest_readl(p->qts, BUS + INTR_STS);
++    return (sts & TX_ACK) && !(sts & TX_NAK);
++}
++
++static bool bus_start(Part *p, bool read)
++{
++    qtest_writel(p->qts, BUS + BYTE_BUF, ADDR << 1 | read);
++    return bus_cmd(p, CMD_START | CMD_TX);
++}
++
++static bool bus_write(Part *p, uint8_t v)
++{
++    qtest_writel(p->qts, BUS + BYTE_BUF, v);
++    return bus_cmd(p, CMD_TX);
++}
++
++static uint8_t bus_read(Part *p, bool last)
++{
++    bus_cmd(p, CMD_RX | (last ? CMD_RX_LAST : 0));
++    return qtest_readl(p->qts, BUS + BYTE_BUF) >> 8;
++}
++
++static void bus_stop(Part *p)
++{
++    bus_cmd(p, CMD_STOP);
++}
++
++static void check_absent(Part *p)
++{
++    gint64 t = g_get_monotonic_time();
++
++    g_assert_false(bus_start(p, false));
++    bus_stop(p);
++    g_assert_cmpint(g_get_monotonic_time() - t, <, 5 * G_USEC_PER_SEC);
++}
++
++/* A register is written, then read with a repeated start, two bytes long */
++static void test_transfer(void)
++{
++    static const int answers[] = { 0, 0, 0, 0, 0, 0, 0x12, 0xff, 0, -1 };
++    Part p;
++
++    part_open(&p, "");
++    peer_start(&p, answers);
++    g_assert_true(bus_start(&p, false));
++    g_assert_true(bus_write(&p, 0x05));
++    g_assert_true(bus_write(&p, 0xa5));
++    bus_stop(&p);
++    g_assert_true(bus_start(&p, false));
++    g_assert_true(bus_write(&p, 0x05));
++    g_assert_true(bus_start(&p, true));
++    g_assert_cmphex(bus_read(&p, false), ==, 0x12);
++    g_assert_cmphex(bus_read(&p, true), ==, 0xff);
++    bus_stop(&p);
++    g_assert_true(bus_start(&p, false));
++    g_assert_false(bus_write(&p, 0));
++    peer_check(&p, "Ww05wa5pWw05RrrnpWw00");
++    part_close(&p);
++}
++
++/* The peer refuses its address, then a byte */
++static void test_refuse(void)
++{
++    static const int answers[] = { 1, 0, 0, 1, 0, -1 };
++    Part p;
++
++    part_open(&p, "");
++    peer_start(&p, answers);
++    g_assert_false(bus_start(&p, true));
++    bus_stop(&p);
++    g_assert_true(bus_start(&p, false));
++    g_assert_true(bus_write(&p, 1));
++    g_assert_false(bus_write(&p, 2));
++    bus_stop(&p);
++    g_assert_true(bus_start(&p, false));
++    g_assert_false(bus_write(&p, 3));
++    peer_check(&p, "RpWw01w02pWw03");
++    part_close(&p);
++}
++
++/* No peer, then one that leaves in the middle of a read, then another */
++static void test_absent(void)
++{
++    static const int leaves[] = { 0, 0x77, -1 }, stays[] = { 0, -1 };
++    Part p;
++
++    part_open(&p, "");
++    check_absent(&p);
++
++    peer_start(&p, leaves);
++    g_assert_true(bus_start(&p, true));
++    g_assert_cmphex(bus_read(&p, false), ==, 0x77);
++    g_assert_cmphex(bus_read(&p, false), ==, 0xff);
++    g_assert_cmphex(bus_read(&p, true), ==, 0xff);
++    bus_stop(&p);
++    peer_check(&p, "Rrr");
++    check_absent(&p);
++
++    peer_start(&p, stays);
++    g_assert_true(bus_start(&p, false));
++    g_assert_false(bus_write(&p, 0));
++    peer_check(&p, "Ww00");
++    part_close(&p);
++}
++
++/* Another peer by the time of a repeated start has not seen the first one */
++static void test_replaced(void)
++{
++    static const int first[] = { 0, 0 | LEAVE }, next[] = { 0, 0x44, 0, -1 };
++    Part p;
++
++    part_open(&p, "");
++    peer_start(&p, first);
++    g_assert_true(bus_start(&p, false));
++    g_assert_true(bus_write(&p, 0x05));
++    peer_check(&p, "Ww05");
++    peer_start(&p, next);
++    g_assert_false(bus_start(&p, true));
++    g_assert_cmphex(bus_read(&p, true), ==, 0xff);
++    bus_stop(&p);
++    g_assert_true(bus_start(&p, true));
++    g_assert_cmphex(bus_read(&p, true), ==, 0x44);
++    bus_stop(&p);
++    g_assert_true(bus_start(&p, false));
++    g_assert_false(bus_write(&p, 0));
++    peer_check(&p, "RrnpWw00");
++    part_close(&p);
++}
++
++/*
++ * A peer that does not answer is cut off, also when another is there by the
++ * time of the next byte: that one has not seen the transfer start.
++ */
++static void test_hang(void)
++{
++    static const int hangs[] = { 0, HANG, -1 }, next[] = { 0, 0x33, 0, -1 };
++    Part p;
++    gint64 t;
++
++    part_open(&p, ",timeout-ms=1500");
++    peer_start(&p, hangs);
++    g_assert_true(bus_start(&p, true));
++    t = g_get_monotonic_time();
++    g_assert_cmphex(bus_read(&p, false), ==, 0xff);
++    /* longer than the default, which a busy machine cannot fake */
++    g_assert_cmpint(g_get_monotonic_time() - t, >=, 1400 * 1000);
++    peer_check(&p, "Rr");
++    check_absent(&p);
++
++    peer_start(&p, hangs);
++    g_assert_true(bus_start(&p, true));
++    g_assert_cmphex(bus_read(&p, false), ==, 0xff);
++    peer_check(&p, "Rr");
++    peer_start(&p, next);
++    g_assert_cmphex(bus_read(&p, true), ==, 0xff);
++    bus_stop(&p);
++    g_assert_true(bus_start(&p, true));
++    g_assert_cmphex(bus_read(&p, true), ==, 0x33);
++    bus_stop(&p);
++    g_assert_true(bus_start(&p, false));
++    g_assert_false(bus_write(&p, 0));
++    peer_check(&p, "RrnpWw00");
++    part_close(&p);
++}
++
++/*
++ * A byte too many is not taken for the answer to the next request, and a peer
++ * that never stops sending does not hold the machine
++ */
++static void test_unasked(gconstpointer how)
++{
++    const int answers[] = { 0, 0x55 | GPOINTER_TO_INT(how), -1 };
++    static const int next[] = { 0, 0x66, -1 };
++    Part p;
++
++    part_open(&p, "");
++    peer_start(&p, answers);
++    g_assert_true(bus_start(&p, true));
++    g_assert_cmphex(bus_read(&p, false), ==, 0x55);
++    g_assert_cmphex(bus_read(&p, true), ==, 0xff);
++    bus_stop(&p);
++    peer_check(&p, "Rr");
++    check_absent(&p);
++
++    peer_start(&p, next);
++    g_assert_true(bus_start(&p, true));
++    g_assert_cmphex(bus_read(&p, false), ==, 0x66);
++    g_assert_cmphex(bus_read(&p, true), ==, 0xff);
++    peer_check(&p, "Rrr");
++    part_close(&p);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    qtest_add_func("/ast2600/i2c-extern/transfer", test_transfer);
++    qtest_add_func("/ast2600/i2c-extern/refuse", test_refuse);
++    qtest_add_func("/ast2600/i2c-extern/absent", test_absent);
++    qtest_add_func("/ast2600/i2c-extern/hang", test_hang);
++    qtest_add_func("/ast2600/i2c-extern/replaced", test_replaced);
++    qtest_add_data_func("/ast2600/i2c-extern/unasked", GINT_TO_POINTER(EXTRA),
++                        test_unasked);
++    qtest_add_data_func("/ast2600/i2c-extern/flood", GINT_TO_POINTER(FLOOD),
++                        test_unasked);
++
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 1fc0d65..49cdb58 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -228,6 +228,7 @@ qtests_aspeed = \
+   ['aspeed_gpio-test',
+    'aspeed-emmc-test',
+    'aspeed-ftgmac100-test',
++   'aspeed-i2c-extern-test',
+    'aspeed-vhub-test',
+    'aspeed_hace-test',
+    'aspeed_lpc-test',

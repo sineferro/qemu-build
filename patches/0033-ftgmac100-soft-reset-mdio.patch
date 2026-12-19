@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Fri, 18 Dec 2026 19:24:54 -0500
+Subject: [PATCH] hw/net/ftgmac100: keep the MDIO interface over a soft reset
+
+REVR[31] chooses between the old and new layouts of the PHY control
+register.  A soft reset through MACCR clears it, so a PHY command written
+in the new layout after the reset is read in the old one and never
+completes.
+
+Clear REVR on a system reset only.
+
+The new test reads a PHY register through each interface and checks
+which one is in use after a soft reset and after a system reset.
+---
+ hw/net/ftgmac100.c                  |  3 +-
+ tests/qtest/aspeed-ftgmac100-test.c | 91 +++++++++++++++++++++++++++++
+ tests/qtest/meson.build             |  1 +
+ 3 files changed, 94 insertions(+), 1 deletion(-)
+ create mode 100644 tests/qtest/aspeed-ftgmac100-test.c
+
+diff --git a/hw/net/ftgmac100.c b/hw/net/ftgmac100.c
+index a53c840..646b593 100644
+--- a/hw/net/ftgmac100.c
++++ b/hw/net/ftgmac100.c
+@@ -705,7 +705,6 @@ static void ftgmac100_do_reset(FTGMAC100State *s, bool sw_reset)
+     s->itc = 0;
+     s->aptcr = 1;
+     s->dblac = 0x00022f00;
+-    s->revr = 0;
+     s->fear1 = 0;
+     s->tpafcr = 0xf1;
+ 
+@@ -713,6 +712,8 @@ static void ftgmac100_do_reset(FTGMAC100State *s, bool sw_reset)
+         s->maccr &= FTGMAC100_MACCR_GIGA_MODE | FTGMAC100_MACCR_FAST_MODE;
+     } else {
+         s->maccr = 0;
++        /* A soft reset keeps the MDIO interface that was chosen. */
++        s->revr = 0;
+     }
+ 
+     s->phycr = 0;
+diff --git a/tests/qtest/aspeed-ftgmac100-test.c b/tests/qtest/aspeed-ftgmac100-test.c
+new file mode 100644
+index 0000000..66eee2d
+--- /dev/null
++++ b/tests/qtest/aspeed-ftgmac100-test.c
+@@ -0,0 +1,91 @@
++/*
++ * QTest testcase for the FTGMAC100 Ethernet controller on an ASPEED AST2500
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++
++#define MAC0_BASE       0x1e660000
++
++#define MACCR           0x50
++#define MACCR_SW_RST    (1u << 31)
++#define PHYCR           0x60
++#define PHYDATA         0x64
++#define REVR            0x40
++#define REVR_NEW_MDIO   (1u << 31)
++
++/* The two layouts of a PHY read command, chosen by REVR_NEW_MDIO */
++#define OLD_MIIRD       (1u << 26)
++#define OLD_READ(reg)   (OLD_MIIRD | (reg) << 21)
++#define NEW_FIRE        (1u << 15)
++#define NEW_READ(reg)   (NEW_FIRE | 1u << 12 | 2u << 10 | (reg))
++
++#define PHYID1          2
++#define PHYID1_REALTEK  0x001c
++
++static uint32_t mac_read(QTestState *qts, uint32_t reg)
++{
++    return qtest_readl(qts, MAC0_BASE + reg);
++}
++
++static void mac_write(QTestState *qts, uint32_t reg, uint32_t val)
++{
++    qtest_writel(qts, MAC0_BASE + reg, val);
++}
++
++static void check_old_mdio(QTestState *qts)
++{
++    g_assert_cmphex(mac_read(qts, REVR), ==, 0);
++    mac_write(qts, PHYCR, OLD_READ(PHYID1));
++    g_assert_cmphex(mac_read(qts, PHYCR) & OLD_MIIRD, ==, 0);
++    g_assert_cmphex(mac_read(qts, PHYDATA) >> 16, ==, PHYID1_REALTEK);
++}
++
++static void check_new_mdio(QTestState *qts)
++{
++    g_assert_cmphex(mac_read(qts, REVR), ==, REVR_NEW_MDIO);
++    mac_write(qts, PHYCR, NEW_READ(PHYID1));
++    g_assert_cmphex(mac_read(qts, PHYCR) & NEW_FIRE, ==, 0);
++    g_assert_cmphex(mac_read(qts, PHYDATA), ==, PHYID1_REALTEK);
++}
++
++static void test_mdio_soft_reset(void)
++{
++    QTestState *qts = qtest_init("-machine ast2500-evb");
++
++    mac_write(qts, REVR, REVR_NEW_MDIO);
++    check_new_mdio(qts);
++
++    mac_write(qts, MACCR, MACCR_SW_RST);
++    g_assert_cmphex(mac_read(qts, MACCR), ==, 0);
++    g_assert_cmphex(mac_read(qts, PHYDATA), ==, 0);
++    check_new_mdio(qts);
++
++    qtest_quit(qts);
++}
++
++static void test_mdio_system_reset(void)
++{
++    QTestState *qts = qtest_init("-machine ast2500-evb");
++
++    check_old_mdio(qts);
++    mac_write(qts, REVR, REVR_NEW_MDIO);
++    check_new_mdio(qts);
++
++    qtest_system_reset(qts);
++    check_old_mdio(qts);
++
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    qtest_add_func("/ftgmac100/mdio/soft-reset", test_mdio_soft_reset);
++    qtest_add_func("/ftgmac100/mdio/system-reset", test_mdio_system_reset);
++
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 5c3e37f..1fc0d65 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -227,6 +227,7 @@ qtests_npcm8xx = \
+ qtests_aspeed = \
+   ['aspeed_gpio-test',
+    'aspeed-emmc-test',
++   'aspeed-ftgmac100-test',
+    'aspeed-vhub-test',
+    'aspeed_hace-test',
+    'aspeed_lpc-test',

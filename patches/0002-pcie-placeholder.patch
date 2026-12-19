@@ -1,0 +1,691 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Fri, 27 Nov 2026 22:50:21 -0500
+Subject: [PATCH] hw/misc: add pcie-placeholder, a PCIe endpoint with settable
+ IDs and SR-IOV
+
+Add a PCI Express endpoint that has no function of its own and only
+presents an identity: vendor, device, subsystem IDs, revision, class
+code, link speed and width, and optionally a Device Serial Number, a
+read-only VPD image loaded from a file, a BAR0 that reads as zero, and
+an SR-IOV capability. With SR-IOV, the VFs are placeholders too, with
+the configured VF device ID and no VF BARs, and the PF and VFs carry an
+ARI capability so the VFs can sit behind a root or downstream port.
+
+A guest then enumerates a device that QEMU does not emulate, under the
+real IDs, and can drive SR-IOV on it from sysfs with a stock driver
+(pci-pf-stub bound via driver_override): writing sriov_numvfs creates
+VF devices. The device's own driver finds no usable registers and
+fails its probe at once. With no BAR0 (the default), a driver that
+polls a firmware-ready bit in BAR0 cannot hang on all-ones reads.
+
+The stock build has no device that combines settable IDs with an
+SR-IOV capability:
+- vfio-pci and vfio-user-pci take the IDs of the device they pass
+  through or of the vfio-user server, but drop its SR-IOV and ARI
+  capabilities;
+- xen-pvdevice has settable IDs but is conventional PCI only, with no
+  extended capabilities;
+- igb, nvme and composed virtio-net have SR-IOV, but fixed IDs, and
+  user-created VFs must share the PF's vendor ID.
+
+The SR-IOV capability is placed last in extended config space because
+pcie_sriov_pf_reset() writes one dword past the end of the capability
+(the quad write for the last VF BAR) and would clobber the header of a
+capability that follows it.
+
+The qtest enables MMCONFIG on q35 and checks the identity registers,
+the link fields, DSN, VPD reads and ignored VPD writes, BAR0 absent and
+present, the SR-IOV fields, VFs appearing and disappearing with VF
+Enable, out-of-range NumVFs leaving VF Enable clear, and rejected
+properties.
+---
+ hw/misc/Kconfig                     |   5 +
+ hw/misc/meson.build                 |   1 +
+ hw/misc/pcie-placeholder.c          | 313 ++++++++++++++++++++++++++++
+ tests/qtest/meson.build             |   1 +
+ tests/qtest/pcie-placeholder-test.c | 275 ++++++++++++++++++++++++
+ 5 files changed, 595 insertions(+)
+ create mode 100644 hw/misc/pcie-placeholder.c
+ create mode 100644 tests/qtest/pcie-placeholder-test.c
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 1543ee6..c41a112 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -25,6 +25,11 @@ config PCI_TESTDEV
+     default y if TEST_DEVICES
+     depends on PCI
+ 
++config PCIE_PLACEHOLDER
++    bool
++    default y if PCI_DEVICES
++    depends on PCI_EXPRESS
++
+ config IOMMU_TESTDEV
+     bool
+     default y if TEST_DEVICES
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 23265f6..20a3727 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -4,6 +4,7 @@ system_ss.add(when: 'CONFIG_FW_CFG_DMA', if_true: files('vmcoreinfo.c'))
+ system_ss.add(when: 'CONFIG_ISA_DEBUG', if_true: files('debugexit.c'))
+ system_ss.add(when: 'CONFIG_ISA_TESTDEV', if_true: files('pc-testdev.c'))
+ system_ss.add(when: 'CONFIG_PCI_TESTDEV', if_true: files('pci-testdev.c'))
++system_ss.add(when: 'CONFIG_PCIE_PLACEHOLDER', if_true: files('pcie-placeholder.c'))
+ system_ss.add(when: 'CONFIG_IOMMU_TESTDEV', if_true: files('iommu-testdev.c'))
+ system_ss.add(when: 'CONFIG_UNIMP', if_true: files('unimp.c'))
+ system_ss.add(when: 'CONFIG_EMPTY_SLOT', if_true: files('empty_slot.c'))
+diff --git a/hw/misc/pcie-placeholder.c b/hw/misc/pcie-placeholder.c
+new file mode 100644
+index 0000000..763c781
+--- /dev/null
++++ b/hw/misc/pcie-placeholder.c
+@@ -0,0 +1,313 @@
++/*
++ * PCIe placeholder endpoint
++ *
++ * A PCI Express endpoint with no function of its own. It presents the
++ * identity of a device (IDs, class, revision, link, serial number, VPD)
++ * and, optionally, an SR-IOV capability whose VFs are placeholders too.
++ * It lets a guest enumerate a device that is not otherwise emulated and
++ * drive SR-IOV on it from sysfs, while the device's real driver fails to
++ * probe it.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++#include "qemu/range.h"
++#include "qemu/units.h"
++#include "hw/pci/pci_device.h"
++#include "hw/pci/pcie.h"
++#include "hw/pci/pcie_sriov.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++
++#define TYPE_PCIE_PLACEHOLDER "pcie-placeholder"
++OBJECT_DECLARE_SIMPLE_TYPE(PCIePlaceholderState, PCIE_PLACEHOLDER)
++
++#define PLACEHOLDER_UNSET       0xffff
++#define PLACEHOLDER_VPD_MAX     (32 * KiB)
++
++struct PCIePlaceholderState {
++    PCIDevice parent_obj;
++
++    MemoryRegion bar0;
++    uint8_t *vpd;
++    size_t vpd_len;
++    uint8_t vpd_cap;
++
++    uint16_t vendor_id;
++    uint16_t device_id;
++    uint16_t subsys_vendor_id;
++    uint16_t subsys_id;
++    uint8_t revision;
++    uint32_t class_code;
++    uint64_t dsn;
++    char *vpd_file;
++    uint64_t bar0_size;
++    PCIExpLinkSpeed speed;
++    PCIExpLinkWidth width;
++    uint16_t total_vfs;
++    uint16_t vf_device_id;
++    uint16_t vf_offset;
++    uint16_t vf_stride;
++};
++
++static uint64_t placeholder_bar_read(void *opaque, hwaddr addr, unsigned size)
++{
++    return 0;
++}
++
++static void placeholder_bar_write(void *opaque, hwaddr addr, uint64_t val,
++                                  unsigned size)
++{
++}
++
++static const MemoryRegionOps placeholder_bar_ops = {
++    .read = placeholder_bar_read,
++    .write = placeholder_bar_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void placeholder_vpd_access(PCIePlaceholderState *s)
++{
++    uint8_t *cap = s->parent_obj.config + s->vpd_cap;
++    uint16_t reg = pci_get_word(cap + PCI_VPD_ADDR);
++    uint16_t addr = reg & ~PCI_VPD_ADDR_F;
++    uint8_t data[4] = { 0 };
++
++    /* VPD is read-only: a write request completes without storing. */
++    if (reg & PCI_VPD_ADDR_F) {
++        pci_set_word(cap + PCI_VPD_ADDR, addr);
++        return;
++    }
++    if (addr < s->vpd_len) {
++        memcpy(data, s->vpd + addr, MIN(4, s->vpd_len - addr));
++    }
++    memcpy(cap + PCI_VPD_DATA, data, 4);
++    pci_set_word(cap + PCI_VPD_ADDR, reg | PCI_VPD_ADDR_F);
++}
++
++static void placeholder_write_config(PCIDevice *dev, uint32_t addr,
++                                     uint32_t val, int len)
++{
++    PCIePlaceholderState *s = PCIE_PLACEHOLDER(dev);
++    uint32_t vpd_addr = s->vpd_cap + PCI_VPD_ADDR;
++
++    pci_default_write_config(dev, addr, val, len);
++    if (s->vpd_cap && ranges_overlap(addr, len, vpd_addr, 2)) {
++        placeholder_vpd_access(s);
++    }
++}
++
++static bool placeholder_load_vpd(PCIePlaceholderState *s, Error **errp)
++{
++    gchar *buf;
++    gsize len;
++    int pos;
++
++    if (!g_file_get_contents(s->vpd_file, &buf, &len, NULL)) {
++        error_setg(errp, "cannot read vpd-file '%s'", s->vpd_file);
++        return false;
++    }
++    if (len == 0 || len > PLACEHOLDER_VPD_MAX) {
++        g_free(buf);
++        error_setg(errp, "vpd-file must hold 1 to %u bytes",
++                   (unsigned)PLACEHOLDER_VPD_MAX);
++        return false;
++    }
++    pos = pci_add_capability(&s->parent_obj, PCI_CAP_ID_VPD, 0, 8, errp);
++    if (pos < 0) {
++        g_free(buf);
++        return false;
++    }
++    s->vpd = (uint8_t *)buf;
++    s->vpd_len = len;
++    s->vpd_cap = pos;
++    pci_set_word(s->parent_obj.wmask + pos + PCI_VPD_ADDR, 0xffff);
++    return true;
++}
++
++static void placeholder_realize_vf(PCIDevice *dev, Error **errp)
++{
++    PCIDevice *pf = pcie_sriov_get_pf(dev);
++
++    memcpy(dev->config + PCI_REVISION_ID, pf->config + PCI_REVISION_ID, 4);
++    pci_set_long(dev->config + PCI_SUBSYSTEM_VENDOR_ID,
++                 pci_get_long(pf->config + PCI_SUBSYSTEM_VENDOR_ID));
++    if (pcie_endpoint_cap_init(dev, 0) < 0) {
++        error_setg(errp, "cannot add the PCIe capability");
++        return;
++    }
++    pcie_ari_init(dev, PCI_CONFIG_SPACE_SIZE);
++}
++
++static bool placeholder_realize_pf(PCIDevice *dev, Error **errp)
++{
++    PCIePlaceholderState *s = PCIE_PLACEHOLDER(dev);
++    uint16_t ext = PCI_CONFIG_SPACE_SIZE;
++    uint8_t *c = dev->config;
++
++    if (s->vendor_id == PLACEHOLDER_UNSET ||
++        s->device_id == PLACEHOLDER_UNSET) {
++        error_setg(errp, "vendor-id and device-id must be set");
++        return false;
++    }
++    if (s->class_code > 0xffffff) {
++        error_setg(errp, "class-code must fit in 24 bits");
++        return false;
++    }
++    if (s->bar0_size && (s->bar0_size < 16 || !is_power_of_2(s->bar0_size))) {
++        error_setg(errp, "bar0-size must be 0 or a power of two of 16 or more");
++        return false;
++    }
++
++    pci_config_set_vendor_id(c, s->vendor_id);
++    pci_config_set_device_id(c, s->device_id);
++    pci_set_word(c + PCI_SUBSYSTEM_VENDOR_ID, s->subsys_vendor_id);
++    pci_set_word(c + PCI_SUBSYSTEM_ID, s->subsys_id);
++    pci_config_set_revision(c, s->revision);
++    pci_config_set_prog_interface(c, s->class_code & 0xff);
++    pci_config_set_class(c, s->class_code >> 8);
++
++    if (pcie_endpoint_cap_init(dev, 0) < 0) {
++        error_setg(errp, "cannot add the PCIe capability");
++        return false;
++    }
++    pcie_cap_fill_link_ep_usp(dev, s->width, s->speed, false);
++
++    if (s->vpd_file && !placeholder_load_vpd(s, errp)) {
++        return false;
++    }
++
++    if (s->bar0_size) {
++        memory_region_init_io(&s->bar0, OBJECT(s), &placeholder_bar_ops, s,
++                              "pcie-placeholder-bar0", s->bar0_size);
++        pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
++                         PCI_BASE_ADDRESS_MEM_TYPE_64 |
++                         PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar0);
++    }
++
++    if (s->total_vfs) {
++        pcie_ari_init(dev, ext);
++        ext += PCI_ARI_SIZEOF;
++    }
++    if (s->dsn) {
++        pcie_dev_ser_num_init(dev, ext, s->dsn);
++        ext += PCI_EXT_CAP_DSN_SIZEOF;
++    }
++    /*
++     * SR-IOV goes last: pcie_sriov_pf_reset() writes one dword past the
++     * end of the capability, which would clobber a following header.
++     */
++    if (s->total_vfs) {
++        return pcie_sriov_pf_init(dev, ext, TYPE_PCIE_PLACEHOLDER,
++                                  s->vf_device_id, s->total_vfs, s->total_vfs,
++                                  s->vf_offset, s->vf_stride, errp);
++    }
++    return true;
++}
++
++static void placeholder_realize(PCIDevice *dev, Error **errp)
++{
++    PCIePlaceholderState *s = PCIE_PLACEHOLDER(dev);
++
++    if (pci_is_vf(dev)) {
++        placeholder_realize_vf(dev, errp);
++    } else if (!placeholder_realize_pf(dev, errp)) {
++        g_free(s->vpd);
++        s->vpd = NULL;
++    }
++}
++
++static void placeholder_exit(PCIDevice *dev)
++{
++    PCIePlaceholderState *s = PCIE_PLACEHOLDER(dev);
++
++    pcie_sriov_pf_exit(dev);
++    g_free(s->vpd);
++    s->vpd = NULL;
++}
++
++static void placeholder_reset_hold(Object *obj, ResetType type)
++{
++    pcie_sriov_pf_reset(PCI_DEVICE(obj));
++}
++
++static int placeholder_post_load(void *opaque, int version_id)
++{
++    pcie_sriov_pf_post_load(PCI_DEVICE(opaque));
++    return 0;
++}
++
++static const VMStateDescription placeholder_vmstate = {
++    .name = TYPE_PCIE_PLACEHOLDER,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load = placeholder_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(parent_obj, PCIePlaceholderState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property placeholder_properties[] = {
++    DEFINE_PROP_UINT16("vendor-id", PCIePlaceholderState, vendor_id,
++                       PLACEHOLDER_UNSET),
++    DEFINE_PROP_UINT16("device-id", PCIePlaceholderState, device_id,
++                       PLACEHOLDER_UNSET),
++    DEFINE_PROP_UINT16("subsystem-vendor-id", PCIePlaceholderState,
++                       subsys_vendor_id, 0),
++    DEFINE_PROP_UINT16("subsystem-id", PCIePlaceholderState, subsys_id, 0),
++    DEFINE_PROP_UINT8("revision", PCIePlaceholderState, revision, 0),
++    DEFINE_PROP_UINT32("class-code", PCIePlaceholderState, class_code,
++                       0xff0000),
++    DEFINE_PROP_UINT64("serial-number", PCIePlaceholderState, dsn, 0),
++    DEFINE_PROP_STRING("vpd-file", PCIePlaceholderState, vpd_file),
++    DEFINE_PROP_SIZE("bar0-size", PCIePlaceholderState, bar0_size, 0),
++    DEFINE_PROP_PCIE_LINK_SPEED("link-speed", PCIePlaceholderState, speed,
++                                PCIE_LINK_SPEED_2_5),
++    DEFINE_PROP_PCIE_LINK_WIDTH("link-width", PCIePlaceholderState, width,
++                                PCIE_LINK_WIDTH_1),
++    DEFINE_PROP_UINT16("sriov-total-vfs", PCIePlaceholderState, total_vfs, 0),
++    DEFINE_PROP_UINT16("sriov-vf-device-id", PCIePlaceholderState,
++                       vf_device_id, 0),
++    DEFINE_PROP_UINT16("sriov-vf-offset", PCIePlaceholderState, vf_offset, 1),
++    DEFINE_PROP_UINT16("sriov-vf-stride", PCIePlaceholderState, vf_stride, 1),
++};
++
++static void placeholder_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->realize = placeholder_realize;
++    k->exit = placeholder_exit;
++    k->config_write = placeholder_write_config;
++    rc->phases.hold = placeholder_reset_hold;
++    dc->desc = "PCIe endpoint with settable identity and optional SR-IOV";
++    dc->vmsd = &placeholder_vmstate;
++    device_class_set_props(dc, placeholder_properties);
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo placeholder_info = {
++    .name = TYPE_PCIE_PLACEHOLDER,
++    .parent = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(PCIePlaceholderState),
++    .class_init = placeholder_class_init,
++    .interfaces = (const InterfaceInfo[]) {
++        { INTERFACE_PCIE_DEVICE },
++        { }
++    },
++};
++
++static void placeholder_register_types(void)
++{
++    type_register_static(&placeholder_info);
++}
++
++type_init(placeholder_register_types)
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 9c28296..c2ab768 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -54,6 +54,7 @@ qtests_i386 = \
+   (slirp.found() ? ['pxe-test'] : []) + \
+   qtests_filter + \
+   (config_all_devices.has_key('CONFIG_ACPI_VMGENID') ? ['vmgenid-test'] : []) +             \
++  (config_all_devices.has_key('CONFIG_PCIE_PLACEHOLDER') ? ['pcie-placeholder-test'] : []) +   \
+   (config_all_devices.has_key('CONFIG_AHCI_ICH9') and have_tools ? ['ahci-test'] : []) +    \
+   (config_all_devices.has_key('CONFIG_AHCI_ICH9') ? ['tco-test'] : []) +                    \
+   (config_all_devices.has_key('CONFIG_FDC_ISA') ? ['fdc-test'] : []) +                      \
+diff --git a/tests/qtest/pcie-placeholder-test.c b/tests/qtest/pcie-placeholder-test.c
+new file mode 100644
+index 0000000..6833b3a
+--- /dev/null
++++ b/tests/qtest/pcie-placeholder-test.c
+@@ -0,0 +1,275 @@
++/*
++ * QTest testcase for the PCIe placeholder device
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "qapi/error.h"
++#include "qobject/qdict.h"
++#include "qobject/qjson.h"
++#include "hw/pci/pci_regs.h"
++#include "hw/pci-host/q35.h"
++
++#define ECAM_BASE       MCH_HOST_BRIDGE_PCIEXBAR_DEFAULT
++#define PF              PCI_DEVFN(4, 0)
++#define ABSENT          0xffffffffU
++
++static const uint8_t vpd[] = { 0x82, 0x04, 0x00, 'T', 'E', 'S', 'T', 0x78 };
++
++static uint64_t ecam(int devfn, int off)
++{
++    return ECAM_BASE + (devfn << 12) + off;
++}
++
++static QTestState *start(const char *props)
++{
++    QTestState *qts = qtest_initf("-M q35 -device pcie-placeholder,addr=04.0,"
++                                  "vendor-id=0x1234,device-id=0x11e8%s",
++                                  props);
++
++    /* No firmware runs under qtest, so enable MMCONFIG by hand. */
++    qtest_outl(qts, 0xcf8, 0x80000000 | MCH_HOST_BRIDGE_PCIEXBAR);
++    qtest_outl(qts, 0xcfc, ECAM_BASE | MCH_HOST_BRIDGE_PCIEXBAREN);
++    return qts;
++}
++
++static int find_cap(QTestState *qts, int devfn, uint8_t id)
++{
++    int pos = qtest_readb(qts, ecam(devfn, PCI_CAPABILITY_LIST));
++
++    while (pos) {
++        if (qtest_readb(qts, ecam(devfn, pos)) == id) {
++            return pos;
++        }
++        pos = qtest_readb(qts, ecam(devfn, pos + PCI_CAP_LIST_NEXT));
++    }
++    return 0;
++}
++
++static int find_ext_cap(QTestState *qts, int devfn, uint16_t id)
++{
++    int pos = PCI_CFG_SPACE_SIZE;
++
++    while (pos) {
++        uint32_t hdr = qtest_readl(qts, ecam(devfn, pos));
++
++        if (hdr == 0 || hdr == ABSENT) {
++            return 0;
++        }
++        if (PCI_EXT_CAP_ID(hdr) == id) {
++            return pos;
++        }
++        pos = PCI_EXT_CAP_NEXT(hdr);
++    }
++    return 0;
++}
++
++static void test_identity(void)
++{
++    g_autofree char *path = NULL;
++    g_autofree char *props = NULL;
++    QTestState *qts;
++    int fd, pos;
++
++    fd = g_file_open_tmp("vpd-XXXXXX", &path, NULL);
++    g_assert_cmpint(fd, >=, 0);
++    g_assert_cmpint(write(fd, vpd, sizeof(vpd)), ==, sizeof(vpd));
++    close(fd);
++    props = g_strdup_printf(",subsystem-vendor-id=0x1234,subsystem-id=0x0001,"
++                            "revision=0x05,class-code=0x020000,"
++                            "serial-number=0x0123456789abcdef,"
++                            "link-speed=32,link-width=16,vpd-file=%s", path);
++    qts = start(props);
++
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_VENDOR_ID)), ==, 0x11e81234);
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_SUBSYSTEM_VENDOR_ID)), ==,
++                    0x00011234);
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_CLASS_REVISION)), ==,
++                    0x02000005);
++
++    /* No BAR: sizing BAR0 reads back zero. */
++    qtest_writel(qts, ecam(PF, PCI_BASE_ADDRESS_0), 0xffffffff);
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_BASE_ADDRESS_0)), ==, 0);
++
++    pos = find_cap(qts, PF, PCI_CAP_ID_EXP);
++    g_assert_cmpint(pos, !=, 0);
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, pos + PCI_EXP_LNKCAP)) &
++                    (PCI_EXP_LNKCAP_SLS | PCI_EXP_LNKCAP_MLW), ==,
++                    PCI_EXP_LNKCAP_SLS_32_0GB | (16 << 4));
++    g_assert_cmphex(qtest_readw(qts, ecam(PF, pos + PCI_EXP_LNKSTA)) &
++                    (PCI_EXP_LNKSTA_CLS | PCI_EXP_LNKSTA_NLW), ==,
++                    PCI_EXP_LNKSTA_CLS_32_0GB | (16 << 4));
++
++    pos = find_ext_cap(qts, PF, PCI_EXT_CAP_ID_DSN);
++    g_assert_cmpint(pos, !=, 0);
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, pos + 4)), ==, 0x89abcdef);
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, pos + 8)), ==, 0x01234567);
++
++    pos = find_cap(qts, PF, PCI_CAP_ID_VPD);
++    g_assert_cmpint(pos, !=, 0);
++    qtest_writew(qts, ecam(PF, pos + PCI_VPD_ADDR), 4);
++    g_assert_cmphex(qtest_readw(qts, ecam(PF, pos + PCI_VPD_ADDR)), ==,
++                    PCI_VPD_ADDR_F | 4);
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, pos + PCI_VPD_DATA)), ==,
++                    0x78545345);
++
++    /* A VPD write completes but changes nothing. */
++    qtest_writel(qts, ecam(PF, pos + PCI_VPD_DATA), 0);
++    qtest_writew(qts, ecam(PF, pos + PCI_VPD_ADDR), PCI_VPD_ADDR_F | 4);
++    g_assert_cmphex(qtest_readw(qts, ecam(PF, pos + PCI_VPD_ADDR)), ==, 4);
++    qtest_writew(qts, ecam(PF, pos + PCI_VPD_ADDR), 4);
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, pos + PCI_VPD_DATA)), ==,
++                    0x78545345);
++
++    g_assert_cmpint(find_ext_cap(qts, PF, PCI_EXT_CAP_ID_SRIOV), ==, 0);
++    g_assert_cmpint(find_ext_cap(qts, PF, PCI_EXT_CAP_ID_ARI), ==, 0);
++    qtest_quit(qts);
++    unlink(path);
++}
++
++static void test_bare(void)
++{
++    QTestState *qts = start("");
++
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_VENDOR_ID)), ==, 0x11e81234);
++    g_assert_cmpint(find_cap(qts, PF, PCI_CAP_ID_EXP), !=, 0);
++    g_assert_cmpint(find_cap(qts, PF, PCI_CAP_ID_VPD), ==, 0);
++    g_assert_cmpint(find_ext_cap(qts, PF, PCI_EXT_CAP_ID_DSN), ==, 0);
++    g_assert_cmpint(find_ext_cap(qts, PF, PCI_EXT_CAP_ID_SRIOV), ==, 0);
++    qtest_quit(qts);
++}
++
++static void test_bar0(void)
++{
++    QTestState *qts = start(",bar0-size=1M");
++    uint32_t type = PCI_BASE_ADDRESS_MEM_TYPE_64 |
++                    PCI_BASE_ADDRESS_MEM_PREFETCH;
++
++    qtest_writel(qts, ecam(PF, PCI_BASE_ADDRESS_0), 0xffffffff);
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_BASE_ADDRESS_0)), ==,
++                    (uint32_t)~(1 * MiB - 1) | type);
++
++    qtest_writel(qts, ecam(PF, PCI_BASE_ADDRESS_0), 0xe0000000);
++    qtest_writel(qts, ecam(PF, PCI_BASE_ADDRESS_1), 0);
++    qtest_writew(qts, ecam(PF, PCI_COMMAND), PCI_COMMAND_MEMORY);
++    qtest_writel(qts, 0xe0000010, 0xffffffff);
++    g_assert_cmphex(qtest_readl(qts, 0xe0000010), ==, 0);
++    qtest_quit(qts);
++}
++
++static void set_vfs(QTestState *qts, int pos, uint16_t num, bool enable)
++{
++    uint16_t ctrl = enable ? PCI_SRIOV_CTRL_VFE | PCI_SRIOV_CTRL_MSE : 0;
++
++    qtest_writew(qts, ecam(PF, pos + PCI_SRIOV_NUM_VF), num);
++    qtest_writew(qts, ecam(PF, pos + PCI_SRIOV_CTRL), ctrl);
++}
++
++static uint32_t vf_class(QTestState *qts, int n)
++{
++    return qtest_readl(qts, ecam(PF + n, PCI_CLASS_REVISION));
++}
++
++static void test_sriov(void)
++{
++    QTestState *qts = start(",class-code=0x020000,revision=0x05,"
++                            "sriov-total-vfs=4,sriov-vf-device-id=0x11e9");
++    int pos = find_ext_cap(qts, PF, PCI_EXT_CAP_ID_SRIOV);
++
++    g_assert_cmpint(pos, !=, 0);
++    g_assert_cmpint(find_ext_cap(qts, PF, PCI_EXT_CAP_ID_ARI), !=, 0);
++    g_assert_cmphex(qtest_readw(qts, ecam(PF, pos + PCI_SRIOV_TOTAL_VF)), ==,
++                    4);
++    g_assert_cmphex(qtest_readw(qts, ecam(PF, pos + PCI_SRIOV_VF_DID)), ==,
++                    0x11e9);
++    g_assert_cmphex(qtest_readw(qts, ecam(PF, pos + PCI_SRIOV_VF_OFFSET)), ==,
++                    1);
++    g_assert_cmphex(qtest_readw(qts, ecam(PF, pos + PCI_SRIOV_VF_STRIDE)), ==,
++                    1);
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, pos + PCI_SRIOV_BAR)), ==, 0);
++    g_assert_cmphex(vf_class(qts, 1), ==, ABSENT);
++
++    set_vfs(qts, pos, 2, true);
++    g_assert_cmphex(vf_class(qts, 1), ==, 0x02000005);
++    g_assert_cmphex(vf_class(qts, 2), ==, 0x02000005);
++    g_assert_cmphex(vf_class(qts, 3), ==, ABSENT);
++    /* A VF's own vendor and device ID registers read as 0xffff. */
++    g_assert_cmphex(qtest_readl(qts, ecam(PF + 1, PCI_VENDOR_ID)), ==, ABSENT);
++    g_assert_cmpint(find_ext_cap(qts, PF + 1, PCI_EXT_CAP_ID_SRIOV), ==, 0);
++    g_assert_cmpint(find_ext_cap(qts, PF + 1, PCI_EXT_CAP_ID_ARI), !=, 0);
++
++    set_vfs(qts, pos, 0, false);
++    g_assert_cmphex(vf_class(qts, 1), ==, ABSENT);
++    qtest_quit(qts);
++}
++
++static void test_sriov_numvfs_range(void)
++{
++    QTestState *qts = start(",sriov-total-vfs=4,sriov-vf-device-id=0x11e9");
++    int pos = find_ext_cap(qts, PF, PCI_EXT_CAP_ID_SRIOV);
++
++    g_assert_cmpint(pos, !=, 0);
++    set_vfs(qts, pos, 5, true);
++    g_assert_cmphex(qtest_readw(qts, ecam(PF, pos + PCI_SRIOV_CTRL)) &
++                    PCI_SRIOV_CTRL_VFE, ==, 0);
++    g_assert_cmphex(vf_class(qts, 1), ==, ABSENT);
++
++    set_vfs(qts, pos, 4, true);
++    g_assert_cmphex(vf_class(qts, 4), !=, ABSENT);
++    g_assert_cmphex(vf_class(qts, 5), ==, ABSENT);
++    qtest_quit(qts);
++}
++
++static QDict *plug(const char *json)
++{
++    QTestState *qts = qtest_init("-M q35 -device pcie-root-port,id=rp0");
++    QDict *args = qobject_to(QDict, qobject_from_json(json, &error_abort));
++    QDict *resp;
++
++    qdict_put_str(args, "driver", "pcie-placeholder");
++    qdict_put_str(args, "bus", "rp0");
++    resp = qtest_qmp(qts, "{'execute': 'device_add', 'arguments': %p}", args);
++    qtest_quit(qts);
++    return resp;
++}
++
++static void plug_fails(const char *json, const char *want)
++{
++    QDict *resp = plug(json);
++    QDict *err = qdict_get_qdict(resp, "error");
++
++    g_assert_nonnull(err);
++    g_assert_nonnull(strstr(qdict_get_str(err, "desc"), want));
++    qobject_unref(resp);
++}
++
++/* 0x1234 and 0x11e8: QMP takes no hex literals. */
++#define IDS "'vendor-id': 4660, 'device-id': 4584"
++
++static void test_bad_properties(void)
++{
++    QDict *resp = plug("{" IDS "}");
++
++    g_assert_false(qdict_haskey(resp, "error"));
++    qobject_unref(resp);
++
++    plug_fails("{}", "vendor-id and device-id must be set");
++    plug_fails("{" IDS ", 'bar0-size': 100}", "bar0-size");
++    plug_fails("{" IDS ", 'class-code': 16777216}", "class-code");
++    plug_fails("{" IDS ", 'vpd-file': '/nonexistent'}", "vpd-file");
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/pcie-placeholder/identity", test_identity);
++    qtest_add_func("/pcie-placeholder/bare", test_bare);
++    qtest_add_func("/pcie-placeholder/bar0", test_bar0);
++    qtest_add_func("/pcie-placeholder/sriov", test_sriov);
++    qtest_add_func("/pcie-placeholder/sriov-numvfs-range",
++                   test_sriov_numvfs_range);
++    qtest_add_func("/pcie-placeholder/bad-properties", test_bad_properties);
++    return g_test_run();
++}

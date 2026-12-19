@@ -1,0 +1,1194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sun, 20 Dec 2026 06:35:42 -0500
+Subject: [PATCH] hw/i2c: add a controller that a program outside QEMU plays
+
+i2c-extern lets a program outside QEMU be a part that the firmware of a
+management controller reads. On some boards the firmware is the part: the
+host sends it IPMI over SMBus (SSIF), starting each transfer. QEMU has no device
+that does so for a program outside, only i2c-echo as an example.
+
+Add i2c-extern-controller. Its requests are those of i2c-extern with the
+directions reversed: the peer sends the starts, bytes and stops, and QEMU answers
+as the firmware does. Nothing waits inside QEMU, since only the firmware can
+answer, and it has to run to do so. How long to wait is the peer's to decide, and
+it gives up by disconnecting, which frees the bus.
+
+The test is both the peer and the firmware of an AST2600: a write and a read with
+a repeated start, refusals, a peer that leaves while it waits for the bus, a byte
+or a repeated start, requests out of turn, the bus shared with the firmware's own
+transfers, a target that is turned off, the new register mode, and a reset.
+---
+ docs/system/devices/i2c-extern.rst            |  74 +-
+ hw/i2c/i2c-extern-controller.c                | 283 +++++++
+ hw/i2c/meson.build                            |   3 +-
+ hw/i2c/trace-events                           |   3 +
+ .../qtest/aspeed-i2c-extern-controller-test.c | 736 ++++++++++++++++++
+ tests/qtest/meson.build                       |   1 +
+ 6 files changed, 1093 insertions(+), 7 deletions(-)
+ create mode 100644 hw/i2c/i2c-extern-controller.c
+ create mode 100644 tests/qtest/aspeed-i2c-extern-controller-test.c
+
+diff --git a/docs/system/devices/i2c-extern.rst b/docs/system/devices/i2c-extern.rst
+index 46ed6ef..0e22159 100644
+--- a/docs/system/devices/i2c-extern.rst
++++ b/docs/system/devices/i2c-extern.rst
+@@ -1,10 +1,16 @@
+-I2C target outside QEMU
+-=======================
++I2C parts outside QEMU
++======================
++
++Two devices let a program outside QEMU take part in a machine's I2C bus:
++``i2c-extern`` as a target, and ``i2c-extern-controller`` as a controller beside
++the machine's own.
++
++Target
++------
+ 
+ ``i2c-extern`` is an I2C target whose behaviour a program outside QEMU
+ supplies, over a socket. It serves for a part that QEMU has no model of, or one
+-whose state belongs to a larger simulation. QEMU's side of the bus has to be
+-the controller: the target cannot start a transfer itself.
++whose state belongs to a larger simulation. It cannot start a transfer itself.
+ 
+ .. code-block:: console
+ 
+@@ -19,8 +25,8 @@ during transfers to the address, so that the first of them finds no peer.
+     How long to wait for each answer, in milliseconds of host time. The default
+     is 1000.
+ 
+-Protocol
+---------
++Target protocol
++---------------
+ 
+ QEMU sends requests of two bytes. The first says what happened on the bus, and
+ the second is the data of a ``w`` and otherwise 0. The peer answers some of
+@@ -58,3 +64,59 @@ for the next one. It may connect again. A connection is only noticed at the next
+ transfer to the address.
+ 
+ A machine with such a device cannot be migrated or saved.
++
++Controller
++----------
++
++``i2c-extern-controller`` starts transfers to the machine's own I2C controller,
++where the firmware has made that a target. It serves for whatever else is on the
++bus of a management controller: the host that sends it IPMI over SMBus (SSIF), or
++another controller.
++
++.. code-block:: console
++
++    -chardev socket,id=host,path=host.sock,server=on,wait=off
++    -device i2c-extern-controller,chardev=host,bus=aspeed.i2c.bus.11
++
++Only a target that answers asynchronously can be reached, which is the one in the
++Aspeed controllers. Other devices on the bus, ``i2c-extern`` among them, refuse.
++Firmware that uses the byte mode of the old register set can be written to and
++read. With the new register set it can only be written to, and a start to read is
++refused, so SSIF does not work there.
++
++Controller protocol
++-------------------
++
++The requests are those above with the directions reversed: the peer sends two
++bytes, and QEMU answers as the target does.
++
++======  ===========================================  =======================
++Byte    Second byte                                  Answer
++======  ===========================================  =======================
++``W``   The address to write to, of 7 bits           0 acknowledged,
++                                                     1 refused
++``R``   The address to read from                     as for ``W``
++``w``   The byte to write                            as for ``W``
++``r``   Ignored. Also acknowledges the byte before   The byte, 0xff if there is
++                                                     no transfer
++``n``   Ignored. Refuses the last byte read          None
++``p``   Ignored. Stop                                None
++======  ===========================================  =======================
++
++A ``W`` or ``R`` after the first is a repeated start, and a ``p`` ends the
++transfer also where the start was refused. A read should end with ``n`` and
++``p``, as on a real bus.
++
++The machine runs on meanwhile, so an answer takes as long as the firmware does,
++or never comes. QEMU sets no limit. **A peer that does not want to wait longer
++disconnects**: that is a stop, and frees the bus. One that sends another request
++before the answer is disconnected. A reset of the machine refuses the request that
++waits, and the rest of the transfer.
++
++The first start waits until the bus is free, and the bus is the peer's until its
++stop. It is refused where a start of the firmware's was, and the firmware has not
++sent its stop yet. A transfer that the firmware starts while the peer has the bus
++fails with lost arbitration, where the hardware would wait for the bus.
++
++A firmware that stops being a target in the middle of a transfer refuses what
++follows, and reads give 0xff.
+diff --git a/hw/i2c/i2c-extern-controller.c b/hw/i2c/i2c-extern-controller.c
+new file mode 100644
+index 0000000..111143a
+--- /dev/null
++++ b/hw/i2c/i2c-extern-controller.c
+@@ -0,0 +1,283 @@
++/*
++ * An I2C controller that a program outside QEMU plays, over a socket
++ *
++ * docs/system/devices/i2c-extern.rst describes the protocol.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "chardev/char-fe.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/i2c/i2c.h"
++#include "migration/vmstate.h"
++#include "trace.h"
++
++#define TYPE_I2C_EXTERN_CONTROLLER "i2c-extern-controller"
++OBJECT_DECLARE_SIMPLE_TYPE(I2CExternController, I2C_EXTERN_CONTROLLER)
++
++/* A request is one of these and a data byte */
++enum {
++    REQ_START_WRITE = 'W',  /* with the address; answered by an RSP_ */
++    REQ_START_READ = 'R',   /* likewise */
++    REQ_WRITE = 'w',        /* with the byte; answered by an RSP_ */
++    REQ_READ = 'r',         /* answered by the byte read */
++    REQ_NAK = 'n',          /* not answered */
++    REQ_STOP = 'p',         /* not answered */
++};
++
++#define RSP_ACK 0
++#define RSP_NAK 1
++
++struct I2CExternController {
++    /* Only a target can be put on a bus, so it is one that never matches */
++    I2CSlave parent_obj;
++
++    CharFrontend chr;
++    I2CBus *bus;
++    QEMUBH *bh;
++
++    uint8_t req[2];
++    uint8_t have;
++    /* The request that the peer waits for an answer to, or 0 */
++    uint8_t op;
++    /* Asked for the bus, and not got it yet */
++    bool queued;
++    /* The bus is held, from a start to the stop */
++    bool owned;
++    /* The start that the target took, until either side refuses a byte */
++    uint8_t started;
++    uint8_t address;
++    /* A start was taken, and the transfer not ended yet */
++    bool open;
++};
++
++static void i2c_extern_controller_answer(I2CExternController *s, uint8_t v)
++{
++    trace_i2c_extern_controller(s->address, s->op, s->req[1], v);
++    s->op = 0;
++    qemu_chr_fe_write_all(&s->chr, &v, 1);
++}
++
++static void i2c_extern_controller_end(I2CExternController *s)
++{
++    if (s->open) {
++        s->open = false;
++        i2c_end_transfer(s->bus);
++    }
++}
++
++static void i2c_extern_controller_start(I2CExternController *s)
++{
++    if (s->address != s->req[1]) {
++        /* A repeated start would go to the target that the last one found */
++        i2c_extern_controller_end(s);
++    }
++    s->address = s->req[1];
++    s->started = 0;
++    /* The bus takes 0 for a broadcast, which nobody here answers */
++    if (s->address == 0 || s->address > 0x7f ||
++        (s->op == REQ_START_READ ? i2c_start_recv_async(s->bus, s->address)
++                                 : i2c_start_send_async(s->bus, s->address))) {
++        i2c_extern_controller_answer(s, RSP_NAK);
++        return;
++    }
++    s->started = s->op;
++    s->open = true;
++}
++
++static void i2c_extern_controller_stop(I2CExternController *s)
++{
++    s->op = 0;
++    s->started = 0;
++    if (s->owned) {
++        s->owned = false;
++        i2c_extern_controller_end(s);
++        i2c_bus_release(s->bus);
++    }
++}
++
++/* The bus is ours, or the target has done its part */
++static void i2c_extern_controller_bh(void *opaque)
++{
++    I2CExternController *s = opaque;
++
++    if (s->queued) {
++        s->queued = false;
++        if (!s->op) {
++            /* The peer left before its turn came */
++            i2c_bus_release(s->bus);
++            return;
++        }
++        s->owned = true;
++        i2c_extern_controller_start(s);
++    } else if (s->op) {
++        i2c_extern_controller_answer(s, s->op == REQ_READ ? i2c_recv(s->bus)
++                                                          : RSP_ACK);
++    }
++}
++
++static void i2c_extern_controller_request(I2CExternController *s)
++{
++    uint8_t op = s->req[0];
++
++    switch (op) {
++    case REQ_START_WRITE:
++    case REQ_START_READ:
++        s->op = op;
++        if (s->owned) {
++            i2c_extern_controller_start(s);
++            break;
++        }
++        if (!s->queued) {
++            s->queued = true;
++            i2c_bus_master(s->bus, s->bh);
++        }
++        i2c_schedule_pending_master(s->bus);
++        break;
++    case REQ_WRITE:
++        s->op = op;
++        if (s->started != REQ_START_WRITE ||
++            i2c_send_async(s->bus, s->req[1])) {
++            s->started = 0;
++            i2c_extern_controller_answer(s, RSP_NAK);
++        }
++        break;
++    case REQ_READ:
++        s->op = op;
++        if (s->started != REQ_START_READ || i2c_recv_async(s->bus)) {
++            /* Nobody drives the bus */
++            i2c_extern_controller_answer(s, 0xff);
++        }
++        break;
++    case REQ_NAK:
++        if (s->started == REQ_START_READ) {
++            s->started = 0;
++            i2c_nack(s->bus);
++        }
++        break;
++    case REQ_STOP:
++        i2c_extern_controller_stop(s);
++        break;
++    default:
++        warn_report("%s: unknown request 0x%02x, disconnecting",
++                    object_get_canonical_path_component(OBJECT(s)), op);
++        qemu_chr_fe_disconnect(&s->chr);
++    }
++}
++
++static int i2c_extern_controller_can_receive(void *opaque)
++{
++    I2CExternController *s = opaque;
++
++    /* Also while a request waits, or a peer that leaves would go unnoticed */
++    return sizeof(s->req) - s->have;
++}
++
++static void i2c_extern_controller_receive(void *opaque, const uint8_t *buf,
++                                          int size)
++{
++    I2CExternController *s = opaque;
++
++    if (s->op) {
++        warn_report("%s: a request before the answer to the last, "
++                    "disconnecting",
++                    object_get_canonical_path_component(OBJECT(s)));
++        qemu_chr_fe_disconnect(&s->chr);
++        return;
++    }
++    memcpy(s->req + s->have, buf, size);
++    s->have += size;
++    if (s->have == sizeof(s->req)) {
++        s->have = 0;
++        i2c_extern_controller_request(s);
++    }
++}
++
++static void i2c_extern_controller_chr_event(void *opaque, QEMUChrEvent event)
++{
++    I2CExternController *s = opaque;
++
++    if (event == CHR_EVENT_CLOSED) {
++        s->have = 0;
++        i2c_extern_controller_stop(s);
++    }
++}
++
++/* By now the bus's own reset has ended the transfer */
++static void i2c_extern_controller_reset_exit(Object *obj, ResetType type)
++{
++    I2CExternController *s = I2C_EXTERN_CONTROLLER(obj);
++
++    if (s->op) {
++        i2c_extern_controller_answer(s, s->op == REQ_READ ? 0xff : RSP_NAK);
++    }
++    s->open = false;
++    i2c_extern_controller_stop(s);
++}
++
++static bool i2c_extern_controller_match(I2CSlave *candidate, uint8_t address,
++                                        bool broadcast,
++                                        I2CNodeList *current_devs)
++{
++    return false;
++}
++
++static void i2c_extern_controller_realize(DeviceState *dev, Error **errp)
++{
++    I2CExternController *s = I2C_EXTERN_CONTROLLER(dev);
++
++    if (!qemu_chr_fe_backend_connected(&s->chr)) {
++        error_setg(errp, TYPE_I2C_EXTERN_CONTROLLER " requires a chardev");
++        return;
++    }
++
++    s->bus = I2C_BUS(qdev_get_parent_bus(dev));
++    s->bh = qemu_bh_new(i2c_extern_controller_bh, s);
++    qemu_chr_fe_set_handlers(&s->chr, i2c_extern_controller_can_receive,
++                             i2c_extern_controller_receive,
++                             i2c_extern_controller_chr_event, NULL, s, NULL,
++                             true);
++}
++
++/* The state of a transfer is the peer's, and QEMU cannot save it */
++static const VMStateDescription vmstate_i2c_extern_controller = {
++    .name = TYPE_I2C_EXTERN_CONTROLLER,
++    .unmigratable = 1,
++};
++
++static const Property i2c_extern_controller_properties[] = {
++    DEFINE_PROP_CHR("chardev", I2CExternController, chr),
++};
++
++static void i2c_extern_controller_class_init(ObjectClass *oc, const void *data)
++{
++    I2CSlaveClass *sc = I2C_SLAVE_CLASS(oc);
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    ResettableClass *rc = RESETTABLE_CLASS(oc);
++
++    dc->desc = "I2C controller played by a program outside QEMU";
++    dc->realize = i2c_extern_controller_realize;
++    dc->vmsd = &vmstate_i2c_extern_controller;
++    dc->hotpluggable = false;
++    device_class_set_props(dc, i2c_extern_controller_properties);
++    rc->phases.exit = i2c_extern_controller_reset_exit;
++
++    sc->match_and_add = i2c_extern_controller_match;
++}
++
++static const TypeInfo i2c_extern_controller_types[] = {
++    {
++        .name = TYPE_I2C_EXTERN_CONTROLLER,
++        .parent = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(I2CExternController),
++        .class_init = i2c_extern_controller_class_init,
++    },
++};
++
++DEFINE_TYPES(i2c_extern_controller_types)
+diff --git a/hw/i2c/meson.build b/hw/i2c/meson.build
+index 42c9761..449856a 100644
+--- a/hw/i2c/meson.build
++++ b/hw/i2c/meson.build
+@@ -1,6 +1,7 @@
+ i2c_ss = ss.source_set()
+ i2c_ss.add(when: 'CONFIG_I2C', if_true: files('core.c'))
+-i2c_ss.add(when: 'CONFIG_I2C_EXTERN', if_true: files('i2c-extern.c'))
++i2c_ss.add(when: 'CONFIG_I2C_EXTERN', if_true: files(
++  'i2c-extern.c', 'i2c-extern-controller.c'))
+ i2c_ss.add(when: 'CONFIG_SMBUS', if_true: files('smbus_slave.c', 'smbus_master.c'))
+ i2c_ss.add(when: 'CONFIG_ACPI_SMBUS', if_true: files('pm_smbus.c'))
+ i2c_ss.add(when: 'CONFIG_ACPI_ICH9', if_true: files('smbus_ich9.c'))
+diff --git a/hw/i2c/trace-events b/hw/i2c/trace-events
+index f3e7cf6..5730207 100644
+--- a/hw/i2c/trace-events
++++ b/hw/i2c/trace-events
+@@ -64,3 +64,6 @@ imx_i2c_write(const char *id, const char *reg, uint64_t ofs, uint64_t value) "%s
+ 
+ # i2c-extern.c
+ i2c_extern(uint8_t address, uint8_t op, uint8_t data, uint8_t answer) "addr 0x%02x request %c 0x%02x answer 0x%02x"
++
++# i2c-extern-controller.c
++i2c_extern_controller(uint8_t address, uint8_t op, uint8_t data, uint8_t answer) "addr 0x%02x request %c 0x%02x answer 0x%02x"
+diff --git a/tests/qtest/aspeed-i2c-extern-controller-test.c b/tests/qtest/aspeed-i2c-extern-controller-test.c
+new file mode 100644
+index 0000000..b833b0a
+--- /dev/null
++++ b/tests/qtest/aspeed-i2c-extern-controller-test.c
+@@ -0,0 +1,736 @@
++/*
++ * QTest testcase for i2c-extern-controller and the target mode of the I2C
++ * controller of an AST2600. The test is both the peer and the firmware.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/sockets.h"
++#include "libqtest.h"
++
++#define I2C             0x1e78a000
++#define I2C_STATUS      0x00
++#define I2C_GLOBAL      0x0c
++#define NEW_MODE        (1u << 2)
++
++/* Bus 8, where the board has a TMP105, in the controller's byte mode */
++#define BUS_ID          8
++#define BUS             (I2C + 0x80 * (BUS_ID + 1))
++#define FUN_CTRL        0x00
++#define SLAVE_EN        (1u << 1)
++#define MASTER_EN       (1u << 0)
++#define INTR_CTRL       0x0c
++#define INTR_STS        0x10
++#define MATCH           (1u << 7)
++#define ABNORMAL        (1u << 5)
++#define STOP            (1u << 4)
++#define ARBIT_LOSS      (1u << 3)
++#define RX_DONE         (1u << 2)
++#define TX_NAK          (1u << 1)
++#define TX_ACK          (1u << 0)
++#define CMD             0x14
++#define CMD_STOP        (1u << 5)
++#define CMD_RX_LAST     (1u << 4)
++#define CMD_RX          (1u << 3)
++#define CMD_S_TX        (1u << 2)
++#define CMD_TX          (1u << 1)
++#define CMD_START       (1u << 0)
++#define DEV_ADDR        0x18
++#define BYTE_BUF        0x20
++
++/* The same bus as a target in the new register mode, with a buffer in RAM */
++#define I2CS_INTR_CTRL  0x20
++#define I2CS_INTR_STS   0x24
++#define PKT_DONE        (1u << 16)
++#define I2CS_CMD        0x28
++#define CMD_RX_DMA      (1u << 9)
++#define I2CS_DMA_LEN    0x2c
++#define I2CS_DMA_RX     0x3c
++#define I2CS_DEV_ADDR   0x40
++#define RAM             0x80001000
++
++#define ADDR            0x10
++#define TMP105          0x4d
++/* Where the device under test would be if it was a target */
++#define ABSENT          0x21
++#define LIMIT           (30 * G_USEC_PER_SEC)
++
++typedef struct {
++    QTestState *qts;
++    char *dir, *path;
++    int fd;
++} Host;
++
++static void firmware_init(Host *h)
++{
++    qtest_writel(h->qts, BUS + DEV_ADDR, ADDR);
++    qtest_writel(h->qts, BUS + FUN_CTRL, SLAVE_EN | MASTER_EN);
++    qtest_writel(h->qts, BUS + INTR_CTRL, 0x7fff);
++}
++
++static void peer_connect(Host *h)
++{
++    struct timeval limit = { .tv_sec = 30 };
++
++    h->fd = unix_connect(h->path, &error_abort);
++    setsockopt(h->fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
++}
++
++static void host_open(Host *h)
++{
++    g_autoptr(GError) err = NULL;
++
++    h->dir = g_dir_make_tmp("i2c-extern-XXXXXX", &err);
++    g_assert_no_error(err);
++    h->path = g_build_filename(h->dir, "s", NULL);
++    h->qts = qtest_initf("-machine ast2600-evb "
++                         "-chardev socket,id=c,path=%s,server=on,wait=off "
++                         "-device i2c-extern-controller,chardev=c,"
++                         "bus=aspeed.i2c.bus.8,address=0x21", h->path);
++    peer_connect(h);
++}
++
++static void host_close(Host *h)
++{
++    close(h->fd);
++    qtest_quit(h->qts);
++    unlink(h->path);
++    rmdir(h->dir);
++    g_free(h->path);
++    g_free(h->dir);
++}
++
++static void ask(Host *h, char op, uint8_t v)
++{
++    uint8_t req[] = { op, v };
++
++    g_assert_cmpint(send(h->fd, req, 2, 0), ==, 2);
++}
++
++static void answered(Host *h, uint8_t want)
++{
++    uint8_t v;
++
++    g_assert_cmpint(recv(h->fd, &v, 1, 0), ==, 1);
++    g_assert_cmphex(v, ==, want);
++}
++
++static void cut_off(Host *h)
++{
++    uint8_t v;
++    ssize_t n = recv(h->fd, &v, 1, 0);
++
++    g_assert_true(n == 0 || (n == -1 && errno == ECONNRESET));
++    close(h->fd);
++}
++
++static void not_answered(Host *h)
++{
++    uint8_t v;
++
++    /* A register read lets QEMU's main loop get to what it has scheduled */
++    for (int i = 0; i < 20; i++) {
++        qtest_readl(h->qts, BUS + INTR_STS);
++        g_usleep(1000);
++    }
++    g_assert_cmpint(recv(h->fd, &v, 1, MSG_DONTWAIT), ==, -1);
++    g_assert_cmpint(errno, ==, EAGAIN);
++}
++
++static void check_line(Host *h)
++{
++    bool sts = qtest_readl(h->qts, BUS + INTR_STS);
++    bool line = qtest_readl(h->qts, I2C + I2C_STATUS) & (1u << BUS_ID);
++
++    g_assert_cmpint(line, ==, sts);
++}
++
++/* Waits for an interrupt, and clears what came but RX_DONE, as Linux does */
++static void irq(Host *h, uint32_t want)
++{
++    gint64 end = g_get_monotonic_time() + LIMIT;
++    uint32_t sts;
++
++    while (!(sts = qtest_readl(h->qts, BUS + INTR_STS))) {
++        g_assert_cmpint(g_get_monotonic_time(), <, end);
++        g_usleep(100);
++    }
++    g_assert_cmphex(sts, ==, want);
++    check_line(h);
++    qtest_writel(h->qts, BUS + INTR_STS, sts & ~RX_DONE);
++    check_line(h);
++}
++
++static void rx_clear(Host *h)
++{
++    qtest_writel(h->qts, BUS + INTR_STS, RX_DONE);
++    check_line(h);
++}
++
++static void got(Host *h, uint8_t want)
++{
++    g_assert_cmphex(qtest_readl(h->qts, BUS + BYTE_BUF) >> 8, ==, want);
++}
++
++static void give(Host *h, uint8_t v)
++{
++    qtest_writel(h->qts, BUS + BYTE_BUF, v);
++    qtest_writel(h->qts, BUS + CMD, CMD_S_TX);
++}
++
++static void write_start(Host *h)
++{
++    ask(h, 'W', ADDR);
++    irq(h, MATCH | RX_DONE);
++    got(h, ADDR << 1);
++    rx_clear(h);
++    answered(h, 0);
++}
++
++static void write_byte(Host *h, uint8_t v)
++{
++    ask(h, 'w', v);
++    irq(h, RX_DONE);
++    got(h, v);
++    rx_clear(h);
++    answered(h, 0);
++}
++
++static void read_start(Host *h, uint8_t first)
++{
++    ask(h, 'R', ADDR);
++    irq(h, MATCH | RX_DONE);
++    got(h, ADDR << 1 | 1);
++    give(h, first);
++    not_answered(h);
++    rx_clear(h);
++    answered(h, 0);
++    ask(h, 'r', 0);
++    answered(h, first);
++}
++
++static void stop(Host *h)
++{
++    ask(h, 'p', 0);
++    irq(h, STOP);
++}
++
++static void check_write(Host *h)
++{
++    write_start(h);
++    write_byte(h, 0x5a);
++    stop(h);
++}
++
++static uint32_t firmware_start(Host *h, uint8_t address)
++{
++    uint32_t sts;
++
++    qtest_writel(h->qts, BUS + BYTE_BUF, address << 1);
++    qtest_writel(h->qts, BUS + CMD, CMD_START | CMD_TX);
++    sts = qtest_readl(h->qts, BUS + INTR_STS);
++    qtest_writel(h->qts, BUS + INTR_STS, sts);
++    return sts;
++}
++
++static void firmware_stop(Host *h)
++{
++    qtest_writel(h->qts, BUS + CMD, CMD_STOP);
++    g_assert_cmphex(qtest_readl(h->qts, BUS + INTR_STS), ==, STOP);
++    qtest_writel(h->qts, BUS + INTR_STS, STOP);
++}
++
++/* An SMBus block write, then a block read with its repeated start */
++static void test_transfer(void)
++{
++    Host h;
++
++    host_open(&h);
++    firmware_init(&h);
++    write_start(&h);
++    write_byte(&h, 0x02);
++    /* The firmware holds the clock until it has cleared the byte */
++    ask(&h, 'w', 0xff);
++    irq(&h, RX_DONE);
++    not_answered(&h);
++    rx_clear(&h);
++    answered(&h, 0);
++    stop(&h);
++
++    write_start(&h);
++    write_byte(&h, 0x03);
++    read_start(&h, 0x02);
++    for (int i = 0; i < 2; i++) {
++        ask(&h, 'r', 0);
++        irq(&h, TX_ACK);
++        not_answered(&h);
++        give(&h, 0xf0 + i);
++        answered(&h, 0xf0 + i);
++    }
++    /* Each of these waits for the interrupt before it to be cleared */
++    ask(&h, 'n', 0);
++    ask(&h, 'p', 0);
++    ask(&h, 'W', ADDR);
++    not_answered(&h);
++    irq(&h, TX_NAK);
++    irq(&h, STOP);
++    irq(&h, MATCH | RX_DONE);
++    got(&h, ADDR << 1);
++    rx_clear(&h);
++    answered(&h, 0);
++    write_byte(&h, 0x5a);
++    stop(&h);
++    not_answered(&h);
++    host_close(&h);
++}
++
++/* No target yet, another address, and a busy firmware that refuses a byte */
++static void test_refuse(void)
++{
++    Host h;
++
++    host_open(&h);
++    ask(&h, 'W', ADDR);
++    answered(&h, 1);
++    ask(&h, 'w', 1);
++    answered(&h, 1);
++    ask(&h, 'r', 0);
++    answered(&h, 0xff);
++    ask(&h, 'n', 0);
++    ask(&h, 'p', 0);
++    firmware_init(&h);
++    ask(&h, 'W', TMP105);
++    answered(&h, 1);
++    ask(&h, 'W', 0);
++    answered(&h, 1);
++    ask(&h, 'R', 0x80 | ADDR);
++    answered(&h, 1);
++    ask(&h, 'p', 0);
++
++    ask(&h, 'W', ADDR);
++    irq(&h, MATCH | RX_DONE);
++    qtest_writel(h.qts, BUS + CMD, CMD_RX_LAST);
++    rx_clear(&h);
++    answered(&h, 0);
++    ask(&h, 'w', 0x03);
++    irq(&h, RX_DONE);
++    got(&h, 0x03);
++    answered(&h, 1);
++    rx_clear(&h);
++    ask(&h, 'w', 0x04);
++    answered(&h, 1);
++    not_answered(&h);
++    stop(&h);
++    check_write(&h);
++
++    /* A target that is turned off again */
++    qtest_writel(h.qts, BUS + FUN_CTRL, MASTER_EN);
++    ask(&h, 'W', ADDR);
++    answered(&h, 1);
++    host_close(&h);
++}
++
++/* A repeated start to another address leaves the first target */
++static void test_other(void)
++{
++    Host h;
++
++    host_open(&h);
++    firmware_init(&h);
++    write_start(&h);
++    ask(&h, 'R', TMP105);
++    answered(&h, 1);
++    irq(&h, STOP);
++    ask(&h, 'R', ADDR);
++    irq(&h, MATCH | RX_DONE);
++    give(&h, 0);
++    rx_clear(&h);
++    answered(&h, 0);
++    ask(&h, 'n', 0);
++    irq(&h, TX_NAK);
++    ask(&h, 'W', TMP105);
++    answered(&h, 1);
++    irq(&h, STOP);
++    host_close(&h);
++}
++
++/*
++ * The peer leaves while the firmware has not answered: its transfer ends, and
++ * what the firmware still does about it is no answer to the next peer
++ */
++static void test_leave(void)
++{
++    Host h;
++
++    host_open(&h);
++    firmware_init(&h);
++    write_start(&h);
++    ask(&h, 'w', 1);
++    irq(&h, RX_DONE);
++    close(h.fd);
++    peer_connect(&h);
++    irq(&h, RX_DONE);
++    rx_clear(&h);
++    irq(&h, STOP);
++    g_assert_cmphex(firmware_start(&h, TMP105), ==, TX_ACK);
++    firmware_stop(&h);
++    ask(&h, 'W', ADDR);
++    irq(&h, MATCH | RX_DONE);
++    not_answered(&h);
++    rx_clear(&h);
++    answered(&h, 0);
++
++    /* One that leaves before the firmware could see its start */
++    ask(&h, 'p', 0);
++    ask(&h, 'W', ADDR);
++    not_answered(&h);
++    close(h.fd);
++    peer_connect(&h);
++    not_answered(&h);
++    irq(&h, STOP);
++    g_assert_cmphex(qtest_readl(h.qts, BUS + INTR_STS), ==, 0);
++
++    /* One that leaves during a repeated start, which is held back */
++    ask(&h, 'W', ADDR);
++    irq(&h, MATCH | RX_DONE);
++    qtest_writel(h.qts, BUS + CMD, CMD_RX_LAST);
++    rx_clear(&h);
++    answered(&h, 0);
++    ask(&h, 'w', 3);
++    answered(&h, 1);
++    ask(&h, 'W', ADDR);
++    not_answered(&h);
++    close(h.fd);
++    peer_connect(&h);
++    not_answered(&h);
++    irq(&h, RX_DONE);
++    rx_clear(&h);
++    irq(&h, STOP);
++
++    /* During a read, and after its end */
++    for (int i = 0; i < 2; i++) {
++        write_start(&h);
++        read_start(&h, 1);
++        ask(&h, i ? 'n' : 'r', 0);
++        irq(&h, i ? TX_NAK : TX_ACK);
++        close(h.fd);
++        peer_connect(&h);
++        irq(&h, STOP);
++    }
++
++    /* One that leaves half a request */
++    g_assert_cmpint(send(h.fd, "W", 1, 0), ==, 1);
++    not_answered(&h);
++    close(h.fd);
++    peer_connect(&h);
++    check_write(&h);
++    host_close(&h);
++}
++
++/* A request before the last one's answer, and one that does not exist */
++static void test_misuse(void)
++{
++    Host h;
++
++    host_open(&h);
++    firmware_init(&h);
++    ask(&h, 'W', ADDR);
++    irq(&h, MATCH | RX_DONE);
++    ask(&h, 'p', 0);
++    cut_off(&h);
++    irq(&h, RX_DONE);
++    rx_clear(&h);
++    irq(&h, STOP);
++
++    peer_connect(&h);
++    ask(&h, 'x', 0);
++    cut_off(&h);
++
++    peer_connect(&h);
++    check_write(&h);
++    host_close(&h);
++}
++
++/* One has the bus at a time, the firmware's transfers included */
++static void test_shared(void)
++{
++    Host h;
++
++    host_open(&h);
++    firmware_init(&h);
++    g_assert_cmphex(firmware_start(&h, TMP105), ==, TX_ACK);
++    ask(&h, 'W', ADDR);
++    not_answered(&h);
++    firmware_stop(&h);
++    irq(&h, MATCH | RX_DONE);
++    rx_clear(&h);
++    answered(&h, 0);
++
++    g_assert_cmphex(firmware_start(&h, TMP105), ==, ARBIT_LOSS);
++    write_byte(&h, 0xa5);
++    stop(&h);
++    g_assert_cmphex(firmware_start(&h, TMP105), ==, TX_ACK);
++
++    /* A peer that leaves before its turn does not keep the bus */
++    ask(&h, 'W', ADDR);
++    not_answered(&h);
++    close(h.fd);
++    peer_connect(&h);
++    firmware_stop(&h);
++    not_answered(&h);
++    g_assert_cmphex(firmware_start(&h, TMP105), ==, TX_ACK);
++
++    /* The next peer gets that turn, and only that one */
++    ask(&h, 'W', ADDR);
++    not_answered(&h);
++    close(h.fd);
++    peer_connect(&h);
++    ask(&h, 'W', ADDR);
++    not_answered(&h);
++    firmware_stop(&h);
++    irq(&h, MATCH | RX_DONE);
++    rx_clear(&h);
++    answered(&h, 0);
++    stop(&h);
++    not_answered(&h);
++
++    /* Refused, the firmware has the bus until it sends the stop */
++    g_assert_cmphex(firmware_start(&h, ABSENT), ==, TX_NAK);
++    ask(&h, 'W', ADDR);
++    answered(&h, 1);
++    qtest_writel(h.qts, BUS + BYTE_BUF, TMP105 << 1 | 1);
++    qtest_writel(h.qts, BUS + CMD, CMD_START | CMD_TX);
++    irq(&h, TX_ACK);
++    ask(&h, 'p', 0);
++    not_answered(&h);
++    qtest_writel(h.qts, BUS + CMD, CMD_RX | CMD_RX_LAST);
++    irq(&h, RX_DONE);
++    /* 0 degrees, and not the 0xff of a bus that nobody drives */
++    got(&h, 0);
++    rx_clear(&h);
++    firmware_stop(&h);
++    qtest_writel(h.qts, BUS + BYTE_BUF, ABSENT << 1);
++    qtest_writel(h.qts, BUS + CMD, CMD_START | CMD_TX | CMD_STOP);
++    irq(&h, TX_NAK | STOP);
++    check_write(&h);
++    host_close(&h);
++}
++
++/* What the firmware sends as a controller meanwhile does not disturb it */
++static void test_commands(void)
++{
++    Host h;
++
++    host_open(&h);
++    firmware_init(&h);
++    ask(&h, 'W', ADDR);
++    irq(&h, MATCH | RX_DONE);
++    qtest_writel(h.qts, BUS + CMD, CMD_START | CMD_TX | CMD_RX | CMD_RX_LAST);
++    irq(&h, ARBIT_LOSS | RX_DONE);
++    qtest_writel(h.qts, BUS + CMD, CMD_STOP);
++    irq(&h, ABNORMAL | RX_DONE);
++    rx_clear(&h);
++    answered(&h, 0);
++    qtest_writel(h.qts, BUS + CMD, CMD_TX);
++    write_byte(&h, 0x03);
++
++    /* Nor does a byte to send, or a refusal, get lost over it */
++    ask(&h, 'R', ADDR);
++    irq(&h, MATCH | RX_DONE);
++    give(&h, 0x77);
++    qtest_writel(h.qts, BUS + CMD, CMD_START | CMD_TX);
++    irq(&h, ARBIT_LOSS | RX_DONE);
++    rx_clear(&h);
++    answered(&h, 0);
++    ask(&h, 'r', 0);
++    answered(&h, 0x77);
++    ask(&h, 'W', ADDR);
++    irq(&h, MATCH | RX_DONE);
++    qtest_writel(h.qts, BUS + CMD, CMD_RX_LAST);
++    qtest_writel(h.qts, BUS + CMD, CMD_START | CMD_TX);
++    irq(&h, ARBIT_LOSS | RX_DONE);
++    rx_clear(&h);
++    answered(&h, 0);
++    ask(&h, 'w', 0);
++    answered(&h, 1);
++    irq(&h, RX_DONE);
++    rx_clear(&h);
++    stop(&h);
++    host_close(&h);
++}
++
++/* The firmware turns its target off in the middle of a transfer */
++static void test_off(void)
++{
++    Host h;
++
++    host_open(&h);
++    firmware_init(&h);
++    write_start(&h);
++    ask(&h, 'w', 1);
++    irq(&h, RX_DONE);
++    qtest_writel(h.qts, BUS + FUN_CTRL, 0);
++    answered(&h, 0);
++    rx_clear(&h);
++    ask(&h, 'w', 2);
++    answered(&h, 1);
++    ask(&h, 'p', 0);
++    not_answered(&h);
++    g_assert_cmphex(qtest_readl(h.qts, BUS + INTR_STS), ==, 0);
++
++    firmware_init(&h);
++    write_start(&h);
++    read_start(&h, 1);
++    ask(&h, 'r', 0);
++    irq(&h, TX_ACK);
++    qtest_writel(h.qts, BUS + FUN_CTRL, MASTER_EN);
++    answered(&h, 0xff);
++    ask(&h, 'r', 0);
++    answered(&h, 0xff);
++    ask(&h, 'n', 0);
++    ask(&h, 'p', 0);
++    not_answered(&h);
++    g_assert_cmphex(qtest_readl(h.qts, BUS + INTR_STS), ==, 0);
++    firmware_init(&h);
++    check_write(&h);
++    host_close(&h);
++}
++
++static void new_mode_init(Host *h, uint32_t address)
++{
++    qtest_writel(h->qts, I2C + I2C_GLOBAL, NEW_MODE);
++    qtest_writel(h->qts, BUS + FUN_CTRL, SLAVE_EN | MASTER_EN);
++    qtest_writel(h->qts, BUS + I2CS_INTR_CTRL, PKT_DONE);
++    qtest_writel(h->qts, BUS + I2CS_DMA_RX, address);
++    /* Two bytes */
++    qtest_writel(h->qts, BUS + I2CS_DMA_LEN, 1u << 31 | 1u << 16);
++    qtest_writel(h->qts, BUS + I2CS_DEV_ADDR, ADDR);
++    qtest_writel(h->qts, BUS + I2CS_CMD, CMD_RX_DMA);
++}
++
++static void refused_unseen(Host *h, char op)
++{
++    ask(h, op, ADDR);
++    answered(h, 1);
++    ask(h, 'p', 0);
++    not_answered(h);
++    g_assert_cmphex(qtest_readl(h->qts, BUS + I2CS_INTR_STS), ==, 0);
++}
++
++/* The new register mode only receives, and no more than its buffer holds */
++static void test_new_mode(void)
++{
++    Host h;
++
++    host_open(&h);
++    new_mode_init(&h, RAM);
++    qtest_writel(h.qts, RAM, 0xeeeeeeee);
++    ask(&h, 'W', ADDR);
++    answered(&h, 0);
++    for (int i = 1; i < 5; i++) {
++        ask(&h, 'w', i);
++        answered(&h, i > 2);
++    }
++    g_assert_cmphex(qtest_readl(h.qts, RAM), ==, 0xeeee0201);
++    ask(&h, 'p', 0);
++    not_answered(&h);
++    g_assert_cmphex(qtest_readl(h.qts, BUS + I2CS_INTR_STS), ==,
++                    PKT_DONE | MATCH | STOP | RX_DONE);
++    qtest_writel(h.qts, BUS + I2CS_INTR_STS, PKT_DONE);
++
++    refused_unseen(&h, 'R');
++    qtest_writel(h.qts, BUS + I2CS_CMD, 0);
++    refused_unseen(&h, 'W');
++
++    /* An address that is not RAM */
++    new_mode_init(&h, 0xfffffffc);
++    ask(&h, 'W', ADDR);
++    answered(&h, 0);
++    ask(&h, 'w', 1);
++    answered(&h, 1);
++    qtest_system_reset(h.qts);
++    g_assert_cmphex(qtest_readl(h.qts, BUS + I2CS_INTR_STS), ==, 0);
++    ask(&h, 'p', 0);
++    qtest_writel(h.qts, I2C + I2C_GLOBAL, 0);
++    firmware_init(&h);
++    check_write(&h);
++    host_close(&h);
++}
++
++/* A reset refuses the request that waits. Nothing of the transfer is left. */
++static void test_reset(void)
++{
++    Host h;
++
++    host_open(&h);
++    firmware_init(&h);
++    ask(&h, 'W', ADDR);
++    irq(&h, MATCH | RX_DONE);
++    qtest_system_reset(h.qts);
++    answered(&h, 1);
++    ask(&h, 'p', 0);
++
++    /* Also one that waits for the firmware to leave the bus */
++    firmware_init(&h);
++    g_assert_cmphex(firmware_start(&h, TMP105), ==, TX_ACK);
++    ask(&h, 'W', ADDR);
++    not_answered(&h);
++    qtest_system_reset(h.qts);
++    answered(&h, 1);
++    not_answered(&h);
++    firmware_init(&h);
++    g_assert_cmphex(firmware_start(&h, TMP105), ==, TX_ACK);
++    firmware_stop(&h);
++    qtest_system_reset(h.qts);
++
++    /* The firmware is not a target again yet */
++    ask(&h, 'W', ADDR);
++    answered(&h, 1);
++    ask(&h, 'p', 0);
++
++    firmware_init(&h);
++    write_start(&h);
++    write_byte(&h, 3);
++    read_start(&h, 1);
++    ask(&h, 'r', 0);
++    irq(&h, TX_ACK);
++    qtest_system_reset(h.qts);
++    answered(&h, 0xff);
++    firmware_init(&h);
++
++    /* Nor is a stop that was still to come */
++    write_start(&h);
++    ask(&h, 'w', 1);
++    irq(&h, RX_DONE);
++    close(h.fd);
++    peer_connect(&h);
++    not_answered(&h);
++    qtest_system_reset(h.qts);
++    firmware_init(&h);
++    rx_clear(&h);
++    g_assert_cmphex(qtest_readl(h.qts, BUS + INTR_STS), ==, 0);
++    g_assert_cmphex(firmware_start(&h, TMP105), ==, TX_ACK);
++    firmware_stop(&h);
++    check_write(&h);
++    host_close(&h);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    qtest_add_func("/ast2600/i2c-extern-controller/transfer", test_transfer);
++    qtest_add_func("/ast2600/i2c-extern-controller/refuse", test_refuse);
++    qtest_add_func("/ast2600/i2c-extern-controller/other", test_other);
++    qtest_add_func("/ast2600/i2c-extern-controller/leave", test_leave);
++    qtest_add_func("/ast2600/i2c-extern-controller/misuse", test_misuse);
++    qtest_add_func("/ast2600/i2c-extern-controller/shared", test_shared);
++    qtest_add_func("/ast2600/i2c-extern-controller/commands", test_commands);
++    qtest_add_func("/ast2600/i2c-extern-controller/off", test_off);
++    qtest_add_func("/ast2600/i2c-extern-controller/new-mode", test_new_mode);
++    qtest_add_func("/ast2600/i2c-extern-controller/reset", test_reset);
++
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 49cdb58..c53da59 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -229,6 +229,7 @@ qtests_aspeed = \
+    'aspeed-emmc-test',
+    'aspeed-ftgmac100-test',
+    'aspeed-i2c-extern-test',
++   'aspeed-i2c-extern-controller-test',
+    'aspeed-vhub-test',
+    'aspeed_hace-test',
+    'aspeed_lpc-test',

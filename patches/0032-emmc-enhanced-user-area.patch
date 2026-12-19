@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Fri, 18 Dec 2026 17:10:17 -0500
+Subject: [PATCH] hw/sd/sd: an eMMC with an enhanced user area
+
+The eMMC standard lets the user area, or part of it, be set up as enhanced
+storage, once in the life of a device.  EXT_CSD then reports its size and
+that partitioning is complete.  QEMU always reports that it is not, and
+does not keep the setting over a reset, so it cannot present a device that
+has been set up.
+
+Add the property "enhanced-user-area", off by default, which reports the
+whole user area as enhanced and the partition setting as completed.
+---
+ docs/system/devices/emmc.rst   | 18 +++++++++++
+ hw/sd/sd.c                     |  8 +++++
+ hw/sd/sdmmc-internal.h         |  1 +
+ tests/qtest/aspeed-emmc-test.c | 57 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 84 insertions(+)
+
+diff --git a/docs/system/devices/emmc.rst b/docs/system/devices/emmc.rst
+index e7d67c8..54efd50 100644
+--- a/docs/system/devices/emmc.rst
++++ b/docs/system/devices/emmc.rst
+@@ -54,6 +54,24 @@ SDHCI controllers while assuming that the firmware needs a boot partitions of
+     -device sdhci-pci
+     -device emmc,drive=emmc-img,boot-partition-size=1048576,rpmb-partition-size=2097152
+ 
++Enhanced User Area
++==================
++
++The eMMC standard lets the user area, or part of it, be set up as enhanced
++storage, once in the life of a device. The setting takes effect with a power
++cycle and cannot be undone. QEMU does not persist it. To emulate an eMMC on
++which it was done for the whole user area:
++
++.. code-block:: console
++
++    -device emmc,[...],enhanced-user-area=on
++
++or, if the machine model creates the eMMC:
++
++.. code-block:: console
++
++    -global emmc.enhanced-user-area=on
++
+ RPMB Authentication Key
+ =======================
+ 
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 780e9f6..df1dcab 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -166,6 +166,7 @@ struct SDState {
+     uint64_t rpmb_part_size;
+     BlockBackend *blk;
+     uint8_t boot_config;
++    bool enhanced_user_area;
+ 
+     const SDProto *proto;
+ 
+@@ -543,6 +544,12 @@ static void emmc_set_ext_csd(SDState *sd, uint64_t size)
+ 
+     /* Mode segment (RW) */
+     sd->ext_csd[EXT_CSD_PART_CONFIG] = sd->boot_config;
++    if (sd->enhanced_user_area) {
++        /* In units of one write protect group, 512 KiB with the sizes above */
++        st24_le_p(&sd->ext_csd[EXT_CSD_ENH_SIZE_MULT], size / (512 * KiB));
++        sd->ext_csd[EXT_CSD_PARTITION_ATTRIBUTE] = 0x1; /* ENH_USR */
++        sd->ext_csd[EXT_CSD_PARTITION_SETTING_COMPLETED] = 0x1;
++    }
+ }
+ 
+ static void emmc_set_csd(SDState *sd, uint64_t size)
+@@ -3215,6 +3222,7 @@ static const Property sd_properties[] = {
+ static const Property emmc_properties[] = {
+     DEFINE_PROP_UINT64("boot-partition-size", SDState, boot_part_size, 0),
+     DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
++    DEFINE_PROP_BOOL("enhanced-user-area", SDState, enhanced_user_area, false),
+     DEFINE_PROP_UINT64("rpmb-partition-size", SDState, rpmb_part_size, 0),
+     DEFINE_PROP_STRING("auth-key", SDState, preset_auth_key),
+ };
+diff --git a/hw/sd/sdmmc-internal.h b/hw/sd/sdmmc-internal.h
+index f9282a9..d86c56a 100644
+--- a/hw/sd/sdmmc-internal.h
++++ b/hw/sd/sdmmc-internal.h
+@@ -38,6 +38,7 @@ DECLARE_OBJ_CHECKERS(SDState, SDCardClass, SDMMC_COMMON, TYPE_SDMMC_COMMON)
+ #define EXT_CSD_PERIODIC_WAKEUP         131
+ #define EXT_CSD_TCASE_SUPPORT           132
+ #define EXT_CSD_SEC_BAD_BLK_MGMNT       134
++#define EXT_CSD_ENH_SIZE_MULT           140     /* R/W, 3 bytes */
+ #define EXT_CSD_GP_SIZE_MULT            143     /* R/W */
+ #define EXT_CSD_PARTITION_SETTING_COMPLETED 155 /* R/W */
+ #define EXT_CSD_PARTITION_ATTRIBUTE     156     /* R/W */
+diff --git a/tests/qtest/aspeed-emmc-test.c b/tests/qtest/aspeed-emmc-test.c
+index f616475..ea1e9c2 100644
+--- a/tests/qtest/aspeed-emmc-test.c
++++ b/tests/qtest/aspeed-emmc-test.c
+@@ -6,6 +6,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/units.h"
++#include "qemu/bswap.h"
+ #include "libqtest.h"
+ #include "libqos/sdhci-cmd.h"
+ 
+@@ -26,9 +27,19 @@
+ #define R1_OCR_SECTOR   0x40ff8080
+ #define RCA             1
+ 
++/* more details at hw/sd/sdmmc-internal.h */
++#define EXT_CSD_ENH_SIZE_MULT                   140
++#define EXT_CSD_PARTITION_SETTING_COMPLETED     155
++#define EXT_CSD_PARTITION_ATTRIBUTE             156
++#define EXT_CSD_PARTITION_SUPPORT               160
++#define EXT_CSD_SEC_CNT                         212
++#define EXT_CSD_HC_WP_GRP_SIZE                  221
++#define EXT_CSD_HC_ERASE_GRP_SIZE               224
++
+ #define BLOCK           512
+ #define BOUNDARY        (4 * KiB)       /* BLKSIZE[14:12] = 0 */
+ #define IMAGE_SIZE      (4 * MiB)
++#define USER_SIZE       (IMAGE_SIZE - 2 * MiB)
+ 
+ static char *image;
+ 
+@@ -208,6 +219,49 @@ static void test_sdma_paused_reset(void)
+     qtest_quit(qts);
+ }
+ 
++static void read_ext_csd(QTestState *qts, uint8_t *csd)
++{
++    take_status(qts);
++    qtest_writel(qts, EMMC_BASE + SDHC_SYSAD, DRAM_BASE);
++    sdhci_cmd_regs(qts, EMMC_BASE, BLOCK, 1, 0, SDHC_TRNS_DMA | SDHC_TRNS_READ,
++                   CMD(8) | SDHC_CMD_DATA_PRESENT | CMD_R1);
++    g_assert_cmphex(take_status(qts) & NIS_TRSCMP, ==, NIS_TRSCMP);
++    qtest_memread(qts, DRAM_BASE, csd, BLOCK);
++}
++
++static void check_enhanced(const char *args, uint32_t size, int attribute,
++                           int completed)
++{
++    uint8_t csd[BLOCK];
++    QTestState *qts = emmc_start(args);
++
++    read_ext_csd(qts, csd);
++    g_assert_cmpint(ldl_le_p(csd + EXT_CSD_SEC_CNT), ==, USER_SIZE / BLOCK);
++    g_assert_cmpint(csd[EXT_CSD_PARTITION_SUPPORT] & 0x3, ==, 0x3);
++    g_assert_cmpint(csd[EXT_CSD_HC_WP_GRP_SIZE] *
++                    csd[EXT_CSD_HC_ERASE_GRP_SIZE], ==, 1);
++    g_assert_cmpint(csd[EXT_CSD_ENH_SIZE_MULT] |
++                    csd[EXT_CSD_ENH_SIZE_MULT + 1] << 8 |
++                    csd[EXT_CSD_ENH_SIZE_MULT + 2] << 16, ==, size);
++    g_assert_cmpint(csd[EXT_CSD_PARTITION_ATTRIBUTE], ==, attribute);
++    g_assert_cmpint(csd[EXT_CSD_PARTITION_SETTING_COMPLETED], ==, completed);
++    qtest_quit(qts);
++}
++
++/* The boot partitions are no part of the enhanced user area */
++#define BOOT_ARGS "-global emmc.boot-partition-size=1048576 "
++
++static void test_enhanced_off(void)
++{
++    check_enhanced(BOOT_ARGS, 0, 0, 0);
++}
++
++static void test_enhanced_on(void)
++{
++    check_enhanced(BOOT_ARGS "-global emmc.enhanced-user-area=on",
++                   USER_SIZE / (512 * KiB), 1, 1);
++}
++
+ int main(int argc, char **argv)
+ {
+     int fd, ret;
+@@ -224,6 +278,9 @@ int main(int argc, char **argv)
+                    test_sdma_paused_blksize);
+     qtest_add_func("/aspeed-emmc/sdma/paused-reset", test_sdma_paused_reset);
+ 
++    qtest_add_func("/aspeed-emmc/enhanced-user-area/off", test_enhanced_off);
++    qtest_add_func("/aspeed-emmc/enhanced-user-area/on", test_enhanced_on);
++
+     ret = g_test_run();
+     unlink(image);
+     g_free(image);

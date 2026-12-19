@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: build
+# The whole build, tested and packaged: on every pull request, on every push to main, by hand, and from the release.
+# fetch verifies every input again, so a cached download is trusted no more than a fresh one.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    # The release binaries link to this system's libraries, so it is pinned.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends build-essential python3-venv python3-pip \
+            python3-setuptools python3-wheel curl git gpg gpgv xz-utils bzip2 patch pkg-config libglib2.0-dev \
+            libpixman-1-dev libslirp-dev libseccomp-dev libusbredirparser-dev
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dl
+          # Not check's key: this one holds the functional tests' image too.
+          key: dl-build-${{ hashFiles('manifest', 'keys/**') }}
+      # The packages above are for the system's python3, whatever else a runner has in PATH.
+      - name: build and smoke test
+        run: PATH="/usr/bin:$PATH" make all JOBS="$(nproc)"
+      - name: functional tests
+        run: make functional
+      - name: package
+        run: make package JOBS="$(nproc)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs
+          path: logs
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

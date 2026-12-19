@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 16:36:44 -0500
+Subject: [PATCH] hw/usb/aspeed-udc: honour byte and halfword register accesses
+
+The controller's MemoryRegionOps allow 1-byte accesses (valid) but say
+only 4-byte ones are implemented (impl), and the handlers index the
+register by offset >> 2 without looking at the byte offset or the size.
+A byte read at SETUP0 + 1 therefore returns the low byte of SETUP0, and
+a byte write replaces the whole register with the byte.
+
+The fields of a SETUP packet are bytes and halfwords, so reading them one
+by one gives bmRequestType in place of bRequest.
+
+Implement narrow accesses in the model: reads return the addressed
+bytes of the register, and writes replace only those bytes before the
+register's write logic runs.  On the write-1-to-clear interrupt status
+registers a narrow write clears only bits in its own bytes, and on an
+endpoint's DMA status register a narrow write never writes the read
+pointer back.
+
+The qtest writes a SETUP packet and reads it back byte by byte and
+halfword by halfword, and checks that byte and halfword writes leave
+the other bytes of a root and an endpoint register unchanged.  All
+three cases fail without this change.
+---
+ hw/usb/aspeed-udc.c                | 48 +++++++++++++++--
+ tests/qtest/aspeed-udc-mmio-test.c | 86 ++++++++++++++++++++++++++++++
+ tests/qtest/meson.build            |  3 +-
+ 3 files changed, 132 insertions(+), 5 deletions(-)
+ create mode 100644 tests/qtest/aspeed-udc-mmio-test.c
+
+diff --git a/hw/usb/aspeed-udc.c b/hw/usb/aspeed-udc.c
+index 4c90b4f..fb9b72d 100644
+--- a/hw/usb/aspeed-udc.c
++++ b/hw/usb/aspeed-udc.c
+@@ -294,13 +294,31 @@ static void aspeed_udc_func_ctrl_write(AspeedUDCState *s, uint32_t val)
+     }
+ }
+ 
++/*
++ * The registers are 32 bits wide, but byte and halfword accesses are
++ * valid too: the fields of the SETUP packet, for instance, are bytes
++ * and halfwords.  A narrower access sees or changes only the bytes that
++ * it addresses.
++ */
++static uint32_t aspeed_udc_narrow_read(uint32_t reg, hwaddr offset,
++                                       unsigned size)
++{
++    return extract32(reg, (offset & 3) * 8, size * 8);
++}
++
++static uint32_t aspeed_udc_narrow_write(uint32_t reg, hwaddr offset,
++                                        unsigned size, uint32_t val)
++{
++    return deposit32(reg, (offset & 3) * 8, size * 8, val);
++}
++
+ static uint64_t aspeed_udc_read(void *opaque, hwaddr offset, unsigned size)
+ {
+     AspeedUDCState *s = ASPEED_UDC(opaque);
+     uint32_t reg = offset >> 2;
+     uint32_t val;
+ 
+-    val = s->regs[reg];
++    val = aspeed_udc_narrow_read(s->regs[reg], offset, size);
+     trace_aspeed_udc_read(offset, val);
+ 
+     return val;
+@@ -315,6 +333,20 @@ static void aspeed_udc_write(void *opaque, hwaddr offset, uint64_t data,
+ 
+     trace_aspeed_udc_write(offset, val);
+ 
++    if (size < 4) {
++        switch (reg) {
++        case R_UDC_ISR:
++        case R_UDC_EP_ACK_ISR:
++        case R_UDC_EP_NAK_ISR:
++            /* write-1-to-clear: the other bytes clear nothing */
++            val = aspeed_udc_narrow_write(0, offset, size, val);
++            break;
++        default:
++            val = aspeed_udc_narrow_write(s->regs[reg], offset, size, val);
++            break;
++        }
++    }
++
+     switch (reg) {
+     case R_UDC_FUNC_CTRL:
+         val &= 0x000e1fff;
+@@ -358,7 +390,7 @@ static const MemoryRegionOps aspeed_udc_ops = {
+         .max_access_size = 4,
+     },
+     .impl = {
+-        .min_access_size = 4,
++        .min_access_size = 1,
+         .max_access_size = 4,
+     },
+ };
+@@ -650,7 +682,7 @@ static uint64_t aspeed_udc_ep_read(void *opaque, hwaddr offset, unsigned size)
+     uint32_t reg = offset >> 2;
+     uint32_t val;
+ 
+-    val = e->regs[reg];
++    val = aspeed_udc_narrow_read(e->regs[reg], offset, size);
+     trace_aspeed_udc_ep_read(e->index, offset, val);
+ 
+     return val;
+@@ -663,9 +695,17 @@ static void aspeed_udc_ep_write(void *opaque, hwaddr offset, uint64_t data,
+     AspeedUDCState *s = container_of(e - e->index, AspeedUDCState, ep[0]);
+     uint32_t reg = offset >> 2;
+     uint32_t val = data;
++    uint32_t old;
+ 
+     trace_aspeed_udc_ep_write(e->index, offset, val);
+ 
++    if (size < 4) {
++        /* the read pointer is the model's; a kick never writes it back */
++        old = reg == R_EP_DMA_STS ?
++              FIELD_DP32(e->regs[reg], EP_DMA_STS, RPTR, 0) : e->regs[reg];
++        val = aspeed_udc_narrow_write(old, offset, size, val);
++    }
++
+     switch (reg) {
+     case R_EP_DMA_BUFF:
+         e->regs[reg] = val & R_EP_DMA_BUFF_BASE_ADDR_MASK;
+@@ -696,7 +736,7 @@ static const MemoryRegionOps aspeed_udc_ep_ops = {
+         .max_access_size = 4,
+     },
+     .impl = {
+-        .min_access_size = 4,
++        .min_access_size = 1,
+         .max_access_size = 4,
+     },
+ };
+diff --git a/tests/qtest/aspeed-udc-mmio-test.c b/tests/qtest/aspeed-udc-mmio-test.c
+new file mode 100644
+index 0000000..73344cb
+--- /dev/null
++++ b/tests/qtest/aspeed-udc-mmio-test.c
+@@ -0,0 +1,86 @@
++/*
++ * QTest testcase for byte and halfword accesses to the ASPEED UDC
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "libqtest.h"
++
++#define UDC                 0x1E6A2000
++#define UDC_EP0_DATA_BUFF   (UDC + 0x34)
++#define UDC_SETUP0          (UDC + 0x80)
++#define UDC_SETUP1          (UDC + 0x84)
++#define UDC_EP0_CONFIG      (UDC + 0x200)
++
++/* GET_DESCRIPTOR(device, 18), read in each access size */
++static const uint8_t setup[8] = { 0x80, 0x06, 0x00, 0x01, 0, 0, 0x12, 0 };
++
++static QTestState *start(void)
++{
++    QTestState *qts = qtest_init("-machine ast2600-evb");
++
++    qtest_writel(qts, UDC_SETUP0, ldl_le_p(setup));
++    qtest_writel(qts, UDC_SETUP1, ldl_le_p(setup + 4));
++    return qts;
++}
++
++static void test_setup_bytes(void)
++{
++    QTestState *qts = start();
++    int i;
++
++    for (i = 0; i < 8; i++) {
++        g_assert_cmphex(qtest_readb(qts, UDC_SETUP0 + i), ==, setup[i]);
++    }
++    qtest_quit(qts);
++}
++
++static void test_setup_halfwords(void)
++{
++    QTestState *qts = start();
++    int i;
++
++    for (i = 0; i < 8; i += 2) {
++        g_assert_cmphex(qtest_readw(qts, UDC_SETUP0 + i), ==,
++                        lduw_le_p(setup + i));
++    }
++    qtest_quit(qts);
++}
++
++/* A narrow write changes its own bytes and leaves the rest */
++static void test_narrow_writes(void)
++{
++    QTestState *qts = start();
++
++    qtest_writeb(qts, UDC_SETUP1 + 2, 0x40);
++    g_assert_cmphex(qtest_readl(qts, UDC_SETUP1), ==, 0x00400000);
++    g_assert_cmphex(qtest_readl(qts, UDC_SETUP0), ==, ldl_le_p(setup));
++
++    qtest_writel(qts, UDC_EP0_DATA_BUFF, 0x12345678);
++    qtest_writew(qts, UDC_EP0_DATA_BUFF + 2, 0x0abc);
++    g_assert_cmphex(qtest_readl(qts, UDC_EP0_DATA_BUFF), ==, 0x0abc5678);
++
++    qtest_writel(qts, UDC_EP0_CONFIG, 0x02000110);
++    qtest_writeb(qts, UDC_EP0_CONFIG + 1, 0x03);
++    g_assert_cmphex(qtest_readl(qts, UDC_EP0_CONFIG), ==, 0x02000310);
++    g_assert_cmphex(qtest_readb(qts, UDC_EP0_CONFIG + 3), ==, 0x02);
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    if (!qtest_has_machine("ast2600-evb")) {
++        g_test_skip("ast2600-evb not available");
++        return g_test_run();
++    }
++
++    qtest_add_func("/aspeed-udc/mmio/setup-bytes", test_setup_bytes);
++    qtest_add_func("/aspeed-udc/mmio/setup-halfwords", test_setup_halfwords);
++    qtest_add_func("/aspeed-udc/mmio/narrow-writes", test_narrow_writes);
++
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 572054e..31a0f7d 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -227,7 +227,8 @@ qtests_aspeed = \
+    'aspeed_hace-test',
+    'aspeed_lpc-test',
+    'aspeed_scu-test',
+-   'aspeed_smc-test']
++   'aspeed_smc-test',
++   'aspeed-udc-mmio-test']
+ qtests_aspeed64 = \
+   ['ast2700-gpio-test',
+    'ast2700-hace-test',

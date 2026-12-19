@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sun, 29 Nov 2026 08:36:44 -0500
+Subject: [PATCH] tests/functional: add functional tests for the USB export
+
+test_usb_export boots two ast2600-evb machines from the public ASPEED SDK
+v11.01 image.  Machine A exports one USB device over usb-redir-export, and
+a stock usb-redir on machine B attaches it:
+
+ - a usb-net behind a stock usb-hub on the exporter's root port, seen by B
+   on qemu-xhci;
+ - a configfs gadget with ECM and RNDIS configurations on A's virtual hub
+   port 1, seen by B on its EHCI.
+
+Each case checks that B enumerates the device, that cdc_ether binds the
+CDC Ethernet interface, and that ping works over the link (both ways for
+the gadget).
+---
+ tests/functional/arm/meson.build        |   2 +
+ tests/functional/arm/test_usb_export.py | 149 ++++++++++++++++++++++++
+ 2 files changed, 151 insertions(+)
+ create mode 100755 tests/functional/arm/test_usb_export.py
+
+diff --git a/tests/functional/arm/meson.build b/tests/functional/arm/meson.build
+index 61b0093..9f06535 100644
+--- a/tests/functional/arm/meson.build
++++ b/tests/functional/arm/meson.build
+@@ -26,6 +26,7 @@ test_arm_timeouts = {
+   'replay' : 240,
+   'tuxrun' : 240,
+   'sx1' : 360,
++  'usb_export' : 600,
+ }
+ 
+ tests_arm_system_quick = [
+@@ -68,6 +69,7 @@ tests_arm_system_thorough = [
+   'smdkc210',
+   'stellaris',
+   'sx1',
++  'usb_export',
+   'vexpress',
+   'virt',
+   'tuxrun',
+diff --git a/tests/functional/arm/test_usb_export.py b/tests/functional/arm/test_usb_export.py
+new file mode 100755
+index 0000000..4d359df
+--- /dev/null
++++ b/tests/functional/arm/test_usb_export.py
+@@ -0,0 +1,149 @@
++#!/usr/bin/env python3
++#
++# Functional test of the USB export: a device on a usb-export-hc in one
++# QEMU is offered over usbredir to a stock usb-redir in a second QEMU,
++# whose Linux guest drives it as an ordinary USB device.
++#
++# Both machines run the ASPEED SDK image: its kernel has the virtual hub
++# gadget driver with configfs ECM and RNDIS functions, and the host side
++# cdc_ether driver.
++#
++# SPDX-License-Identifier: GPL-2.0-or-later
++
++from qemu_test import Asset
++from qemu_test import exec_command_and_wait_for_pattern
++from qemu_test import wait_for_console_pattern
++from aspeed import AspeedTest
++
++
++PROMPT = 'root@ast2600-default:~#'
++
++# The host side: the first network interface cdc_ether has bound
++FIND_ECM = ('IF=; for i in $(seq 60); do '
++            'IF=$(ls /sys/bus/usb/drivers/cdc_ether/*/net 2>/dev/null); '
++            '[ -n "$IF" ] && break; sleep 1; done; echo "ecm=[$IF]"')
++
++
++class USBExportBase(AspeedTest):
++    """Exporter (A) and USB host (B) set-up"""
++
++    ASSET_SDK_V1101_AST2600 = Asset(
++        'https://github.com/AspeedTech-BMC/openbmc/releases/download/v11.01/'
++        'ast2600-default-image.tar.gz',
++        '3c5b4d4ccf27b0d208a073f98426db54cd751b96143180cd15df1a83978f832c')
++
++    def sdk_image(self):
++        self.archive_extract(self.ASSET_SDK_V1101_AST2600)
++        return self.scratch_file('ast2600-default-image', 'image-bmc')
++
++    def exporter(self, devices):
++        """VM A: the export controller, @devices on its bus, one channel"""
++        sock = self.socket_dir().name + '/export.sock'
++        a = self.get_vm(name='a')
++        a.add_args('-device', 'usb-export-hc,id=ux', *devices,
++                   '-chardev', f'socket,id=ex,path={sock},server=on,wait=off')
++        return a, sock
++
++    def channel(self, a, port):
++        a.add_args('-device', f'usb-redir-export,hc=ux,port={port},chardev=ex')
++
++    def host(self, sock, bus='usb-bus.1', extra=()):
++        """VM B: a stock usb-redir (EHCI2 by default), booting the SDK"""
++        b = self.get_vm(name='b')
++        b.set_console()
++        b.add_args('-drive', f'file={self.sdk_image()},if=mtd,format=raw',
++                   '-snapshot', '-nic', 'none', *extra,
++                   '-chardev', f'socket,id=rd,path={sock},reconnect-ms=500',
++                   '-device', f'usb-redir,chardev=rd,bus={bus}')
++        return b
++
++    def login(self, vm):
++        wait_for_console_pattern(self, 'login:', vm=vm)
++        exec_command_and_wait_for_pattern(self, 'root', 'Password:', vm=vm)
++        exec_command_and_wait_for_pattern(self, '0penBmc', PROMPT, vm=vm)
++
++    def run_sh(self, vm, cmd, expect, failure=None):
++        """Neither pattern may occur in @cmd: the console echoes it"""
++        assert expect not in cmd and (failure is None or failure not in cmd)
++        exec_command_and_wait_for_pattern(self, cmd, expect, failure, vm=vm)
++
++    def ping(self, vm, addr):
++        """Three echo requests go one way over the link, replies the other"""
++        self.run_sh(vm, f'echo "rx=$(ping -c 3 -W 5 {addr} | '
++                    'grep -c "bytes from")"', 'rx=3', 'rx=0')
++
++    def host_ecm_up(self, b, addr=None):
++        """Finds the cdc_ether interface on B, gives it @addr, brings it up"""
++        self.run_sh(b, FIND_ECM, 'ecm=[usb', 'ecm=[]')
++        self.run_sh(b, 'cat /sys/class/net/$IF/device/bInterfaceClass '
++                    '/sys/class/net/$IF/device/bInterfaceSubClass | '
++                    'tr "\\n" " "; echo', '02 06')
++        # replace, not add: B's own DHCP client may have set it already
++        if addr:
++            self.run_sh(b, f'ip addr replace {addr} dev $IF && '
++                        'echo ad=$((1 + 1)) || echo ad=$((0))x',
++                        'ad=2', 'ad=0x')
++        self.run_sh(b, 'ip link set $IF up && echo up=$((1 + 1)) || '
++                    'echo up=$((0))x', 'up=2', 'up=0x')
++
++
++class USBExport(USBExportBase):
++
++    def test_arm_usb_export_hub(self):
++        """usb-net behind a stock usb-hub on the exporter's root port"""
++        self.set_machine('ast2600-evb')
++        self.require_netdev('user')
++        a, sock = self.exporter([
++            '-device', 'usb-hub,bus=ux.0,port=1',
++            '-netdev', 'user,id=un',
++            '-device', 'usb-net,bus=ux.0,port=1.2,netdev=un'])
++        self.channel(a, '1.2')
++        a.launch()
++        # the stock hub is full speed: B needs a controller that is not
++        # high speed only, unlike the SoC's EHCIs
++        b = self.host(sock, 'xh.0',
++                      ('-device', 'qemu-xhci,bus=pcie.0,id=xh'))
++        b.launch()
++        self.login(b)
++
++        self.host_ecm_up(b, '10.0.2.15/24')
++        self.ping(b, '10.0.2.2')
++
++    def test_arm_usb_export_vhub(self):
++        """An ECM + RNDIS configfs gadget on a virtual hub port"""
++        self.set_machine('ast2600-evb')
++        a, sock = self.exporter([
++            '-device', 'aspeed.vhub-hub,vhub=/machine/soc/vhub,bus=ux.0,port=1',
++            '-drive', f'file={self.sdk_image()},if=mtd,format=raw',
++            '-snapshot', '-nic', 'none'])
++        self.channel(a, '1.1')
++        a.set_console()
++        a.launch()
++        self.login(a)
++        gadget = '/sys/kernel/config/usb_gadget/g1'
++        self.run_sh(a, f'mkdir {gadget} && cd {gadget} && '
++                    'echo 0x1d6b > idVendor && echo 0x0104 > idProduct && '
++                    'mkdir -p strings/0x409 configs/c.1 configs/c.2 '
++                    'functions/ecm.usb0 functions/rndis.usb1 && '
++                    'ln -s functions/ecm.usb0 configs/c.1/ && '
++                    'ln -s functions/rndis.usb1 configs/c.2/ && '
++                    'echo 1e6a0000.usb-vhub:p1 > UDC && cd && '
++                    'echo g=$((1 + 1))', 'g=2')
++        self.run_sh(a, f'AIF=$(cat {gadget}/functions/ecm.usb0/ifname) && '
++                    'ip addr add 192.168.77.1/24 dev $AIF && '
++                    'ip link set $AIF up && echo a=$((1 + 1))', 'a=2')
++
++        b = self.host(sock)
++        b.launch()
++        self.login(b)
++        self.host_ecm_up(b, '192.168.77.2/24')
++        # the host sees both configurations, and ECM is the one it chose
++        self.run_sh(b, 'D=/sys/class/net/$IF/device/..; '
++                    'echo "n=$(cat $D/bNumConfigurations) '
++                    'c=$(cat $D/bConfigurationValue)"', 'n=2 c=1')
++        self.ping(b, '192.168.77.1')
++        self.ping(a, '192.168.77.2')
++
++
++if __name__ == '__main__':
++    AspeedTest.main()

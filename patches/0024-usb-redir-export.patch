@@ -1,0 +1,2616 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 13:22:17 -0500
+Subject: [PATCH] hw/usb: add usb-redir-export, a usbredir channel for one
+ exported device
+
+Stock QEMU speaks usbredir only as the usb-guest (usb-redir), so a
+device model in one QEMU cannot be redirected into another; the usb-host
+end exists only for physical devices through libusb.
+
+usb-redir-export is the usb-host end for a device on a usb-export-hc
+port: hc=<controller>,port=<path>,chardev=<id>.  While a peer is
+connected and the device is attached, it resets and addresses the
+device, reads its device and configuration descriptors, and offers it
+with interface_info, ep_info and device_connect.  It maps control,
+bulk and interrupt packets onto transfers (one in flight per endpoint,
+in order), set_configuration and set_alt_setting onto the standard
+requests followed by fresh endpoint info, reset onto a device reset,
+and interrupt receiving onto a resubmitted interrupt IN.  A detach sends
+device_disconnect; a closed connection resets the device, as a cable
+pull would, so the next peer finds it unconfigured.
+
+The peer is untrusted. A packet longer than 1 MiB plus headers is
+refused from its header, before libusbredirparser would buffer it (the
+library allows 128 MiB); control data is limited to 4096 bytes, bulk to
+1 MiB, the most Linux asks of a drive at once; raw SET_ADDRESS,
+SET_CONFIGURATION, SET_INTERFACE and an all-zero setup are stalled;
+endpoints are checked against the current configuration. Reading stops
+at a packet boundary while an endpoint queue holds 128 requests, 1 MiB
+of buffers is in use or 1 MiB of replies is unsent, and resumes as they
+drain. Parser messages, which may quote the peer, are reduced to their
+level in a trace event. Iso, bulk streams and buffered bulk are not
+offered. Hubs are refused: only the hub would be exported.
+
+The qtest drives the export two ways. As the peer itself, by hand-built
+usbredir 0.7 packets: connection and identity, hotplug and unplug,
+descriptors, configuration and bulk both ways against usb-net, the
+largest transfer both ways against usb-storage, interrupt receiving,
+refused requests, cancellation, back-pressure ordering, reset,
+reconnect, and an oversized or garbage packet closing only the
+connection. And through a second QEMU with a stock usb-redir on EHCI1:
+usb-net frames both ways, a peer started before the exporter, and the
+ASPEED UDC gadget, with the test playing its gadget driver, including a
+peer restart resetting the gadget and the pull-up dropping the device.
+---
+ hw/usb/meson.build            |    2 +
+ hw/usb/redirect-export.c      | 1525 +++++++++++++++++++++++++++++++++
+ hw/usb/trace-events           |    9 +
+ tests/qtest/meson.build       |    3 +-
+ tests/qtest/usb-export-test.c |  954 ++++++++++++++++++++-
+ 5 files changed, 2489 insertions(+), 4 deletions(-)
+ create mode 100644 hw/usb/redirect-export.c
+
+diff --git a/hw/usb/meson.build b/hw/usb/meson.build
+index 823b109..7d17546 100644
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -80,6 +80,8 @@ if usbredir.found()
+   usbredir_ss = ss.source_set()
+   usbredir_ss.add(when: 'CONFIG_USB',
+                   if_true: [usbredir, files('redirect.c', 'quirks.c')])
++  usbredir_ss.add(when: 'CONFIG_USB_EXPORT',
++                  if_true: [usbredir, files('redirect-export.c')])
+   hw_usb_modules += {'redirect': usbredir_ss}
+ endif
+ 
+diff --git a/hw/usb/redirect-export.c b/hw/usb/redirect-export.c
+new file mode 100644
+index 0000000..e761afb
+--- /dev/null
++++ b/hw/usb/redirect-export.c
+@@ -0,0 +1,1525 @@
++/*
++ * usbredir export channel
++ *
++ * Exports one device on a usb-export-hc bus over a chardev, as the
++ * usb-host end of the usbredir protocol.  The other end is any usb-guest,
++ * for example a stock usb-redir device in another QEMU.
++ *
++ * The peer is untrusted: every input is bounded by size and count, and
++ * nothing it sends reaches the device without a check.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/bswap.h"
++#include "qemu/cutils.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qemu/units.h"
++#include "chardev/char-fe.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "migration/vmstate.h"
++#include "hw/usb/export.h"
++#include "trace.h"
++
++#include <usbredirparser.h>
++
++#define TYPE_USB_REDIR_EXPORT "usb-redir-export"
++OBJECT_DECLARE_SIMPLE_TYPE(USBRedirExport, USB_REDIR_EXPORT)
++
++#define EP2I(ep)            ((((ep) & 0x80) >> 3) | ((ep) & 0x0f))
++#define I2EP(i)             ((((i) & 0x10) << 3) | ((i) & 0x0f))
++#define NUM_EPS             32
++#define NUM_IFACES          32
++
++/* Bounds on what the device and the peer may make us hold */
++#define CONFIGS_MAX         8
++#define CONTROL_MAX         4096    /* USBDevice.data_buf */
++/* The most that Linux asks of a SuperSpeed drive; high speed is 120 KiB */
++#define TRANSFER_MAX        (1 * MiB)
++#define PACKET_MAX          (TRANSFER_MAX + 64)
++#define EP_QUEUE_MAX        128
++#define INFLIGHT_MAX        (1 * MiB)
++#define BACKLOG_MAX         (1 * MiB)
++#define READ_CHUNK          (16 * KiB)
++
++#define RETRY_NS            (1 * SCALE_MS)
++
++typedef enum ExportReqKind {
++    REQ_CONTROL,
++    REQ_SET_CONFIG,
++    REQ_GET_CONFIG,
++    REQ_SET_ALT,
++    REQ_GET_ALT,
++    REQ_RESET,
++    REQ_BULK,
++    REQ_INT_OUT,
++    REQ_INT_IN,
++} ExportReqKind;
++
++typedef struct USBRedirExport USBRedirExport;
++
++typedef struct ExportReq {
++    USBExportXfer xfer;
++    USBRedirExport *s;
++    ExportReqKind kind;
++    uint8_t epi;
++    uint64_t id;
++    union {
++        struct usb_redir_control_packet_header control;
++        struct usb_redir_bulk_packet_header bulk;
++        struct usb_redir_interrupt_packet_header interrupt;
++        struct usb_redir_set_alt_setting_header alt;
++        uint8_t config;
++    } h;
++    int config_index;
++    uint8_t *buf;
++    uint32_t len;
++    bool started;
++    QTAILQ_ENTRY(ExportReq) next;
++} ExportReq;
++
++typedef struct ExportEp {
++    uint8_t type;
++    uint8_t interval;
++    uint8_t iface;
++    uint16_t mps;
++    QTAILQ_HEAD(, ExportReq) queue;
++    unsigned count;
++    ExportReq *int_in;
++    bool int_in_waiting;
++} ExportEp;
++
++typedef enum ExportDevState {
++    DEV_ABSENT,
++    DEV_ENUMERATING,
++    DEV_READY,
++    DEV_FAILED,
++} ExportDevState;
++
++typedef enum ExportEnumStep {
++    ENUM_RESET,
++    ENUM_DEVICE,
++    ENUM_CONFIG,
++} ExportEnumStep;
++
++struct USBRedirExport {
++    DeviceState parent_obj;
++
++    USBExportHC *hc;
++    char *port;
++    CharFrontend cs;
++
++    USBExportWatch watch;
++    QEMUBH *kick_bh;
++    QEMUBH *close_bh;
++    struct usbredirparser *parser;
++    bool peer_ready;
++    bool bad_peer;
++    bool in_write;
++    guint chr_watch;
++
++    /* Input not yet parsed, and where its packet boundaries are */
++    uint8_t stash[READ_CHUNK];
++    uint32_t stash_len;
++    uint32_t stash_pos;
++    uint8_t hdr[16];
++    uint32_t hdr_len;
++    uint32_t hdr_got;
++    uint32_t frame_left;
++
++    ExportDevState dev_state;
++    uint32_t generation;
++    USBExportXfer enum_xfer;
++    ExportEnumStep enum_step;
++    uint8_t enum_buf[CONTROL_MAX];
++    uint8_t dev_desc[18];
++    uint8_t *configs[CONFIGS_MAX];
++    uint16_t config_len[CONFIGS_MAX];
++    int nconfigs;
++    int config;
++    uint8_t alt[NUM_IFACES];
++    bool connected;
++    bool resetting;
++    ExportEp ep[NUM_EPS];
++    uint64_t inflight_bytes;
++};
++
++static void export_pump(USBRedirExport *s, int epi);
++static void export_process(USBRedirExport *s);
++static void export_int_in_submit(USBRedirExport *s, ExportEp *e);
++
++static uint8_t export_status(int usb_status)
++{
++    switch (usb_status) {
++    case USB_RET_SUCCESS:
++        return usb_redir_success;
++    case USB_RET_STALL:
++        return usb_redir_stall;
++    case USB_RET_BABBLE:
++        return usb_redir_babble;
++    default:
++        return usb_redir_ioerror;
++    }
++}
++
++static void export_flush(USBRedirExport *s)
++{
++    if (s->parser) {
++        usbredirparser_do_write(s->parser);
++    }
++}
++
++static bool export_over_budget(USBRedirExport *s)
++{
++    int i;
++
++    if (s->inflight_bytes >= INFLIGHT_MAX ||
++        usbredirparser_get_bufferered_output_size(s->parser) >= BACKLOG_MAX) {
++        return true;
++    }
++    for (i = 0; i < NUM_EPS; i++) {
++        if (s->ep[i].count >= EP_QUEUE_MAX) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/*
++ * Requests
++ */
++
++static void export_req_done(USBExportXfer *x);
++
++static ExportReq *export_req_new(USBRedirExport *s, ExportReqKind kind,
++                                 int epi, uint64_t id, uint32_t len)
++{
++    ExportReq *r = g_new0(ExportReq, 1);
++
++    usb_export_xfer_init(&r->xfer, s->hc, export_req_done);
++    r->s = s;
++    r->kind = kind;
++    r->epi = epi;
++    r->id = id;
++    r->len = len;
++    return r;
++}
++
++/*
++ * Buffers are taken when data arrives or a transfer starts, so requests
++ * that only wait in a queue cost no buffer.
++ */
++static void export_req_buf(ExportReq *r)
++{
++    if (!r->buf && r->len) {
++        r->buf = g_malloc0(r->len);
++        r->s->inflight_bytes += r->len;
++    }
++}
++
++static void export_req_free(ExportReq *r)
++{
++    if (r->buf) {
++        r->s->inflight_bytes -= r->len;
++    }
++    usb_export_xfer_cleanup(&r->xfer);
++    g_free(r->buf);
++    g_free(r);
++}
++
++static void export_enqueue(USBRedirExport *s, ExportReq *r)
++{
++    ExportEp *e = &s->ep[r->epi];
++
++    QTAILQ_INSERT_TAIL(&e->queue, r, next);
++    e->count++;
++    export_pump(s, r->epi);
++}
++
++static void export_dequeue(USBRedirExport *s, ExportReq *r)
++{
++    ExportEp *e = &s->ep[r->epi];
++
++    QTAILQ_REMOVE(&e->queue, r, next);
++    e->count--;
++}
++
++static void export_reply_control(USBRedirExport *s, uint64_t id,
++                                 struct usb_redir_control_packet_header *h,
++                                 uint8_t status, uint8_t *data, int len)
++{
++    h->status = status;
++    h->length = len;
++    usbredirparser_send_control_packet(s->parser, id, h, data, data ? len : 0);
++}
++
++static void export_reply_bulk(USBRedirExport *s, uint64_t id,
++                              struct usb_redir_bulk_packet_header *h,
++                              uint8_t status, uint8_t *data, uint32_t len)
++{
++    h->status = status;
++    h->length = len & 0xffff;
++    h->length_high = len >> 16;
++    usbredirparser_send_bulk_packet(s->parser, id, h, data, data ? len : 0);
++}
++
++static void export_reply_interrupt(USBRedirExport *s, uint64_t id,
++                                   struct usb_redir_interrupt_packet_header *h,
++                                   uint8_t status, uint8_t *data, int len)
++{
++    h->status = status;
++    h->length = len;
++    usbredirparser_send_interrupt_packet(s->parser, id, h, data,
++                                         data ? len : 0);
++}
++
++/* Answers a data request that will not reach the device. */
++static void export_reply_error(USBRedirExport *s, ExportReq *r, uint8_t st)
++{
++    switch (r->kind) {
++    case REQ_CONTROL:
++        export_reply_control(s, r->id, &r->h.control, st, NULL, 0);
++        break;
++    case REQ_BULK:
++        export_reply_bulk(s, r->id, &r->h.bulk, st, NULL, 0);
++        break;
++    case REQ_INT_OUT:
++        export_reply_interrupt(s, r->id, &r->h.interrupt, st, NULL, 0);
++        break;
++    default:
++        break;
++    }
++}
++
++static bool export_is_data(ExportReq *r)
++{
++    return r->kind == REQ_CONTROL || r->kind == REQ_BULK ||
++           r->kind == REQ_INT_OUT;
++}
++
++/*
++ * Drops the requests on endpoint @epi.  Accepted data requests get one
++ * "cancelled" reply each if @reply is set.
++ */
++static void export_drop_ep(USBRedirExport *s, int epi, bool reply)
++{
++    ExportEp *e = &s->ep[epi];
++    ExportReq *r, *next;
++
++    QTAILQ_FOREACH_SAFE(r, &e->queue, next, next) {
++        if (reply && s->parser && export_is_data(r)) {
++            export_reply_error(s, r, usb_redir_cancelled);
++        }
++        export_dequeue(s, r);
++        export_req_free(r);
++    }
++    if (e->int_in) {
++        export_req_free(e->int_in);
++        e->int_in = NULL;
++        e->int_in_waiting = false;
++    }
++}
++
++static void export_drop_data(USBRedirExport *s, int iface)
++{
++    int i;
++
++    for (i = 1; i < NUM_EPS; i++) {
++        if ((i & 0x0f) && (iface < 0 || s->ep[i].iface == iface)) {
++            export_drop_ep(s, i, true);
++        }
++    }
++}
++
++static void export_drop_all(USBRedirExport *s, bool reply)
++{
++    int i;
++
++    for (i = 0; i < NUM_EPS; i++) {
++        export_drop_ep(s, i, reply);
++    }
++}
++
++/*
++ * Descriptors
++ */
++
++/* Calls @fn on each descriptor of @d that is at least @min bytes long */
++#define FOR_EACH_DESC(d, len, off)                                  \
++    for ((off) = 0; (off) + 2 <= (len) && (d)[(off)] >= 2 &&        \
++         (off) + (d)[(off)] <= (len); (off) += (d)[(off)])
++
++static bool export_has_alt(USBRedirExport *s, int iface, int alt)
++{
++    const uint8_t *d;
++    int off, len;
++
++    if (s->config < 0 || iface >= NUM_IFACES) {
++        return false;
++    }
++    d = s->configs[s->config];
++    len = s->config_len[s->config];
++    FOR_EACH_DESC(d, len, off) {
++        if (d[off + 1] == USB_DT_INTERFACE && d[off] >= 9 &&
++            d[off + 2] == iface && d[off + 3] == alt) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void export_build_eps(USBRedirExport *s)
++{
++    const uint8_t *d;
++    int off, len, i, iface = -1;
++    bool cur = false;
++
++    for (i = 0; i < NUM_EPS; i++) {
++        s->ep[i].type = (i & 0x0f) ? usb_redir_type_invalid
++                                   : usb_redir_type_control;
++        s->ep[i].interval = 0;
++        s->ep[i].iface = 0;
++        s->ep[i].mps = (i & 0x0f) ? 0 : s->dev_desc[7];
++    }
++    if (s->config < 0) {
++        return;
++    }
++    d = s->configs[s->config];
++    len = s->config_len[s->config];
++    FOR_EACH_DESC(d, len, off) {
++        if (d[off + 1] == USB_DT_INTERFACE && d[off] >= 9) {
++            iface = d[off + 2];
++            cur = iface < NUM_IFACES && d[off + 3] == s->alt[iface];
++        } else if (d[off + 1] == USB_DT_ENDPOINT && d[off] >= 7 && cur &&
++                   (d[off + 2] & 0x0f) && !(d[off + 2] & 0x70) &&
++                   (d[off + 3] & 3) != usb_redir_type_iso) {
++            i = EP2I(d[off + 2]);
++            s->ep[i].type = d[off + 3] & 3;
++            s->ep[i].mps = lduw_le_p(d + off + 4) & 0x7ff;
++            s->ep[i].interval = d[off + 6];
++            s->ep[i].iface = iface;
++        }
++    }
++}
++
++static void export_send_info(USBRedirExport *s)
++{
++    struct usb_redir_interface_info_header ii = { 0 };
++    struct usb_redir_ep_info_header ei = { 0 };
++    const uint8_t *d;
++    int off, len, i;
++
++    if (s->config >= 0) {
++        d = s->configs[s->config];
++        len = s->config_len[s->config];
++        FOR_EACH_DESC(d, len, off) {
++            if (d[off + 1] == USB_DT_INTERFACE && d[off] >= 9 &&
++                d[off + 2] < NUM_IFACES && d[off + 3] == s->alt[d[off + 2]] &&
++                ii.interface_count < NUM_IFACES) {
++                i = ii.interface_count++;
++                ii.interface[i] = d[off + 2];
++                ii.interface_class[i] = d[off + 5];
++                ii.interface_subclass[i] = d[off + 6];
++                ii.interface_protocol[i] = d[off + 7];
++            }
++        }
++    }
++    for (i = 0; i < NUM_EPS; i++) {
++        ei.type[i] = s->ep[i].type;
++        ei.interval[i] = s->ep[i].interval;
++        ei.interface[i] = s->ep[i].iface;
++        ei.max_packet_size[i] = s->ep[i].mps;
++    }
++    usbredirparser_send_interface_info(s->parser, &ii);
++    usbredirparser_send_ep_info(s->parser, &ei);
++}
++
++static void export_send_connect(USBRedirExport *s)
++{
++    USBDevice *dev = usb_export_hc_find(s->hc, s->port);
++    struct usb_redir_device_connect_header c;
++
++    if (!dev) {
++        return;
++    }
++    c.speed = dev->speed;
++    c.device_class = s->dev_desc[4];
++    c.device_subclass = s->dev_desc[5];
++    c.device_protocol = s->dev_desc[6];
++    c.vendor_id = lduw_le_p(s->dev_desc + 8);
++    c.product_id = lduw_le_p(s->dev_desc + 10);
++    c.device_version_bcd = lduw_le_p(s->dev_desc + 12);
++    export_send_info(s);
++    usbredirparser_send_device_connect(s->parser, &c);
++    s->connected = true;
++    trace_usb_redir_export_connect(s->port, c.vendor_id, c.product_id);
++}
++
++/*
++ * The exported device
++ */
++
++static void export_forget_device(USBRedirExport *s)
++{
++    int i;
++
++    usb_export_xfer_cancel(&s->enum_xfer);
++    usb_export_hc_reset_cancel(s->hc, &s->watch);
++    for (i = 0; i < s->nconfigs; i++) {
++        g_free(s->configs[i]);
++        s->configs[i] = NULL;
++    }
++    s->nconfigs = 0;
++    s->config = -1;
++    s->resetting = false;
++    s->dev_state = DEV_ABSENT;
++}
++
++static void export_drop_device(USBRedirExport *s)
++{
++    export_drop_all(s, false);
++    if (s->connected && s->parser) {
++        usbredirparser_send_device_disconnect(s->parser);
++        export_flush(s);
++    }
++    s->connected = false;
++    export_forget_device(s);
++    trace_usb_redir_export_disconnect(s->port);
++}
++
++static void export_enum_control(USBRedirExport *s, ExportEnumStep step,
++                                const uint8_t setup[8], uint32_t len)
++{
++    s->enum_step = step;
++    memcpy(s->enum_xfer.setup, setup, 8);
++    usb_export_xfer_submit(&s->enum_xfer, s->watch.addr, 0, s->enum_buf, len,
++                           RETRY_NS);
++}
++
++static void export_enum_config(USBRedirExport *s)
++{
++    const uint8_t req[8] = { 0x80, 6, s->nconfigs, USB_DT_CONFIG, 0, 0,
++                             CONTROL_MAX & 0xff, CONTROL_MAX >> 8 };
++
++    export_enum_control(s, ENUM_CONFIG, req, CONTROL_MAX);
++}
++
++static void export_enum_fail(USBRedirExport *s);
++
++static void export_enum_reset_done(void *opaque, bool ok)
++{
++    static const uint8_t get_device[8] = { 0x80, 6, 0, USB_DT_DEVICE,
++                                           0, 0, 18, 0 };
++    USBRedirExport *s = opaque;
++
++    if (!ok) {
++        export_enum_fail(s);
++        return;
++    }
++    export_enum_control(s, ENUM_DEVICE, get_device, 18);
++}
++
++static void export_enum_start(USBRedirExport *s)
++{
++    s->generation = s->hc->generation;
++    s->dev_state = DEV_ENUMERATING;
++    s->enum_step = ENUM_RESET;
++    trace_usb_redir_export_enumerate(s->port, s->watch.addr);
++    usb_export_hc_reset(s->hc, &s->watch, true, export_enum_reset_done);
++}
++
++static void export_enum_fail(USBRedirExport *s)
++{
++    trace_usb_redir_export_enum_failed(s->port, s->enum_step);
++    export_drop_device(s);
++    s->dev_state = DEV_FAILED;
++}
++
++static void export_reset_done(void *opaque, bool ok)
++{
++    USBRedirExport *s = opaque;
++    ExportReq *r = QTAILQ_FIRST(&s->ep[0].queue);
++
++    assert(r && r->kind == REQ_RESET);
++    export_dequeue(s, r);
++    export_req_free(r);
++    if (!ok) {
++        export_enum_fail(s);
++        return;
++    }
++    s->resetting = false;
++    s->config = -1;
++    memset(s->alt, 0, sizeof(s->alt));
++    /* Data sent during the reset was for endpoints that are gone now */
++    export_drop_data(s, -1);
++    export_build_eps(s);
++    export_pump(s, 0);
++}
++
++static void export_enum_done(USBExportXfer *x)
++{
++    USBRedirExport *s = container_of(x, USBRedirExport, enum_xfer);
++    uint8_t *d = s->enum_buf;
++    int len = x->packet.actual_length;
++    bool ok = x->packet.status == USB_RET_SUCCESS;
++
++    switch (s->enum_step) {
++    case ENUM_RESET:
++        g_assert_not_reached();
++    case ENUM_DEVICE:
++        /* Behind a hub only the hub would be exported */
++        if (!ok || len != 18 || d[0] != 18 || d[1] != USB_DT_DEVICE ||
++            !d[17] || d[4] == USB_CLASS_HUB) {
++            break;
++        }
++        memcpy(s->dev_desc, d, 18);
++        export_enum_config(s);
++        return;
++    case ENUM_CONFIG:
++        if (!ok || len < 9 || d[0] < 9 || d[1] != USB_DT_CONFIG) {
++            break;
++        }
++        len = MIN(len, lduw_le_p(d + 2));
++        if (len < 9) {
++            break;
++        }
++        s->configs[s->nconfigs] = g_memdup2(d, len);
++        s->config_len[s->nconfigs++] = len;
++        if (s->nconfigs < MIN(s->dev_desc[17], CONFIGS_MAX)) {
++            export_enum_config(s);
++            return;
++        }
++        s->dev_state = DEV_READY;
++        s->config = -1;
++        memset(s->alt, 0, sizeof(s->alt));
++        export_build_eps(s);
++        if (s->peer_ready) {
++            export_send_connect(s);
++            export_flush(s);
++        }
++        export_process(s);
++        return;
++    }
++    export_enum_fail(s);
++}
++
++static void export_kick(USBRedirExport *s)
++{
++    USBDevice *dev = usb_export_hc_find(s->hc, s->port);
++
++    if (s->dev_state != DEV_ABSENT &&
++        (!dev || s->generation != s->hc->generation)) {
++        export_drop_device(s);
++    }
++    if (s->dev_state == DEV_ABSENT && dev && s->peer_ready) {
++        export_enum_start(s);
++    }
++}
++
++static void export_kick_bh(void *opaque)
++{
++    export_kick(opaque);
++}
++
++static void export_watch_changed(void *opaque)
++{
++    export_kick(opaque);
++}
++
++/*
++ * Running requests
++ */
++
++static int64_t export_int_retry_ns(USBRedirExport *s, ExportEp *e)
++{
++    USBDevice *dev = usb_export_hc_find(s->hc, s->port);
++    int64_t ns;
++
++    if (dev && dev->speed == USB_SPEED_HIGH) {
++        ns = (125 * SCALE_US) << (MIN(MAX(e->interval, 1), 16) - 1);
++    } else {
++        ns = MAX(e->interval, 1) * SCALE_MS;
++    }
++    return MIN(ns, 32 * SCALE_MS);
++}
++
++static int export_find_config(USBRedirExport *s, uint8_t value)
++{
++    int i;
++
++    for (i = 0; i < s->nconfigs; i++) {
++        if (s->configs[i][5] == value) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++static uint8_t export_config_value(USBRedirExport *s)
++{
++    return s->config < 0 ? 0 : s->configs[s->config][5];
++}
++
++static void export_control(ExportReq *r, uint8_t type, uint8_t req,
++                           uint16_t value, uint16_t index)
++{
++    uint8_t *setup = r->xfer.setup;
++
++    export_req_buf(r);
++    setup[0] = type;
++    setup[1] = req;
++    stw_le_p(setup + 2, value);
++    stw_le_p(setup + 4, index);
++    stw_le_p(setup + 6, r->len);
++    usb_export_xfer_submit(&r->xfer, r->s->watch.addr, 0, r->buf, r->len,
++                           RETRY_NS);
++}
++
++/* Starts @r; returns false if it finished at once and is gone. */
++static bool export_start(USBRedirExport *s, ExportReq *r)
++{
++    struct usb_redir_configuration_status_header cs;
++    struct usb_redir_alt_setting_status_header as;
++    ExportEp *e = &s->ep[r->epi];
++
++    r->started = true;
++    switch (r->kind) {
++    case REQ_CONTROL:
++        export_control(r, r->h.control.requesttype, r->h.control.request,
++                       r->h.control.value, r->h.control.index);
++        return true;
++    case REQ_BULK:
++    case REQ_INT_OUT:
++        export_req_buf(r);
++        usb_export_xfer_submit(&r->xfer, s->watch.addr, I2EP(r->epi), r->buf,
++                               r->len, r->kind == REQ_BULK ? RETRY_NS :
++                               export_int_retry_ns(s, e));
++        return true;
++    case REQ_SET_CONFIG:
++        r->config_index = r->h.config ? export_find_config(s, r->h.config) : -1;
++        if (r->h.config && r->config_index < 0) {
++            break;
++        }
++        export_drop_data(s, -1);
++        export_control(r, 0x00, 9, r->h.config, 0);
++        return true;
++    case REQ_SET_ALT:
++        if (!export_has_alt(s, r->h.alt.interface, r->h.alt.alt)) {
++            break;
++        }
++        export_drop_data(s, r->h.alt.interface);
++        export_control(r, 0x01, 11, r->h.alt.alt, r->h.alt.interface);
++        return true;
++    case REQ_RESET:
++        s->resetting = true;
++        export_drop_data(s, -1);
++        usb_export_hc_reset(s->hc, &s->watch, true, export_reset_done);
++        return true;
++    case REQ_GET_CONFIG:
++        cs.status = usb_redir_success;
++        cs.configuration = export_config_value(s);
++        usbredirparser_send_configuration_status(s->parser, r->id, &cs);
++        goto finished;
++    case REQ_GET_ALT:
++        as.interface = r->h.alt.interface;
++        as.alt = r->h.alt.interface < NUM_IFACES ?
++                 s->alt[r->h.alt.interface] : 0;
++        as.status = export_has_alt(s, as.interface, as.alt) ?
++                    usb_redir_success : usb_redir_inval;
++        usbredirparser_send_alt_setting_status(s->parser, r->id, &as);
++        goto finished;
++    case REQ_INT_IN:
++        g_assert_not_reached();
++    }
++
++    /* A configuration or setting the device does not have */
++    if (r->kind == REQ_SET_CONFIG) {
++        cs.status = usb_redir_inval;
++        cs.configuration = export_config_value(s);
++        usbredirparser_send_configuration_status(s->parser, r->id, &cs);
++    } else {
++        as.status = usb_redir_inval;
++        as.interface = r->h.alt.interface;
++        as.alt = 0;
++        usbredirparser_send_alt_setting_status(s->parser, r->id, &as);
++    }
++finished:
++    export_dequeue(s, r);
++    export_req_free(r);
++    return false;
++}
++
++static void export_pump(USBRedirExport *s, int epi)
++{
++    ExportReq *r;
++
++    while (s->dev_state == DEV_READY && !s->resetting &&
++           (r = QTAILQ_FIRST(&s->ep[epi].queue)) && !r->started) {
++        if (export_start(s, r)) {
++            break;
++        }
++    }
++    export_flush(s);
++}
++
++static void export_config_done(USBRedirExport *s, ExportReq *r, int status)
++{
++    struct usb_redir_configuration_status_header cs;
++    struct usb_redir_alt_setting_status_header as;
++
++    if (r->kind == REQ_SET_CONFIG) {
++        if (status == USB_RET_SUCCESS) {
++            s->config = r->config_index;
++            memset(s->alt, 0, sizeof(s->alt));
++            export_build_eps(s);
++            export_send_info(s);
++        }
++        cs.status = export_status(status);
++        cs.configuration = export_config_value(s);
++        usbredirparser_send_configuration_status(s->parser, r->id, &cs);
++        return;
++    }
++    if (status == USB_RET_SUCCESS) {
++        s->alt[r->h.alt.interface] = r->h.alt.alt;
++        export_build_eps(s);
++        export_send_info(s);
++    }
++    as.status = export_status(status);
++    as.interface = r->h.alt.interface;
++    as.alt = s->alt[r->h.alt.interface];
++    usbredirparser_send_alt_setting_status(s->parser, r->id, &as);
++}
++
++static void export_req_done(USBExportXfer *x)
++{
++    ExportReq *r = container_of(x, ExportReq, xfer);
++    USBRedirExport *s = r->s;
++    int status = x->packet.status;
++    uint8_t st = export_status(status);
++    uint32_t got = MIN(x->packet.actual_length, r->len);
++    bool in = I2EP(r->epi) & USB_DIR_IN;
++    int epi = r->epi;
++
++    switch (r->kind) {
++    case REQ_CONTROL:
++        in = r->h.control.requesttype & USB_DIR_IN;
++        export_reply_control(s, r->id, &r->h.control, st,
++                             in && got ? r->buf : NULL, got);
++        break;
++    case REQ_BULK:
++        export_reply_bulk(s, r->id, &r->h.bulk, st, in && got ? r->buf : NULL,
++                          got);
++        break;
++    case REQ_INT_OUT:
++        export_reply_interrupt(s, r->id, &r->h.interrupt, st, NULL, got);
++        break;
++    case REQ_INT_IN:
++        r->h.interrupt.endpoint = I2EP(epi);
++        export_reply_interrupt(s, 0, &r->h.interrupt, st,
++                               got ? r->buf : NULL, got);
++        if (status == USB_RET_SUCCESS) {
++            export_int_in_submit(s, &s->ep[epi]);
++        } else {
++            s->ep[epi].int_in = NULL;
++            export_req_free(r);
++        }
++        export_flush(s);
++        return;
++    case REQ_SET_CONFIG:
++    case REQ_SET_ALT:
++        export_config_done(s, r, status);
++        break;
++    case REQ_RESET:
++    case REQ_GET_CONFIG:
++    case REQ_GET_ALT:
++        g_assert_not_reached();
++    }
++    export_dequeue(s, r);
++    export_req_free(r);
++    export_pump(s, epi);
++    export_process(s);
++}
++
++static void export_int_in_submit(USBRedirExport *s, ExportEp *e)
++{
++    ExportReq *r = e->int_in;
++
++    e->int_in_waiting = false;
++    if (usbredirparser_get_bufferered_output_size(s->parser) >= BACKLOG_MAX) {
++        e->int_in_waiting = true;
++        return;
++    }
++    if (s->dev_state == DEV_READY && !s->resetting) {
++        usb_export_xfer_submit(&r->xfer, s->watch.addr, I2EP(r->epi),
++                               r->buf, r->len, export_int_retry_ns(s, e));
++    }
++}
++
++/*
++ * Requests from the peer
++ */
++
++static bool export_accepting(USBRedirExport *s)
++{
++    return s->dev_state == DEV_READY && s->connected;
++}
++
++static bool export_ep_valid(ExportEp *e, uint8_t ep, uint8_t type)
++{
++    return (ep & 0x0f) && !(ep & 0x70) && e->type == type;
++}
++
++static void export_hello(void *priv, struct usb_redir_hello_header *h)
++{
++    USBRedirExport *s = priv;
++
++    s->peer_ready = true;
++    trace_usb_redir_export_hello(s->port);
++    export_kick(s);
++}
++
++static void export_reset(void *priv)
++{
++    USBRedirExport *s = priv;
++
++    if (export_accepting(s)) {
++        export_enqueue(s, export_req_new(s, REQ_RESET, 0, 0, 0));
++    }
++}
++
++static void export_set_configuration(void *priv, uint64_t id,
++    struct usb_redir_set_configuration_header *h)
++{
++    USBRedirExport *s = priv;
++    struct usb_redir_configuration_status_header cs = {
++        .status = usb_redir_ioerror,
++    };
++    ExportReq *r;
++
++    if (!export_accepting(s)) {
++        usbredirparser_send_configuration_status(s->parser, id, &cs);
++        return;
++    }
++    r = export_req_new(s, REQ_SET_CONFIG, 0, id, 0);
++    r->h.config = h->configuration;
++    export_enqueue(s, r);
++}
++
++static void export_get_configuration(void *priv, uint64_t id)
++{
++    USBRedirExport *s = priv;
++    struct usb_redir_configuration_status_header cs = {
++        .status = usb_redir_ioerror,
++    };
++
++    if (!export_accepting(s)) {
++        usbredirparser_send_configuration_status(s->parser, id, &cs);
++        return;
++    }
++    export_enqueue(s, export_req_new(s, REQ_GET_CONFIG, 0, id, 0));
++}
++
++static void export_alt_request(USBRedirExport *s, ExportReqKind kind,
++                               uint64_t id, uint8_t iface, uint8_t alt)
++{
++    struct usb_redir_alt_setting_status_header as = {
++        .status = usb_redir_ioerror,
++        .interface = iface,
++    };
++    ExportReq *r;
++
++    if (!export_accepting(s)) {
++        usbredirparser_send_alt_setting_status(s->parser, id, &as);
++        return;
++    }
++    r = export_req_new(s, kind, 0, id, 0);
++    r->h.alt.interface = iface;
++    r->h.alt.alt = alt;
++    export_enqueue(s, r);
++}
++
++static void export_set_alt_setting(void *priv, uint64_t id,
++    struct usb_redir_set_alt_setting_header *h)
++{
++    export_alt_request(priv, REQ_SET_ALT, id, h->interface, h->alt);
++}
++
++static void export_get_alt_setting(void *priv, uint64_t id,
++    struct usb_redir_get_alt_setting_header *h)
++{
++    export_alt_request(priv, REQ_GET_ALT, id, h->interface, 0);
++}
++
++static void export_start_iso_stream(void *priv, uint64_t id,
++    struct usb_redir_start_iso_stream_header *h)
++{
++    USBRedirExport *s = priv;
++    struct usb_redir_iso_stream_status_header st = {
++        .status = usb_redir_inval,
++        .endpoint = h->endpoint,
++    };
++
++    usbredirparser_send_iso_stream_status(s->parser, id, &st);
++}
++
++static void export_stop_iso_stream(void *priv, uint64_t id,
++    struct usb_redir_stop_iso_stream_header *h)
++{
++    USBRedirExport *s = priv;
++    struct usb_redir_iso_stream_status_header st = {
++        .status = usb_redir_inval,
++        .endpoint = h->endpoint,
++    };
++
++    usbredirparser_send_iso_stream_status(s->parser, id, &st);
++}
++
++static void export_start_interrupt_receiving(void *priv, uint64_t id,
++    struct usb_redir_start_interrupt_receiving_header *h)
++{
++    USBRedirExport *s = priv;
++    ExportEp *e = &s->ep[EP2I(h->endpoint)];
++    struct usb_redir_interrupt_receiving_status_header st = {
++        .status = usb_redir_success,
++        .endpoint = h->endpoint,
++    };
++
++    if (!export_accepting(s)) {
++        st.status = usb_redir_ioerror;
++    } else if (!export_ep_valid(e, h->endpoint, usb_redir_type_interrupt)) {
++        st.status = usb_redir_inval;
++    } else if (!e->int_in) {
++        e->int_in = export_req_new(s, REQ_INT_IN, EP2I(h->endpoint), 0,
++                                   MAX(e->mps, 1));
++        export_req_buf(e->int_in);
++        export_int_in_submit(s, e);
++    }
++    usbredirparser_send_interrupt_receiving_status(s->parser, id, &st);
++}
++
++static void export_stop_interrupt_receiving(void *priv, uint64_t id,
++    struct usb_redir_stop_interrupt_receiving_header *h)
++{
++    USBRedirExport *s = priv;
++    ExportEp *e = &s->ep[EP2I(h->endpoint)];
++    struct usb_redir_interrupt_receiving_status_header st = {
++        .status = usb_redir_success,
++        .endpoint = h->endpoint,
++    };
++
++    if (e->int_in) {
++        export_req_free(e->int_in);
++        e->int_in = NULL;
++        e->int_in_waiting = false;
++    }
++    usbredirparser_send_interrupt_receiving_status(s->parser, id, &st);
++}
++
++static void export_alloc_bulk_streams(void *priv, uint64_t id,
++    struct usb_redir_alloc_bulk_streams_header *h)
++{
++    USBRedirExport *s = priv;
++    struct usb_redir_bulk_streams_status_header st = {
++        .endpoints = h->endpoints,
++        .status = usb_redir_inval,
++    };
++
++    usbredirparser_send_bulk_streams_status(s->parser, id, &st);
++}
++
++static void export_free_bulk_streams(void *priv, uint64_t id,
++    struct usb_redir_free_bulk_streams_header *h)
++{
++    USBRedirExport *s = priv;
++    struct usb_redir_bulk_streams_status_header st = {
++        .endpoints = h->endpoints,
++        .status = usb_redir_inval,
++    };
++
++    usbredirparser_send_bulk_streams_status(s->parser, id, &st);
++}
++
++static void export_cancel_data_packet(void *priv, uint64_t id)
++{
++    USBRedirExport *s = priv;
++    ExportReq *r;
++    int i;
++
++    for (i = 0; i < NUM_EPS; i++) {
++        QTAILQ_FOREACH(r, &s->ep[i].queue, next) {
++            if (r->id == id && export_is_data(r)) {
++                export_reply_error(s, r, usb_redir_cancelled);
++                export_dequeue(s, r);
++                export_req_free(r);
++                export_pump(s, i);
++                return;
++            }
++        }
++    }
++}
++
++static void export_noop(void *priv)
++{
++}
++
++static void export_start_bulk_receiving(void *priv, uint64_t id,
++    struct usb_redir_start_bulk_receiving_header *h)
++{
++    USBRedirExport *s = priv;
++    struct usb_redir_bulk_receiving_status_header st = {
++        .stream_id = h->stream_id,
++        .endpoint = h->endpoint,
++        .status = usb_redir_inval,
++    };
++
++    usbredirparser_send_bulk_receiving_status(s->parser, id, &st);
++}
++
++static void export_stop_bulk_receiving(void *priv, uint64_t id,
++    struct usb_redir_stop_bulk_receiving_header *h)
++{
++    USBRedirExport *s = priv;
++    struct usb_redir_bulk_receiving_status_header st = {
++        .stream_id = h->stream_id,
++        .endpoint = h->endpoint,
++        .status = usb_redir_inval,
++    };
++
++    usbredirparser_send_bulk_receiving_status(s->parser, id, &st);
++}
++
++/* Standard requests the peer must send as their own packet types */
++static bool export_control_reserved(struct usb_redir_control_packet_header *h)
++{
++    return (h->requesttype == 0x00 && (h->request == 5 || h->request == 9)) ||
++           (h->requesttype == 0x01 && h->request == 11);
++}
++
++static void export_control_packet(void *priv, uint64_t id,
++    struct usb_redir_control_packet_header *h, uint8_t *data, int data_len)
++{
++    USBRedirExport *s = priv;
++    bool in = h->requesttype & USB_DIR_IN;
++    uint8_t st = usb_redir_success;
++    ExportReq *r;
++
++    if (!export_accepting(s)) {
++        st = usb_redir_ioerror;
++    } else if (h->endpoint != (in ? USB_DIR_IN : 0) ||
++               data_len != (in ? 0 : h->length)) {
++        st = usb_redir_inval;
++    } else if (h->length > CONTROL_MAX || export_control_reserved(h) ||
++               !(h->requesttype | h->request | h->value | h->index |
++                 h->length)) {
++        st = usb_redir_stall;
++    }
++    if (st != usb_redir_success) {
++        export_reply_control(s, id, h, st, NULL, 0);
++    } else {
++        r = export_req_new(s, REQ_CONTROL, 0, id, h->length);
++        r->h.control = *h;
++        if (!in && data_len) {
++            export_req_buf(r);
++            memcpy(r->buf, data, data_len);
++        }
++        export_enqueue(s, r);
++    }
++    usbredirparser_free_packet_data(s->parser, data);
++}
++
++static void export_bulk_packet(void *priv, uint64_t id,
++    struct usb_redir_bulk_packet_header *h, uint8_t *data, int data_len)
++{
++    USBRedirExport *s = priv;
++    uint32_t len = (h->length_high << 16) | h->length;
++    ExportEp *e = &s->ep[EP2I(h->endpoint)];
++    uint8_t st = usb_redir_success;
++    ExportReq *r;
++
++    if (!export_accepting(s)) {
++        st = usb_redir_ioerror;
++    } else if (!export_ep_valid(e, h->endpoint, usb_redir_type_bulk) ||
++               h->stream_id) {
++        st = usb_redir_inval;
++    } else if (len > TRANSFER_MAX) {
++        st = usb_redir_ioerror;
++    }
++    if (st != usb_redir_success) {
++        export_reply_bulk(s, id, h, st, NULL, 0);
++    } else {
++        r = export_req_new(s, REQ_BULK, EP2I(h->endpoint), id, len);
++        r->h.bulk = *h;
++        if (data_len) {
++            export_req_buf(r);
++            memcpy(r->buf, data, data_len);
++        }
++        export_enqueue(s, r);
++    }
++    usbredirparser_free_packet_data(s->parser, data);
++}
++
++static void export_iso_packet(void *priv, uint64_t id,
++    struct usb_redir_iso_packet_header *h, uint8_t *data, int data_len)
++{
++    USBRedirExport *s = priv;
++
++    usbredirparser_free_packet_data(s->parser, data);
++}
++
++static void export_interrupt_packet(void *priv, uint64_t id,
++    struct usb_redir_interrupt_packet_header *h, uint8_t *data, int data_len)
++{
++    USBRedirExport *s = priv;
++    ExportEp *e = &s->ep[EP2I(h->endpoint)];
++    uint8_t st = usb_redir_success;
++    ExportReq *r;
++
++    if (!export_accepting(s)) {
++        st = usb_redir_ioerror;
++    } else if (!export_ep_valid(e, h->endpoint, usb_redir_type_interrupt)) {
++        st = usb_redir_inval;
++    }
++    if (st != usb_redir_success) {
++        export_reply_interrupt(s, id, h, st, NULL, 0);
++    } else {
++        r = export_req_new(s, REQ_INT_OUT, EP2I(h->endpoint), id, data_len);
++        r->h.interrupt = *h;
++        export_req_buf(r);
++        memcpy(r->buf, data, data_len);
++        export_enqueue(s, r);
++    }
++    usbredirparser_free_packet_data(s->parser, data);
++}
++
++/*
++ * The parser and the chardev
++ */
++
++static void export_log(void *priv, int level, const char *msg)
++{
++    USBRedirExport *s = priv;
++
++    /* The message may quote the peer; only its level is reported */
++    trace_usb_redir_export_parser_log(s->port, level);
++}
++
++/*
++ * Hands the parser stashed input, never past a packet boundary while
++ * over budget, and refuses a packet longer than PACKET_MAX before the
++ * parser allocates it.
++ */
++static int export_read(void *priv, uint8_t *data, int count)
++{
++    USBRedirExport *s = priv;
++    uint32_t n, avail;
++
++    if (s->hdr_got == 0 && s->frame_left == 0) {
++        if (export_over_budget(s)) {
++            return 0;
++        }
++        s->hdr_len = 12;
++        if (usbredirparser_have_peer_caps(s->parser) &&
++            usbredirparser_peer_has_cap(s->parser, usb_redir_cap_64bits_ids) &&
++            usbredirparser_have_cap(s->parser, usb_redir_cap_64bits_ids)) {
++            s->hdr_len = 16;
++        }
++    }
++    avail = s->stash_len - s->stash_pos;
++    if (s->hdr_got < s->hdr_len) {
++        n = MIN(MIN(count, avail), s->hdr_len - s->hdr_got);
++        memcpy(s->hdr + s->hdr_got, s->stash + s->stash_pos, n);
++        if (s->hdr_got + n == s->hdr_len) {
++            s->frame_left = ldl_le_p(s->hdr + 4);
++            if (s->frame_left > PACKET_MAX) {
++                s->bad_peer = true;
++                return -1;
++            }
++            s->hdr_got = s->frame_left ? s->hdr_len : 0;
++        } else {
++            s->hdr_got += n;
++        }
++    } else {
++        n = MIN(MIN(count, avail), s->frame_left);
++        s->frame_left -= n;
++        if (!s->frame_left) {
++            s->hdr_got = 0;
++        }
++    }
++    memcpy(data, s->stash + s->stash_pos, n);
++    s->stash_pos += n;
++    return n;
++}
++
++static gboolean export_write_unblocked(void *do_not_use, GIOCondition cond,
++                                       void *opaque)
++{
++    USBRedirExport *s = opaque;
++    int i;
++
++    s->chr_watch = 0;
++    export_flush(s);
++    for (i = 0; s->parser && i < NUM_EPS; i++) {
++        if (s->ep[i].int_in_waiting) {
++            export_int_in_submit(s, &s->ep[i]);
++        }
++    }
++    export_process(s);
++    return G_SOURCE_REMOVE;
++}
++
++static int export_write(void *priv, uint8_t *data, int count)
++{
++    USBRedirExport *s = priv;
++    int r;
++
++    if (!qemu_chr_fe_backend_open(&s->cs) || s->in_write) {
++        return 0;
++    }
++    s->in_write = true;
++    r = qemu_chr_fe_write(&s->cs, data, count);
++    if (r < count && !s->chr_watch) {
++        s->chr_watch = qemu_chr_fe_add_watch(&s->cs, G_IO_OUT | G_IO_HUP,
++                                             export_write_unblocked, s);
++    }
++    s->in_write = false;
++    return MAX(r, 0);
++}
++
++static void export_process(USBRedirExport *s)
++{
++    int r;
++
++    if (!s->parser || s->stash_pos == s->stash_len) {
++        return;
++    }
++    r = usbredirparser_do_read(s->parser);
++    if (r < 0) {
++        trace_usb_redir_export_protocol_error(s->port);
++        s->bad_peer = true;
++        qemu_bh_schedule(s->close_bh);
++        return;
++    }
++    if (s->stash_pos == s->stash_len) {
++        s->stash_pos = s->stash_len = 0;
++        qemu_chr_fe_accept_input(&s->cs);
++    }
++    export_flush(s);
++}
++
++static int export_can_read(void *opaque)
++{
++    USBRedirExport *s = opaque;
++
++    if (!s->parser || s->bad_peer || s->stash_len) {
++        return 0;
++    }
++    return READ_CHUNK;
++}
++
++static void export_chr_read(void *opaque, const uint8_t *buf, int size)
++{
++    USBRedirExport *s = opaque;
++
++    assert(!s->stash_len && size <= READ_CHUNK);
++    memcpy(s->stash, buf, size);
++    s->stash_len = size;
++    s->stash_pos = 0;
++    export_process(s);
++}
++
++static void export_create_parser(USBRedirExport *s)
++{
++    uint32_t caps[USB_REDIR_CAPS_SIZE] = { 0 };
++    struct usbredirparser *p = usbredirparser_create();
++
++    if (!p) {
++        return;
++    }
++    p->priv = s;
++    p->log_func = export_log;
++    p->read_func = export_read;
++    p->write_func = export_write;
++    p->hello_func = export_hello;
++    p->reset_func = export_reset;
++    p->set_configuration_func = export_set_configuration;
++    p->get_configuration_func = export_get_configuration;
++    p->set_alt_setting_func = export_set_alt_setting;
++    p->get_alt_setting_func = export_get_alt_setting;
++    p->start_iso_stream_func = export_start_iso_stream;
++    p->stop_iso_stream_func = export_stop_iso_stream;
++    p->start_interrupt_receiving_func = export_start_interrupt_receiving;
++    p->stop_interrupt_receiving_func = export_stop_interrupt_receiving;
++    p->alloc_bulk_streams_func = export_alloc_bulk_streams;
++    p->free_bulk_streams_func = export_free_bulk_streams;
++    p->cancel_data_packet_func = export_cancel_data_packet;
++    p->filter_reject_func = export_noop;
++    p->device_disconnect_ack_func = export_noop;
++    p->start_bulk_receiving_func = export_start_bulk_receiving;
++    p->stop_bulk_receiving_func = export_stop_bulk_receiving;
++    p->control_packet_func = export_control_packet;
++    p->bulk_packet_func = export_bulk_packet;
++    p->iso_packet_func = export_iso_packet;
++    p->interrupt_packet_func = export_interrupt_packet;
++
++    usbredirparser_caps_set_cap(caps, usb_redir_cap_connect_device_version);
++    usbredirparser_caps_set_cap(caps, usb_redir_cap_ep_info_max_packet_size);
++    usbredirparser_caps_set_cap(caps, usb_redir_cap_64bits_ids);
++    usbredirparser_caps_set_cap(caps, usb_redir_cap_32bits_bulk_length);
++
++    s->parser = p;
++    s->stash_len = s->stash_pos = 0;
++    s->hdr_got = s->frame_left = 0;
++    s->peer_ready = false;
++    s->bad_peer = false;
++    usbredirparser_init(p, "qemu usb-redir-export " QEMU_VERSION, caps,
++                        USB_REDIR_CAPS_SIZE, usbredirparser_fl_usb_host);
++    export_flush(s);
++}
++
++static void export_close(USBRedirExport *s)
++{
++    if (!s->parser) {
++        return;
++    }
++    export_drop_all(s, false);
++    usbredirparser_destroy(s->parser);
++    s->parser = NULL;
++    s->peer_ready = false;
++    s->connected = false;
++    if (s->chr_watch) {
++        g_source_remove(s->chr_watch);
++        s->chr_watch = 0;
++    }
++    if (s->dev_state != DEV_ABSENT) {
++        /* Like a cable pull: the device loses its configuration */
++        export_forget_device(s);
++        usb_export_hc_reset(s->hc, &s->watch, false, NULL);
++    }
++    trace_usb_redir_export_closed(s->port);
++}
++
++static void export_close_bh(void *opaque)
++{
++    USBRedirExport *s = opaque;
++
++    if (s->bad_peer) {
++        export_close(s);
++        qemu_chr_fe_disconnect(&s->cs);
++        return;
++    }
++    export_close(s);
++}
++
++static void export_chr_event(void *opaque, QEMUChrEvent event)
++{
++    USBRedirExport *s = opaque;
++
++    switch (event) {
++    case CHR_EVENT_OPENED:
++        export_close(s);
++        qemu_bh_cancel(s->close_bh);
++        export_create_parser(s);
++        break;
++    case CHR_EVENT_CLOSED:
++        qemu_bh_schedule(s->close_bh);
++        break;
++    default:
++        break;
++    }
++}
++
++static void usb_redir_export_realize(DeviceState *dev, Error **errp)
++{
++    USBRedirExport *s = USB_REDIR_EXPORT(dev);
++    int i;
++
++    if (!s->hc) {
++        error_setg(errp, "'hc' link is not set");
++        return;
++    }
++    if (!s->port || !*s->port) {
++        error_setg(errp, "'port' is not set");
++        return;
++    }
++    if (!qemu_chr_fe_backend_connected(&s->cs)) {
++        error_setg(errp, "'chardev' is not set");
++        return;
++    }
++    if (strlen(s->port) >= sizeof(s->watch.path)) {
++        error_setg(errp, "'port' is too long");
++        return;
++    }
++    pstrcpy(s->watch.path, sizeof(s->watch.path), s->port);
++    s->watch.changed = export_watch_changed;
++    s->watch.opaque = s;
++    if (!usb_export_hc_watch(s->hc, &s->watch, errp)) {
++        return;
++    }
++    for (i = 0; i < NUM_EPS; i++) {
++        QTAILQ_INIT(&s->ep[i].queue);
++    }
++    s->config = -1;
++    usb_export_xfer_init(&s->enum_xfer, s->hc, export_enum_done);
++    s->kick_bh = qemu_bh_new_guarded(export_kick_bh, s,
++                                     &dev->mem_reentrancy_guard);
++    s->close_bh = qemu_bh_new_guarded(export_close_bh, s,
++                                      &dev->mem_reentrancy_guard);
++    qemu_chr_fe_set_handlers(&s->cs, export_can_read, export_chr_read,
++                             export_chr_event, NULL, s, NULL, true);
++}
++
++static void usb_redir_export_unrealize(DeviceState *dev)
++{
++    USBRedirExport *s = USB_REDIR_EXPORT(dev);
++
++    qemu_chr_fe_deinit(&s->cs, true);
++    export_close(s);
++    export_forget_device(s);
++    usb_export_xfer_cleanup(&s->enum_xfer);
++    usb_export_hc_unwatch(s->hc, &s->watch);
++    qemu_bh_delete(s->kick_bh);
++    qemu_bh_delete(s->close_bh);
++}
++
++static const VMStateDescription vmstate_usb_redir_export = {
++    .name = TYPE_USB_REDIR_EXPORT,
++    .unmigratable = 1,
++};
++
++static const Property usb_redir_export_properties[] = {
++    DEFINE_PROP_LINK("hc", USBRedirExport, hc, TYPE_USB_EXPORT_HC,
++                     USBExportHC *),
++    DEFINE_PROP_STRING("port", USBRedirExport, port),
++    DEFINE_PROP_CHR("chardev", USBRedirExport, cs),
++};
++
++static void usb_redir_export_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "Export a USB device over usbredir";
++    dc->realize = usb_redir_export_realize;
++    dc->unrealize = usb_redir_export_unrealize;
++    dc->vmsd = &vmstate_usb_redir_export;
++    device_class_set_props(dc, usb_redir_export_properties);
++    set_bit(DEVICE_CATEGORY_USB, dc->categories);
++}
++
++static const TypeInfo usb_redir_export_info = {
++    .name          = TYPE_USB_REDIR_EXPORT,
++    .parent        = TYPE_DEVICE,
++    .instance_size = sizeof(USBRedirExport),
++    .class_init    = usb_redir_export_class_init,
++};
++module_obj(TYPE_USB_REDIR_EXPORT);
++
++static void usb_redir_export_register_types(void)
++{
++    type_register_static(&usb_redir_export_info);
++}
++
++type_init(usb_redir_export_register_types)
+diff --git a/hw/usb/trace-events b/hw/usb/trace-events
+index 16074dd..1043efd 100644
+--- a/hw/usb/trace-events
++++ b/hw/usb/trace-events
+@@ -418,3 +418,12 @@ usb_export_reset(const char *path) "port %s"
+ usb_export_attach(const char *path) "port %s"
+ usb_export_detach(const char *path) "port %s"
+ 
++# redirect-export.c
++usb_redir_export_hello(const char *port) "port %s"
++usb_redir_export_enumerate(const char *port, uint8_t addr) "port %s addr %u"
++usb_redir_export_enum_failed(const char *port, int step) "port %s step %d"
++usb_redir_export_connect(const char *port, uint16_t vid, uint16_t pid) "port %s %04x:%04x"
++usb_redir_export_disconnect(const char *port) "port %s"
++usb_redir_export_closed(const char *port) "port %s"
++usb_redir_export_protocol_error(const char *port) "port %s"
++usb_redir_export_parser_log(const char *port, int level) "port %s level %d"
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 933ce2a..a50dc00 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -259,7 +259,8 @@ qtests_arm = \
+    config_all_devices.has_key('CONFIG_USB_NETWORK') ? ['usb-net-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_ASPEED_UDC') ? ['aspeed-udc-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
+-   config_all_devices.has_key('CONFIG_USB_EXPORT') ? ['usb-export-test'] : []) + \
++   config_all_devices.has_key('CONFIG_USB_EXPORT') and
++   usbredir.found() ? ['usb-export-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_NPCM7XX') ? qtests_npcm7xx : []) + \
+   (config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['hexloader-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_TPM_TIS_I2C') ? ['tpm-tis-i2c-test', 'tpm-tis-i2c-swtpm-test'] : []) + \
+diff --git a/tests/qtest/usb-export-test.c b/tests/qtest/usb-export-test.c
+index b61dbfd..aaa894b 100644
+--- a/tests/qtest/usb-export-test.c
++++ b/tests/qtest/usb-export-test.c
+@@ -1,12 +1,97 @@
+ /*
+- * QTest testcase for usb-export-hc
++ * QTest testcase for usb-export-hc and usb-redir-export
++ *
++ * Instance A exports a device over a unix socket.  The other end is
++ * either the test itself, speaking usbredir by hand, or instance B, a
++ * stock usb-redir device on EHCI1 that the test drives as the host.
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ 
+ #include "qemu/osdep.h"
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include "qemu/bswap.h"
+ #include "qobject/qdict.h"
+ #include "libqtest.h"
++#include "libqos/ehci-mini.h"
++
++/* usbredir 0.7 packet types and capabilities */
++enum {
++    T_HELLO = 0, T_CONNECT = 1, T_DISCONNECT = 2, T_RESET = 3,
++    T_IFACE_INFO = 4, T_EP_INFO = 5, T_SET_CONFIG = 6, T_CONFIG_STATUS = 8,
++    T_SET_ALT = 9, T_ALT_STATUS = 11, T_START_INT = 15, T_INT_STATUS = 17,
++    T_CANCEL = 21, T_CONTROL = 100, T_BULK = 101, T_INTERRUPT = 103,
++};
++#define CAP_CONNECT_VERSION     (1 << 1)
++#define CAP_EP_INFO_MPS         (1 << 4)
++#define CAP_BULK_LEN32          (1 << 6)
++#define ST_SUCCESS              0
++#define ST_CANCELLED            1
++#define ST_INVAL                2
++#define ST_IOERROR              3
++#define ST_STALL                4
++#define HDR_LEN                 12
++#define EP_INFO_LEN             160
++#define EP_TYPE_INVALID         255
++#define EP_TYPE_BULK            2
++#define EP_TYPE_INT             3
++#define EP2I(ep)                ((((ep) & 0x80) >> 3) | ((ep) & 0x0f))
++
++#define NET_VID                 0x0525
++#define NET_PID                 0xa4a2
++#define FRAME_LEN               300
++#define TRANSFER_MAX            (1024 * 1024)
++#define WAIT_US                 (10 * G_USEC_PER_SEC)
++#define QUIET_US                (G_USEC_PER_SEC / 2)
++
++#define UDC                     0x1E6A2000
++#define UDC_FUNC_CTRL           (UDC + 0x00)
++#define UDC_ISR                 (UDC + 0x0c)
++#define UDC_EP0_CTRL            (UDC + 0x30)
++#define UDC_EP0_DATA_BUFF       (UDC + 0x34)
++#define UDC_SETUP0              (UDC + 0x80)
++#define UDC_SETUP1              (UDC + 0x84)
++#define ISR_SETUP               (1 << 0)
++#define ISR_BUS_RESET           (1 << 6)
++#define EP0_TX_RDY              (1 << 1)
++#define EP0_RX_RDY              (1 << 2)
++#define EP0_TX_LEN(n)           ((n) << 8)
++#define GADGET_BUF              0x80020000
++
++#define EHCI1                   0x1E6A1000
++#define EHCI_MEM                0x80010000
++
++typedef struct Pkt {
++    uint32_t type;
++    uint32_t len;
++    uint32_t id;
++    uint8_t data[TRANSFER_MAX + 64];
++} Pkt;
++
++typedef struct Ctx {
++    QTestState *a;
++    QTestState *b;
++    char *dir;
++    char *sock;
++    int net[2];
++    int peer;
++    EhciMini ehci;
++    /* A's gadget driver, when A exports the UDC gadget */
++    bool gadget;
++    const uint8_t *dev_desc;
++    const uint8_t *cfg_desc;
++    int cfg_len;
++    uint8_t last_setup[8];
++    int setups;
++} Ctx;
++
++static Pkt pkt;
++
++/*
++ * The host controller alone
++ */
+ 
+ static void test_hc_attach(void)
+ {
+@@ -43,19 +128,882 @@ static void test_hc_not_on_machine(void)
+     qtest_quit(qts);
+ }
+ 
++/*
++ * Instance A
++ */
++
++static void start_a(Ctx *c, const char *dev)
++{
++    c->dir = g_dir_make_tmp("usbexp-XXXXXX", NULL);
++    c->sock = g_strdup_printf("%s/x.sock", c->dir);
++    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, c->net), ==, 0);
++    c->a = qtest_initf("-machine ast2600-evb -netdev socket,fd=%d,id=n0 "
++                       "-device usb-export-hc,id=ux %s "
++                       "-chardev socket,id=x,path=%s,server=on,wait=off "
++                       "-device usb-redir-export,hc=ux,port=1,chardev=x",
++                       c->net[1], dev, c->sock);
++    close(c->net[1]);
++    c->peer = -1;
++}
++
++static void stop(Ctx *c)
++{
++    if (c->peer >= 0) {
++        close(c->peer);
++    }
++    if (c->b) {
++        qtest_quit(c->b);
++    }
++    qtest_quit(c->a);
++    close(c->net[0]);
++    unlink(c->sock);
++    g_rmdir(c->dir);
++    g_free(c->sock);
++    g_free(c->dir);
++}
++
++/* Answers A's gadget EP0 requests from the descriptors in @c. */
++static void gadget_poll(Ctx *c)
++{
++    const uint8_t *reply = NULL;
++    uint32_t s0, s1;
++    int len = 0, off, n;
++
++    if (!c->gadget || !(qtest_readl(c->a, UDC_ISR) & ISR_SETUP)) {
++        return;
++    }
++    qtest_writel(c->a, UDC_ISR, ISR_SETUP);
++    s0 = qtest_readl(c->a, UDC_SETUP0);
++    s1 = qtest_readl(c->a, UDC_SETUP1);
++    memcpy(c->last_setup, &s0, 4);
++    memcpy(c->last_setup + 4, &s1, 4);
++    c->setups++;
++    if (c->last_setup[0] == 0x00 && c->last_setup[1] == 5) {
++        return;
++    }
++    if (c->last_setup[0] == 0x80 && c->last_setup[1] == 6) {
++        if (c->last_setup[3] == 1) {
++            reply = c->dev_desc;
++            len = 18;
++        } else if (c->last_setup[3] == 2) {
++            reply = c->cfg_desc;
++            len = c->cfg_len;
++        }
++        len = MIN(len, c->last_setup[6] | c->last_setup[7] << 8);
++    }
++    qtest_writel(c->a, UDC_EP0_DATA_BUFF, GADGET_BUF);
++    for (off = 0; off < len; off += 64) {
++        n = MIN(64, len - off);
++        qtest_memwrite(c->a, GADGET_BUF, reply + off, n);
++        qtest_writel(c->a, UDC_EP0_CTRL, EP0_TX_LEN(n) | EP0_TX_RDY);
++    }
++    if (!reply) {
++        qtest_writel(c->a, UDC_EP0_CTRL, EP0_TX_RDY);
++    } else {
++        /* the status stage, as the driver arms it after the last packet */
++        qtest_writel(c->a, UDC_EP0_CTRL, EP0_RX_RDY);
++    }
++}
++
++/* One polling round: time for A's retries, and A's gadget driver. */
++static void pump_a(Ctx *c)
++{
++    qtest_clock_step(c->a, 1000 * 1000);
++    gadget_poll(c);
++}
++
++static void pump_b(void *opaque)
++{
++    pump_a(opaque);
++}
++
++/*
++ * The test as the usbredir peer
++ */
++
++static void peer_connect(Ctx *c)
++{
++    struct sockaddr_un sa = { .sun_family = AF_UNIX };
++
++    c->peer = socket(AF_UNIX, SOCK_STREAM, 0);
++    g_assert_cmpint(c->peer, >=, 0);
++    g_strlcpy(sa.sun_path, c->sock, sizeof(sa.sun_path));
++    g_assert_cmpint(connect(c->peer, (struct sockaddr *)&sa, sizeof(sa)),
++                    ==, 0);
++}
++
++/* While set, packets collect here and go out in one write */
++static GByteArray *corked;
++
++static void peer_write(Ctx *c, const void *buf, size_t len)
++{
++    if (corked) {
++        g_byte_array_append(corked, buf, len);
++        return;
++    }
++    g_assert_cmpint(send(c->peer, buf, len, MSG_NOSIGNAL), ==, len);
++}
++
++static void peer_cork(void)
++{
++    corked = g_byte_array_new();
++}
++
++static void peer_uncork(Ctx *c)
++{
++    GByteArray *b = corked;
++
++    corked = NULL;
++    peer_write(c, b->data, b->len);
++    g_byte_array_free(b, true);
++}
++
++static void peer_send(Ctx *c, uint32_t type, uint32_t id, const void *h,
++                      uint32_t hlen, const void *data, uint32_t dlen)
++{
++    uint8_t hdr[HDR_LEN];
++
++    stl_le_p(hdr, type);
++    stl_le_p(hdr + 4, hlen + dlen);
++    stl_le_p(hdr + 8, id);
++    peer_write(c, hdr, sizeof(hdr));
++    if (hlen) {
++        peer_write(c, h, hlen);
++    }
++    if (dlen) {
++        peer_write(c, data, dlen);
++    }
++}
++
++/* Reads exactly @len bytes, pumping A meanwhile; false on EOF or timeout */
++static bool peer_read(Ctx *c, uint8_t *buf, size_t len, int64_t timeout)
++{
++    int64_t deadline = g_get_monotonic_time() + timeout;
++    struct pollfd pfd = { .fd = c->peer, .events = POLLIN };
++    size_t got = 0;
++    ssize_t n;
++
++    while (got < len) {
++        if (poll(&pfd, 1, 1) == 1) {
++            n = recv(c->peer, buf + got, len - got, 0);
++            if (n <= 0) {
++                return false;
++            }
++            got += n;
++            continue;
++        }
++        if (g_get_monotonic_time() > deadline) {
++            return false;
++        }
++        pump_a(c);
++    }
++    return true;
++}
++
++static bool peer_recv(Ctx *c, int64_t timeout)
++{
++    uint8_t hdr[HDR_LEN];
++
++    if (!peer_read(c, hdr, sizeof(hdr), timeout)) {
++        return false;
++    }
++    pkt.type = ldl_le_p(hdr);
++    pkt.len = ldl_le_p(hdr + 4);
++    pkt.id = ldl_le_p(hdr + 8);
++    g_assert_cmpint(pkt.len, <=, sizeof(pkt.data));
++    return peer_read(c, pkt.data, pkt.len, timeout);
++}
++
++static void peer_expect(Ctx *c, uint32_t type)
++{
++    g_assert_true(peer_recv(c, WAIT_US));
++    g_assert_cmpint(pkt.type, ==, type);
++}
++
++/* Asserts the connection is closed by A. */
++static void peer_expect_eof(Ctx *c)
++{
++    uint8_t b;
++
++    while (peer_read(c, &b, 1, WAIT_US)) {
++        continue;
++    }
++    g_assert_cmpint(recv(c->peer, &b, 1, MSG_DONTWAIT), ==, 0);
++}
++
++static void peer_hello(Ctx *c)
++{
++    uint8_t h[68] = "usb-export-test";
++
++    stl_le_p(h + 64, CAP_CONNECT_VERSION | CAP_EP_INFO_MPS | CAP_BULK_LEN32);
++    peer_send(c, T_HELLO, 0, h, sizeof(h), NULL, 0);
++    peer_expect(c, T_HELLO);
++}
++
++/* Connects as the peer and waits for usb-net to be offered. */
++static void peer_attach(Ctx *c)
++{
++    peer_connect(c);
++    peer_hello(c);
++    peer_expect(c, T_IFACE_INFO);
++    peer_expect(c, T_EP_INFO);
++    g_assert_cmpint(pkt.data[EP2I(0x82)], ==, EP_TYPE_INVALID);
++    peer_expect(c, T_CONNECT);
++}
++
++static void peer_control(Ctx *c, uint32_t id, uint8_t type, uint8_t req,
++                         uint16_t value, uint16_t index, uint16_t len,
++                         const void *data)
++{
++    uint8_t h[10] = { type & 0x80, req, type, 0 };
++
++    stw_le_p(h + 4, value);
++    stw_le_p(h + 6, index);
++    stw_le_p(h + 8, len);
++    peer_send(c, T_CONTROL, id, h, sizeof(h), data,
++              type & 0x80 ? 0 : len);
++}
++
++static void peer_bulk(Ctx *c, uint32_t id, uint8_t ep, uint32_t len,
++                      const void *data)
++{
++    uint8_t h[10] = { ep };
++
++    stw_le_p(h + 2, len & 0xffff);
++    stw_le_p(h + 8, len >> 16);
++    peer_send(c, T_BULK, id, h, sizeof(h), data, ep & 0x80 ? 0 : len);
++}
++
++/* Waits for the reply to request @id; returns its status. */
++static int peer_reply(Ctx *c, uint32_t type, uint32_t id)
++{
++    peer_expect(c, type);
++    g_assert_cmpint(pkt.id, ==, id);
++    return pkt.data[type == T_CONTROL ? 3 : 1];
++}
++
++static void peer_set_config(Ctx *c, uint8_t value, int status)
++{
++    peer_send(c, T_SET_CONFIG, 7, &value, 1, NULL, 0);
++    if (status == ST_SUCCESS) {
++        peer_expect(c, T_IFACE_INFO);
++        peer_expect(c, T_EP_INFO);
++    }
++    peer_expect(c, T_CONFIG_STATUS);
++    g_assert_cmpint(pkt.id, ==, 7);
++    g_assert_cmpint(pkt.data[0], ==, status);
++}
++
++/* ECM configuration, data interface alternate setting 1: bulk on ep 2 */
++static void peer_configure(Ctx *c)
++{
++    const uint8_t alt[2] = { 1, 1 };
++
++    peer_set_config(c, 1, ST_SUCCESS);
++    g_assert_cmpint(pkt.data[0], ==, ST_SUCCESS);
++    peer_send(c, T_SET_ALT, 8, alt, 2, NULL, 0);
++    peer_expect(c, T_IFACE_INFO);
++    peer_expect(c, T_EP_INFO);
++    g_assert_cmpint(pkt.data[EP2I(0x82)], ==, EP_TYPE_BULK);
++    g_assert_cmpint(pkt.data[EP2I(0x02)], ==, EP_TYPE_BULK);
++    g_assert_cmpint(lduw_le_p(pkt.data + 96 + 2 * EP2I(0x82)), ==, 512);
++    peer_expect(c, T_ALT_STATUS);
++    g_assert_cmpint(pkt.data[0], ==, ST_SUCCESS);
++}
++
++static void net_send(Ctx *c, const uint8_t *buf, uint32_t len)
++{
++    uint32_t be = htonl(len);
++
++    g_assert_cmpint(send(c->net[0], &be, 4, 0), ==, 4);
++    g_assert_cmpint(send(c->net[0], buf, len, 0), ==, len);
++}
++
++static int net_recv(Ctx *c, uint8_t *buf)
++{
++    struct pollfd pfd = { .fd = c->net[0], .events = POLLIN };
++    int64_t deadline = g_get_monotonic_time() + WAIT_US;
++    uint32_t be;
++
++    while (poll(&pfd, 1, 1) != 1) {
++        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
++        pump_a(c);
++    }
++    g_assert_cmpint(recv(c->net[0], &be, 4, MSG_WAITALL), ==, 4);
++    g_assert_cmpint(ntohl(be), <=, 2048);
++    g_assert_cmpint(recv(c->net[0], buf, ntohl(be), MSG_WAITALL), ==,
++                    ntohl(be));
++    return ntohl(be);
++}
++
++static void fill(uint8_t *buf, int len, uint8_t seed)
++{
++    int i;
++
++    for (i = 0; i < len; i++) {
++        buf[i] = seed + i * 7;
++    }
++}
++
++#define USB_NET "-device usb-net,bus=ux.0,port=1,usb_version=2,netdev=n0"
++
++static void test_raw_connect(void)
++{
++    Ctx c = { 0 };
++
++    start_a(&c, USB_NET);
++    peer_attach(&c);
++    g_assert_cmpint(pkt.data[0], ==, 2);
++    g_assert_cmpint(pkt.data[1], ==, 2);
++    g_assert_cmphex(lduw_le_p(pkt.data + 4), ==, NET_VID);
++    g_assert_cmphex(lduw_le_p(pkt.data + 6), ==, NET_PID);
++    stop(&c);
++}
++
++static void test_raw_no_device(void)
++{
++    Ctx c = { 0 };
++
++    start_a(&c, "");
++    peer_connect(&c);
++    peer_hello(&c);
++    g_assert_false(peer_recv(&c, QUIET_US));
++    stop(&c);
++}
++
++static void test_raw_hub_refused(void)
++{
++    Ctx c = { 0 };
++
++    start_a(&c, "-device usb-hub,bus=ux.0,port=1");
++    peer_connect(&c);
++    peer_hello(&c);
++    g_assert_false(peer_recv(&c, QUIET_US));
++    stop(&c);
++}
++
++static void test_raw_hotplug(void)
++{
++    Ctx c = { 0 };
++    QDict *r;
++
++    start_a(&c, "");
++    peer_connect(&c);
++    peer_hello(&c);
++    r = qtest_qmp(c.a, "{'execute': 'device_add', 'arguments': {"
++                  " 'driver': 'usb-net', 'id': 'hot', 'bus': 'ux.0',"
++                  " 'port': '1', 'usb_version': 2}}");
++    g_assert(qdict_haskey(r, "return"));
++    qobject_unref(r);
++    peer_expect(&c, T_IFACE_INFO);
++    peer_expect(&c, T_EP_INFO);
++    peer_expect(&c, T_CONNECT);
++    qtest_qmp_device_del(c.a, "hot");
++    peer_expect(&c, T_DISCONNECT);
++    stop(&c);
++}
++
++static void test_raw_descriptor(void)
++{
++    Ctx c = { 0 };
++
++    start_a(&c, USB_NET);
++    peer_attach(&c);
++    peer_control(&c, 1, 0x80, 6, 0x0100, 0, 18, NULL);
++    g_assert_cmpint(peer_reply(&c, T_CONTROL, 1), ==, ST_SUCCESS);
++    g_assert_cmpint(lduw_le_p(pkt.data + 8), ==, 18);
++    g_assert_cmpint(pkt.len, ==, 10 + 18);
++    g_assert_cmphex(lduw_le_p(pkt.data + 10 + 8), ==, NET_VID);
++    stop(&c);
++}
++
++static void test_raw_bulk(void)
++{
++    uint8_t frame[FRAME_LEN], got[2048];
++    Ctx c = { 0 };
++
++    start_a(&c, USB_NET);
++    peer_attach(&c);
++    peer_configure(&c);
++
++    fill(frame, sizeof(frame), 1);
++    peer_bulk(&c, 10, 0x02, sizeof(frame), frame);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 10), ==, ST_SUCCESS);
++    g_assert_cmpint(lduw_le_p(pkt.data + 2), ==, sizeof(frame));
++    g_assert_cmpint(net_recv(&c, got), ==, sizeof(frame));
++    g_assert_cmpmem(got, sizeof(frame), frame, sizeof(frame));
++
++    fill(frame, sizeof(frame), 2);
++    peer_bulk(&c, 11, 0x82, 2048, NULL);
++    net_send(&c, frame, sizeof(frame));
++    g_assert_cmpint(peer_reply(&c, T_BULK, 11), ==, ST_SUCCESS);
++    g_assert_cmpint(lduw_le_p(pkt.data + 2), ==, sizeof(frame));
++    g_assert_cmpmem(pkt.data + 10, pkt.len - 10, frame, sizeof(frame));
++    stop(&c);
++}
++
++/* One SCSI command to usb-storage, its data in a single transfer */
++static void peer_scsi(Ctx *c, uint8_t op, uint8_t *data, uint32_t len,
++                      int status)
++{
++    bool in = op != 0x2a;
++    uint8_t cbw[31] = "USBC";
++
++    stl_le_p(cbw + 4, op);
++    stl_le_p(cbw + 8, len);
++    cbw[12] = in ? 0x80 : 0;
++    cbw[14] = 10;
++    cbw[15] = op;
++    stw_be_p(cbw + 22, len / 512);
++    peer_bulk(c, 60, 0x02, sizeof(cbw), cbw);
++    g_assert_cmpint(peer_reply(c, T_BULK, 60), ==, ST_SUCCESS);
++    if (len) {
++        peer_bulk(c, 61, in ? 0x81 : 0x02, len, data);
++        g_assert_cmpint(peer_reply(c, T_BULK, 61), ==, ST_SUCCESS);
++        g_assert_cmpint(lduw_le_p(pkt.data + 2) |
++                        lduw_le_p(pkt.data + 8) << 16, ==, len);
++        if (in) {
++            g_assert_cmpint(pkt.len, ==, 10 + len);
++            memcpy(data, pkt.data + 10, len);
++        }
++    }
++    peer_bulk(c, 62, 0x81, 13, NULL);
++    g_assert_cmpint(peer_reply(c, T_BULK, 62), ==, ST_SUCCESS);
++    g_assert_cmpmem(pkt.data + 10, 4, "USBS", 4);
++    g_assert_cmpint(pkt.data[10 + 12], ==, status);
++}
++
++/* A drive takes the largest transfer in one piece, both ways */
++static void test_raw_bulk_large(void)
++{
++    g_autofree uint8_t *want = g_malloc(TRANSFER_MAX);
++    g_autofree uint8_t *got = g_malloc0(TRANSFER_MAX);
++    g_autofree char *path = NULL;
++    g_autofree char *dev = NULL;
++    Ctx c = { 0 };
++    int fd, i;
++
++    fd = g_file_open_tmp("usbexp-XXXXXX.img", &path, NULL);
++    g_assert_cmpint(fd, >=, 0);
++    g_assert_cmpint(ftruncate(fd, TRANSFER_MAX), ==, 0);
++    close(fd);
++    dev = g_strdup_printf("-drive if=none,id=d,format=raw,file=%s "
++                          "-device usb-storage,bus=ux.0,port=1,drive=d", path);
++    start_a(&c, dev);
++    peer_attach(&c);
++    peer_set_config(&c, 1, ST_SUCCESS);
++
++    /* the first command reports the power-on unit attention */
++    peer_scsi(&c, 0x00, NULL, 0, 1);
++    /* a pattern that does not repeat within the transfer */
++    for (i = 0; i < TRANSFER_MAX; i += 4) {
++        stl_le_p(want + i, i * 2654435761u);
++    }
++    peer_scsi(&c, 0x2a, want, TRANSFER_MAX, 0);
++    peer_scsi(&c, 0x28, got, TRANSFER_MAX, 0);
++    g_assert_cmpmem(got, TRANSFER_MAX, want, TRANSFER_MAX);
++    stop(&c);
++    unlink(path);
++}
++
++static void test_raw_interrupt(void)
++{
++    const uint8_t start = 0x81, bad = 0x83;
++    Ctx c = { 0 };
++
++    start_a(&c, USB_NET);
++    peer_attach(&c);
++    peer_set_config(&c, 1, ST_SUCCESS);
++    g_assert_cmpint(pkt.data[0], ==, ST_SUCCESS);
++    peer_send(&c, T_START_INT, 3, &bad, 1, NULL, 0);
++    peer_expect(&c, T_INT_STATUS);
++    g_assert_cmpint(pkt.data[0], ==, ST_INVAL);
++    peer_send(&c, T_START_INT, 4, &start, 1, NULL, 0);
++    peer_expect(&c, T_INT_STATUS);
++    g_assert_cmpint(pkt.data[0], ==, ST_SUCCESS);
++    g_assert_cmpint(pkt.data[1], ==, 0x81);
++    stop(&c);
++}
++
++/* Refused requests get an error reply and leave the channel usable */
++static void test_raw_refused(void)
++{
++    static const uint8_t zero[8];
++    Ctx c = { 0 };
++
++    start_a(&c, USB_NET);
++    peer_attach(&c);
++
++    peer_control(&c, 1, 0x80, 6, 0x0100, 0, 4097, NULL);
++    g_assert_cmpint(peer_reply(&c, T_CONTROL, 1), ==, ST_STALL);
++    peer_control(&c, 2, 0x00, 5, 9, 0, 0, NULL);
++    g_assert_cmpint(peer_reply(&c, T_CONTROL, 2), ==, ST_STALL);
++    peer_control(&c, 3, 0x00, 0, 0, 0, 0, zero);
++    g_assert_cmpint(peer_reply(&c, T_CONTROL, 3), ==, ST_STALL);
++    peer_bulk(&c, 4, 0x82, 2048, NULL);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 4), ==, ST_INVAL);
++    peer_set_config(&c, 7, ST_INVAL);
++    g_assert_cmpint(pkt.data[1], ==, 0);
++
++    peer_configure(&c);
++    peer_bulk(&c, 5, 0x82, TRANSFER_MAX + 1, NULL);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 5), ==, ST_IOERROR);
++    peer_bulk(&c, 6, 0x85, 512, NULL);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 6), ==, ST_INVAL);
++    peer_bulk(&c, 7, 0x72, 512, zero);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 7), ==, ST_INVAL);
++
++    peer_send(&c, T_CANCEL, 999, NULL, 0, NULL, 0);
++    peer_control(&c, 8, 0x80, 6, 0x0100, 0, 18, NULL);
++    g_assert_cmpint(peer_reply(&c, T_CONTROL, 8), ==, ST_SUCCESS);
++    stop(&c);
++}
++
++static void test_raw_cancel(void)
++{
++    Ctx c = { 0 };
++
++    start_a(&c, USB_NET);
++    peer_attach(&c);
++    peer_configure(&c);
++    peer_bulk(&c, 20, 0x82, 2048, NULL);
++    g_assert_false(peer_recv(&c, QUIET_US));
++    peer_send(&c, T_CANCEL, 20, NULL, 0, NULL, 0);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 20), ==, ST_CANCELLED);
++    g_assert_cmpint(lduw_le_p(pkt.data + 2), ==, 0);
++    stop(&c);
++}
++
++/*
++ * While an endpoint queue is full, A reads nothing more: a control
++ * request behind the full queue is answered only after a bulk request
++ * completes and makes room.
++ */
++static void test_raw_backpressure(void)
++{
++    uint8_t frame[FRAME_LEN];
++    Ctx c = { 0 };
++    int i;
++
++    start_a(&c, USB_NET);
++    peer_attach(&c);
++    peer_configure(&c);
++    for (i = 0; i < 128; i++) {
++        peer_bulk(&c, 100 + i, 0x82, 2048, NULL);
++    }
++    peer_control(&c, 99, 0x80, 6, 0x0100, 0, 18, NULL);
++    g_assert_false(peer_recv(&c, QUIET_US));
++
++    fill(frame, sizeof(frame), 3);
++    net_send(&c, frame, sizeof(frame));
++    g_assert_cmpint(peer_reply(&c, T_BULK, 100), ==, ST_SUCCESS);
++    g_assert_cmpint(peer_reply(&c, T_CONTROL, 99), ==, ST_SUCCESS);
++    stop(&c);
++}
++
++static void test_raw_reset(void)
++{
++    Ctx c = { 0 };
++
++    start_a(&c, USB_NET);
++    peer_attach(&c);
++    peer_configure(&c);
++    /*
++     * One write, so A parses the bulk request while the reset is still
++     * running; its endpoint is gone when the reset ends.
++     */
++    peer_cork();
++    peer_send(&c, T_RESET, 0, NULL, 0, NULL, 0);
++    peer_bulk(&c, 32, 0x82, 2048, NULL);
++    peer_control(&c, 31, 0x80, 6, 0x0100, 0, 18, NULL);
++    peer_uncork(&c);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 32), ==, ST_CANCELLED);
++    g_assert_cmpint(peer_reply(&c, T_CONTROL, 31), ==, ST_SUCCESS);
++    peer_bulk(&c, 30, 0x82, 2048, NULL);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 30), ==, ST_INVAL);
++    stop(&c);
++}
++
++/* A closed connection resets the device: the next peer finds it unset */
++static void test_raw_reconnect(void)
++{
++    Ctx c = { 0 };
++
++    start_a(&c, USB_NET);
++    peer_attach(&c);
++    peer_configure(&c);
++    close(c.peer);
++    peer_attach(&c);
++    peer_bulk(&c, 40, 0x82, 2048, NULL);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 40), ==, ST_INVAL);
++    peer_configure(&c);
++    stop(&c);
++}
++
++/* A system reset of A takes the device away and offers it again, fresh */
++static void test_raw_system_reset(void)
++{
++    Ctx c = { 0 };
++
++    start_a(&c, USB_NET);
++    peer_attach(&c);
++    peer_configure(&c);
++    qtest_system_reset(c.a);
++    peer_expect(&c, T_DISCONNECT);
++    peer_expect(&c, T_IFACE_INFO);
++    peer_expect(&c, T_EP_INFO);
++    g_assert_cmpint(pkt.data[EP2I(0x82)], ==, EP_TYPE_INVALID);
++    peer_expect(&c, T_CONNECT);
++    peer_bulk(&c, 60, 0x82, 2048, NULL);
++    g_assert_cmpint(peer_reply(&c, T_BULK, 60), ==, ST_INVAL);
++    peer_configure(&c);
++    stop(&c);
++}
++
++static void check_a_alive(Ctx *c)
++{
++    QDict *r = qtest_qmp(c->a, "{'execute': 'query-status'}");
++
++    g_assert(qdict_haskey(r, "return"));
++    qobject_unref(r);
++}
++
++/* A packet longer than any request ends the connection, not A */
++static void test_raw_oversize(void)
++{
++    uint8_t hdr[HDR_LEN + 10] = { 0 };
++    Ctx c = { 0 };
++
++    start_a(&c, USB_NET);
++    peer_attach(&c);
++    stl_le_p(hdr, T_BULK);
++    stl_le_p(hdr + 4, 10 + 2 * TRANSFER_MAX);
++    stl_le_p(hdr + 8, 50);
++    hdr[HDR_LEN] = 0x02;
++    peer_write(&c, hdr, sizeof(hdr));
++    peer_expect_eof(&c);
++    close(c.peer);
++    check_a_alive(&c);
++    peer_attach(&c);
++    stop(&c);
++}
++
++static void test_raw_garbage(void)
++{
++    uint8_t junk[HDR_LEN] = { 0xde, 0xad, 0xbe, 0xef };
++    Ctx c = { 0 };
++
++    start_a(&c, USB_NET);
++    peer_connect(&c);
++    peer_write(&c, junk, sizeof(junk));
++    peer_expect_eof(&c);
++    close(c.peer);
++    check_a_alive(&c);
++    peer_attach(&c);
++    stop(&c);
++}
++
++/*
++ * Instance B: a stock usb-redir on EHCI1
++ */
++
++static void start_b(Ctx *c)
++{
++    c->b = qtest_initf("-machine ast2600-evb "
++                       "-chardev socket,id=r,path=%s,reconnect-ms=100 "
++                       "-device usb-redir,chardev=r,bus=usb-bus.0", c->sock);
++    ehci_mini_init(&c->ehci, c->b, EHCI1, EHCI_MEM);
++    c->ehci.poll = pump_b;
++    c->ehci.poll_opaque = c;
++}
++
++/* Waits until B's root port shows the redirected device as @on. */
++static void wait_b_port(Ctx *c, bool on)
++{
++    int64_t deadline = g_get_monotonic_time() + WAIT_US;
++
++    while (ehci_mini_connected(&c->ehci, 0) != on) {
++        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
++        qtest_clock_step(c->b, 10 * 1000 * 1000);
++        pump_a(c);
++    }
++}
++
++static void b_control(Ctx *c, const uint8_t setup[8], void *data, int want)
++{
++    g_assert_cmpint(ehci_mini_control(&c->ehci, 0, setup, data), ==, want);
++}
++
++static void test_peer_usb_net(void)
++{
++    static const uint8_t get_dev[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
++    static const uint8_t set_config[8] = { 0x00, 9, 1, 0, 0, 0, 0, 0 };
++    static const uint8_t set_alt[8] = { 0x01, 11, 1, 0, 1, 0, 0, 0 };
++    uint8_t d[18], frame[FRAME_LEN], got[2048];
++    Ctx c = { 0 };
++
++    start_a(&c, USB_NET);
++    start_b(&c);
++    wait_b_port(&c, true);
++    g_assert_true(ehci_mini_port_reset(&c.ehci, 0));
++    b_control(&c, get_dev, d, 18);
++    g_assert_cmphex(lduw_le_p(d + 8), ==, NET_VID);
++    g_assert_cmphex(lduw_le_p(d + 10), ==, NET_PID);
++    b_control(&c, set_config, NULL, 0);
++    b_control(&c, set_alt, NULL, 0);
++
++    fill(frame, sizeof(frame), 4);
++    g_assert_cmpint(ehci_mini_bulk(&c.ehci, 0, 2, 512, false, frame,
++                                   sizeof(frame)), ==, sizeof(frame));
++    g_assert_cmpint(net_recv(&c, got), ==, sizeof(frame));
++    g_assert_cmpmem(got, sizeof(frame), frame, sizeof(frame));
++
++    fill(frame, sizeof(frame), 5);
++    net_send(&c, frame, sizeof(frame));
++    g_assert_cmpint(ehci_mini_bulk(&c.ehci, 0, 2, 512, true, got, 2048), ==,
++                    sizeof(frame));
++    g_assert_cmpmem(got, sizeof(frame), frame, sizeof(frame));
++    stop(&c);
++}
++
++/* B is started first and connects once A's socket exists */
++static void test_peer_late_exporter(void)
++{
++    Ctx c = { 0 };
++    char *dir = g_dir_make_tmp("usbexp-XXXXXX", NULL);
++    char *sock = g_strdup_printf("%s/x.sock", dir);
++
++    c.sock = sock;
++    start_b(&c);
++    qtest_clock_step(c.b, 100 * 1000 * 1000);
++    g_assert_false(ehci_mini_connected(&c.ehci, 0));
++    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, c.net), ==, 0);
++    c.a = qtest_initf("-machine ast2600-evb -netdev socket,fd=%d,id=n0 "
++                      "-device usb-export-hc,id=ux " USB_NET " "
++                      "-chardev socket,id=x,path=%s,server=on,wait=off "
++                      "-device usb-redir-export,hc=ux,port=1,chardev=x",
++                      c.net[1], sock);
++    close(c.net[1]);
++    c.dir = dir;
++    c.peer = -1;
++    wait_b_port(&c, true);
++    stop(&c);
++}
++
++static const uint8_t gadget_dev[18] = {
++    18, 1, 0x00, 0x02, 0xff, 0, 0, 64, 0x34, 0x12, 0x78, 0x56, 0x01, 0x00,
++    0, 0, 0, 1,
++};
++
++static const uint8_t gadget_cfg[32] = {
++    9, 2, 32, 0, 1, 1, 0, 0x80, 50,
++    9, 4, 0, 0, 2, 0xff, 0, 0, 0,
++    7, 5, 0x81, 2, 0x00, 0x02, 0,
++    7, 5, 0x02, 2, 0x00, 0x02, 0,
++};
++
++static void start_udc(Ctx *c)
++{
++    start_a(c, "-device aspeed.udc-gadget,udc=/machine/soc/udc,"
++            "bus=ux.0,port=1");
++    c->gadget = true;
++    c->dev_desc = gadget_dev;
++    c->cfg_desc = gadget_cfg;
++    c->cfg_len = sizeof(gadget_cfg);
++    start_b(c);
++    qtest_clock_step(c->b, 100 * 1000 * 1000);
++    g_assert_false(ehci_mini_connected(&c->ehci, 0));
++    qtest_writel(c->a, UDC_FUNC_CTRL, 1);
++    wait_b_port(c, true);
++    g_assert_true(ehci_mini_port_reset(&c->ehci, 0));
++}
++
++static void test_peer_udc(void)
++{
++    static const uint8_t get_dev[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
++    static const uint8_t set_config[8] = { 0x00, 9, 1, 0, 0, 0, 0, 0 };
++    uint8_t d[18];
++    Ctx c = { 0 };
++
++    start_udc(&c);
++    b_control(&c, get_dev, d, 18);
++    g_assert_cmpmem(d, 18, gadget_dev, 18);
++    b_control(&c, set_config, NULL, 0);
++    g_assert_cmpmem(c.last_setup, 8, set_config, 8);
++    stop(&c);
++}
++
++/* B going away resets the gadget; B coming back re-enumerates it */
++static void test_peer_udc_restart(void)
++{
++    static const uint8_t get_dev[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
++    int64_t deadline;
++    uint8_t d[18];
++    Ctx c = { 0 };
++
++    start_udc(&c);
++    qtest_writel(c.a, UDC_ISR, ISR_BUS_RESET);
++    qtest_quit(c.b);
++    c.b = NULL;
++    deadline = g_get_monotonic_time() + WAIT_US;
++    while (!(qtest_readl(c.a, UDC_ISR) & ISR_BUS_RESET)) {
++        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
++        pump_a(&c);
++    }
++
++    start_b(&c);
++    wait_b_port(&c, true);
++    g_assert_true(ehci_mini_port_reset(&c.ehci, 0));
++    b_control(&c, get_dev, d, 18);
++    g_assert_cmpmem(d, 18, gadget_dev, 18);
++    stop(&c);
++}
++
++static void test_peer_udc_pullup_off(void)
++{
++    Ctx c = { 0 };
++
++    start_udc(&c);
++    qtest_writel(c.a, UDC_FUNC_CTRL, 0);
++    wait_b_port(&c, false);
++    stop(&c);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+ 
+     if (!qtest_has_machine("ast2600-evb") ||
+-        !qtest_has_device("usb-export-hc") ||
++        !qtest_has_device("usb-redir-export") ||
+         !qtest_has_device("usb-net")) {
+-        g_test_skip("ast2600-evb, usb-export-hc or usb-net missing");
++        g_test_skip("ast2600-evb, usb-redir-export or usb-net missing");
+         return g_test_run();
+     }
+ 
+     qtest_add_func("/usb-export/hc/attach", test_hc_attach);
+     qtest_add_func("/usb-export/hc/not-on-machine", test_hc_not_on_machine);
++    qtest_add_func("/usb-export/raw/connect", test_raw_connect);
++    qtest_add_func("/usb-export/raw/no-device", test_raw_no_device);
++    qtest_add_func("/usb-export/raw/hub-refused", test_raw_hub_refused);
++    qtest_add_func("/usb-export/raw/hotplug", test_raw_hotplug);
++    qtest_add_func("/usb-export/raw/descriptor", test_raw_descriptor);
++    qtest_add_func("/usb-export/raw/bulk", test_raw_bulk);
++    qtest_add_func("/usb-export/raw/bulk-large", test_raw_bulk_large);
++    qtest_add_func("/usb-export/raw/interrupt", test_raw_interrupt);
++    qtest_add_func("/usb-export/raw/refused", test_raw_refused);
++    qtest_add_func("/usb-export/raw/cancel", test_raw_cancel);
++    qtest_add_func("/usb-export/raw/backpressure", test_raw_backpressure);
++    qtest_add_func("/usb-export/raw/reset", test_raw_reset);
++    qtest_add_func("/usb-export/raw/reconnect", test_raw_reconnect);
++    qtest_add_func("/usb-export/raw/system-reset", test_raw_system_reset);
++    qtest_add_func("/usb-export/raw/oversize", test_raw_oversize);
++    qtest_add_func("/usb-export/raw/garbage", test_raw_garbage);
++    qtest_add_func("/usb-export/peer/usb-net", test_peer_usb_net);
++    qtest_add_func("/usb-export/peer/late-exporter", test_peer_late_exporter);
++    qtest_add_func("/usb-export/peer/udc", test_peer_udc);
++    qtest_add_func("/usb-export/peer/udc-restart", test_peer_udc_restart);
++    qtest_add_func("/usb-export/peer/udc-pullup-off",
++                   test_peer_udc_pullup_off);
+ 
+     return g_test_run();
+ }

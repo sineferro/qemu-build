@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 17:16:04 -0500
+Subject: [PATCH] hw/usb/redirect-export: retry a failed enumeration
+
+A device whose first answer during enumeration is a stall or an error
+was given up at once: the channel offered nothing until the device was
+unplugged or the peer reconnected.  A gadget whose driver is not quite
+ready when the host first asks is then lost for good, where a real
+host would simply try again.
+
+Retry a failed enumeration twice more, after 100 ms of virtual time
+each, as hosts do.  The count starts afresh once the device is offered,
+when it goes away, and when the peer disconnects.
+
+The qtest exports the ASPEED UDC gadget to the raw usbredir peer, with
+the test playing the gadget driver: a gadget that stalls its first
+device descriptor request is offered after the second attempt; one
+that always stalls is asked three times and never offered.  Both cases
+fail without this change.
+---
+ hw/usb/redirect-export.c      | 31 +++++++++++++++++++
+ tests/qtest/usb-export-test.c | 58 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 89 insertions(+)
+
+diff --git a/hw/usb/redirect-export.c b/hw/usb/redirect-export.c
+index b4124de..b1d855e 100644
+--- a/hw/usb/redirect-export.c
++++ b/hw/usb/redirect-export.c
+@@ -47,6 +47,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(USBRedirExport, USB_REDIR_EXPORT)
+ #define READ_CHUNK          (16 * KiB)
+ 
+ #define RETRY_NS            (1 * SCALE_MS)
++/* A failed enumeration is tried again, as hosts do, after a pause */
++#define ENUM_ATTEMPTS       3
++#define ENUM_PAUSE_NS       (100 * SCALE_MS)
+ 
+ typedef enum ExportReqKind {
+     REQ_CONTROL,
+@@ -97,6 +100,7 @@ typedef enum ExportDevState {
+     DEV_ABSENT,
+     DEV_ENUMERATING,
+     DEV_READY,
++    DEV_RETRY,
+     DEV_FAILED,
+ } ExportDevState;
+ 
+@@ -116,6 +120,8 @@ struct USBRedirExport {
+     USBExportWatch watch;
+     QEMUBH *kick_bh;
+     QEMUBH *close_bh;
++    QEMUTimer *enum_timer;
++    int enum_attempts;
+     struct usbredirparser *parser;
+     bool peer_ready;
+     bool bad_peer;
+@@ -536,6 +542,12 @@ static void export_enum_fail(USBRedirExport *s)
+ {
+     trace_usb_redir_export_enum_failed(s->port, s->enum_step);
+     export_drop_device(s);
++    if (++s->enum_attempts < ENUM_ATTEMPTS) {
++        s->dev_state = DEV_RETRY;
++        timer_mod(s->enum_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ENUM_PAUSE_NS);
++        return;
++    }
+     s->dev_state = DEV_FAILED;
+ }
+ 
+@@ -594,6 +606,7 @@ static void export_enum_done(USBExportXfer *x)
+             return;
+         }
+         s->dev_state = DEV_READY;
++        s->enum_attempts = 0;
+         s->config = -1;
+         memset(s->alt, 0, sizeof(s->alt));
+         export_build_eps(s);
+@@ -615,11 +628,25 @@ static void export_kick(USBRedirExport *s)
+         (!dev || s->generation != s->hc->generation)) {
+         export_drop_device(s);
+     }
++    if (!dev) {
++        s->enum_attempts = 0;
++        timer_del(s->enum_timer);
++    }
+     if (s->dev_state == DEV_ABSENT && dev && s->peer_ready) {
+         export_enum_start(s);
+     }
+ }
+ 
++static void export_enum_retry(void *opaque)
++{
++    USBRedirExport *s = opaque;
++
++    if (s->dev_state == DEV_RETRY) {
++        s->dev_state = DEV_ABSENT;
++        export_kick(s);
++    }
++}
++
+ static void export_kick_bh(void *opaque)
+ {
+     export_kick(opaque);
+@@ -1401,6 +1428,8 @@ static void export_close(USBRedirExport *s)
+         usb_export_hc_reset(s->hc, &s->watch, false, NULL);
+     }
+     usb_export_hc_set_active(s->hc, &s->watch, false);
++    s->enum_attempts = 0;
++    timer_del(s->enum_timer);
+     trace_usb_redir_export_closed(s->port);
+ }
+ 
+@@ -1470,6 +1499,7 @@ static void usb_redir_export_realize(DeviceState *dev, Error **errp)
+                                      &dev->mem_reentrancy_guard);
+     s->close_bh = qemu_bh_new_guarded(export_close_bh, s,
+                                       &dev->mem_reentrancy_guard);
++    s->enum_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, export_enum_retry, s);
+     qemu_chr_fe_set_handlers(&s->cs, export_can_read, export_chr_read,
+                              export_chr_event, NULL, s, NULL, true);
+ }
+@@ -1485,6 +1515,7 @@ static void usb_redir_export_unrealize(DeviceState *dev)
+     usb_export_hc_unwatch(s->hc, &s->watch);
+     qemu_bh_delete(s->kick_bh);
+     qemu_bh_delete(s->close_bh);
++    timer_free(s->enum_timer);
+ }
+ 
+ static const VMStateDescription vmstate_usb_redir_export = {
+diff --git a/tests/qtest/usb-export-test.c b/tests/qtest/usb-export-test.c
+index bbfb393..bf1cbbb 100644
+--- a/tests/qtest/usb-export-test.c
++++ b/tests/qtest/usb-export-test.c
+@@ -55,6 +55,7 @@ enum {
+ #define UDC_SETUP1              (UDC + 0x84)
+ #define ISR_SETUP               (1 << 0)
+ #define ISR_BUS_RESET           (1 << 6)
++#define UDC_EP0_STALL           (1 << 0)
+ #define EP0_TX_RDY              (1 << 1)
+ #define EP0_RX_RDY              (1 << 2)
+ #define EP0_TX_LEN(n)           ((n) << 8)
+@@ -91,6 +92,9 @@ typedef struct Ctx {
+     int cfg_len;
+     uint8_t last_setup[8];
+     int setups;
++    int dev_desc_reqs;
++    /* Device descriptor requests the gadget stalls before it answers */
++    int stall_dev_desc;
+     /* A's vhub guest driver, when A exports a port of the virtual hub */
+     bool vhub;
+     uint16_t vport_status;
+@@ -201,6 +205,16 @@ static void gadget_poll(Ctx *c)
+     if (c->last_setup[0] == 0x00 && c->last_setup[1] == 5) {
+         return;
+     }
++    if (c->last_setup[0] == 0x80 && c->last_setup[1] == 6 &&
++        c->last_setup[3] == 1) {
++        c->dev_desc_reqs++;
++    }
++    if (c->last_setup[0] == 0x80 && c->last_setup[1] == 6 &&
++        c->last_setup[3] == 1 && c->stall_dev_desc > 0) {
++        c->stall_dev_desc--;
++        qtest_writel(c->a, UDC_EP0_CTRL, UDC_EP0_STALL);
++        return;
++    }
+     if (c->last_setup[0] == 0x80 && c->last_setup[1] == 6) {
+         if (c->last_setup[3] == 1) {
+             reply = c->dev_desc;
+@@ -1361,6 +1375,48 @@ static void test_peer_udc_restart(void)
+     stop(&c);
+ }
+ 
++/* The gadget as the raw peer's device, pulled up once the peer is in */
++static void start_raw_udc(Ctx *c, int stalls)
++{
++    start_a(c, "-device aspeed.udc-gadget,udc=/machine/soc/udc,"
++            "bus=ux.0,port=1");
++    c->gadget = true;
++    c->dev_desc = gadget_dev;
++    c->cfg_desc = gadget_cfg;
++    c->cfg_len = sizeof(gadget_cfg);
++    c->stall_dev_desc = stalls;
++    peer_connect(c);
++    peer_hello(c);
++    qtest_writel(c->a, UDC_FUNC_CTRL, 1);
++}
++
++/* A gadget not ready at first is enumerated again after a pause */
++static void test_raw_enum_retry(void)
++{
++    Ctx c = { 0 };
++
++    start_raw_udc(&c, 1);
++    peer_expect(&c, T_IFACE_INFO);
++    peer_expect(&c, T_EP_INFO);
++    peer_expect(&c, T_CONNECT);
++    g_assert_cmphex(lduw_le_p(pkt.data + 4), ==, 0x1234);
++    g_assert_cmpint(c.stall_dev_desc, ==, 0);
++    g_assert_cmpint(c.dev_desc_reqs, ==, 2);
++    stop(&c);
++}
++
++/* A gadget that never answers is given up after three attempts */
++static void test_raw_enum_gives_up(void)
++{
++    Ctx c = { 0 };
++
++    start_raw_udc(&c, 100);
++    g_assert_false(peer_recv(&c, 2 * G_USEC_PER_SEC));
++    g_assert_cmpint(c.dev_desc_reqs, ==, 3);
++    g_assert_cmpint(c.stall_dev_desc, ==, 97);
++    stop(&c);
++}
++
+ static void test_peer_udc_pullup_off(void)
+ {
+     Ctx c = { 0 };
+@@ -1398,6 +1454,8 @@ int main(int argc, char **argv)
+     qtest_add_func("/usb-export/raw/reset", test_raw_reset);
+     qtest_add_func("/usb-export/raw/reconnect", test_raw_reconnect);
+     qtest_add_func("/usb-export/raw/system-reset", test_raw_system_reset);
++    qtest_add_func("/usb-export/raw/enum-retry", test_raw_enum_retry);
++    qtest_add_func("/usb-export/raw/enum-gives-up", test_raw_enum_gives_up);
+     qtest_add_func("/usb-export/raw/oversize", test_raw_oversize);
+     qtest_add_func("/usb-export/raw/garbage", test_raw_garbage);
+     qtest_add_func("/usb-export/hub/connect", test_hub_connect);

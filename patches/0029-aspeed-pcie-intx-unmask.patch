@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sun, 29 Nov 2026 10:44:14 -0500
+Subject: [PATCH] hw/pci-host/aspeed_pcie: re-evaluate the interrupt line on
+ INTx unmask
+
+The root complex drives one interrupt line for INTx and MSI.  It set the
+line only when a device changed its INTx level, from INT_STS & INT_EN at
+that moment, and stored writes to INT_EN without looking at the line.
+Linux masks INT_EN around each configuration access, so an INTx raised
+in that window latched in INT_STS with the line low, and unmasking left
+it low: the interrupt was lost for good.  An xHCI on this bus then never
+saw its event ring serviced again, timed out a Stop Endpoint command and
+was declared dead.
+
+The two sources also overrode each other: an INTx change set the line to
+the INTx state alone, and clearing the last MSI status bit lowered the
+line while an enabled INTx was still pending.
+
+Compute the line in one place, as an enabled INTx or any MSI pending, and
+re-evaluate it on INTx changes, on MSI notify and clear, and on writes to
+INT_EN, for both the AST2600 and AST2700 register sets.
+
+The qtest puts an edu device on the root bus and drives INTA: unmasking a
+pending INTA raises the line, and clearing MSI status leaves a pending INTA
+asserted.  Both fail without this change.  An enabled INTA that is raised
+and acknowledged, and one acknowledged while masked, behave as before.
+---
+ hw/pci-host/aspeed_pcie.c           |  42 +++++++---
+ tests/qtest/aspeed-pcie-intx-test.c | 120 ++++++++++++++++++++++++++++
+ tests/qtest/meson.build             |   2 +
+ 3 files changed, 154 insertions(+), 10 deletions(-)
+ create mode 100644 tests/qtest/aspeed-pcie-intx-test.c
+
+diff --git a/hw/pci-host/aspeed_pcie.c b/hw/pci-host/aspeed_pcie.c
+index b46eb74..b6be1b6 100644
+--- a/hw/pci-host/aspeed_pcie.c
++++ b/hw/pci-host/aspeed_pcie.c
+@@ -89,25 +89,39 @@ static void aspeed_pcie_root_port_class_init(ObjectClass *klass,
+ 
+ #define ASPEED_PCIE_CFG_RC_MAX_MSI 64
+ 
++/*
++ * INTx and MSI share one interrupt line: it is high while an enabled INTx
++ * or any MSI is pending.  Re-evaluate it whenever either side, or the
++ * INTx enable, changes, so that an INTx raised while masked is delivered
++ * when it is unmasked.
++ */
++static void aspeed_pcie_rc_update_irq(AspeedPCIECfgState *cfg)
++{
++    const AspeedPCIERcRegs *r = cfg->rc_regs;
++    bool intx = cfg->regs[r->int_sts_reg] & cfg->regs[r->int_en_reg];
++    bool msi = cfg->regs[r->msi_sts0_reg] || cfg->regs[r->msi_sts1_reg];
++
++    qemu_set_irq(cfg->rc.irq, intx || msi);
++}
++
+ static void aspeed_pcie_rc_set_irq(void *opaque, int irq, int level)
+ {
+     AspeedPCIERcState *rc = (AspeedPCIERcState *) opaque;
+     AspeedPCIECfgState *cfg =
+         container_of(rc, AspeedPCIECfgState, rc);
+-    bool intx;
++    uint32_t *sts = &cfg->regs[cfg->rc_regs->int_sts_reg];
+ 
+     assert(irq < PCI_NUM_PINS);
+ 
+     if (level) {
+-        cfg->regs[cfg->rc_regs->int_sts_reg] |= BIT(irq);
++        *sts |= BIT(irq);
+     } else {
+-        cfg->regs[cfg->rc_regs->int_sts_reg] &= ~BIT(irq);
++        *sts &= ~BIT(irq);
+     }
+ 
+-    intx = !!(cfg->regs[cfg->rc_regs->int_sts_reg] &
+-              cfg->regs[cfg->rc_regs->int_en_reg]);
+-    trace_aspeed_pcie_rc_intx_set_irq(cfg->id, irq, intx);
+-    qemu_set_irq(rc->irq, intx);
++    trace_aspeed_pcie_rc_intx_set_irq(cfg->id, irq,
++                        !!(*sts & cfg->regs[cfg->rc_regs->int_en_reg]));
++    aspeed_pcie_rc_update_irq(cfg);
+ }
+ 
+ static int aspeed_pcie_rc_map_irq(PCIDevice *pci_dev, int irq_num)
+@@ -129,7 +143,7 @@ static void aspeed_pcie_rc_msi_notify(AspeedPCIERcState *rc, uint64_t data)
+     cfg->regs[reg] |= BIT(data % 32);
+ 
+     trace_aspeed_pcie_rc_msi_set_irq(cfg->id, data, 1);
+-    qemu_set_irq(rc->irq, 1);
++    aspeed_pcie_rc_update_irq(cfg);
+ }
+ 
+ static void aspeed_pcie_rc_msi_write(void *opaque, hwaddr addr, uint64_t data,
+@@ -568,8 +582,12 @@ static void aspeed_pcie_cfg_write(void *opaque, hwaddr addr, uint64_t data,
+         if (!s->regs[R_H2X_RC_H_MSI_STS0] &&
+             !s->regs[R_H2X_RC_H_MSI_STS1]) {
+             trace_aspeed_pcie_rc_msi_clear_irq(s->id, 0);
+-            qemu_set_irq(s->rc.irq, 0);
+         }
++        aspeed_pcie_rc_update_irq(s);
++        break;
++    case R_H2X_RC_H_INT_EN:
++        s->regs[reg] = data;
++        aspeed_pcie_rc_update_irq(s);
+         break;
+     default:
+         s->regs[reg] = data;
+@@ -741,8 +759,12 @@ static void aspeed_2700_pcie_cfg_write(void *opaque, hwaddr addr,
+         if (!s->regs[R_H2X_MSI_STS0] &&
+             !s->regs[R_H2X_MSI_STS1]) {
+             trace_aspeed_pcie_rc_msi_clear_irq(s->id, 0);
+-            qemu_set_irq(s->rc.irq, 0);
+         }
++        aspeed_pcie_rc_update_irq(s);
++        break;
++    case R_H2X_INT_EN:
++        s->regs[reg] = data;
++        aspeed_pcie_rc_update_irq(s);
+         break;
+     default:
+         s->regs[reg] = data;
+diff --git a/tests/qtest/aspeed-pcie-intx-test.c b/tests/qtest/aspeed-pcie-intx-test.c
+new file mode 100644
+index 0000000..f09bc7a
+--- /dev/null
++++ b/tests/qtest/aspeed-pcie-intx-test.c
+@@ -0,0 +1,120 @@
++/*
++ * QTest testcase for the ASPEED AST2600 PCIe root complex interrupt line
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * An edu device on the root bus raises and lowers INTA on demand; the test
++ * watches the root complex's interrupt output while the guest side masks,
++ * unmasks and acknowledges through the H2X registers.
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "hw/pci/pci_regs.h"
++
++#define H2X                 0x1E770000
++#define H2X_TX_DESC0        (H2X + 0x10)
++#define H2X_TX_DESC1        (H2X + 0x14)
++#define H2X_TX_DESC2        (H2X + 0x18)
++#define H2X_TX_DATA         (H2X + 0x20)
++#define H2X_TX_STS          (H2X + 0x24)
++#define H2X_RC_H_INT_EN     (H2X + 0xc4)
++#define H2X_RC_H_MSI_STS0   (H2X + 0xe8)
++
++#define CFGWR0              0x44000000
++#define INTA                0x1
++
++#define EDU_DEVFN           0x08
++#define EDU_BAR             0x60000000
++#define EDU_RAISE           (EDU_BAR + 0x60)
++#define EDU_ACK             (EDU_BAR + 0x64)
++
++static void cfg_write(QTestState *s, uint8_t devfn, uint32_t off,
++                      uint32_t val)
++{
++    qtest_writel(s, H2X_TX_DESC0, CFGWR0);
++    qtest_writel(s, H2X_TX_DESC1, 0xf);
++    qtest_writel(s, H2X_TX_DESC2, (devfn << 16) | off);
++    qtest_writel(s, H2X_TX_DATA, val);
++    qtest_writel(s, H2X_TX_STS, 1);
++}
++
++static QTestState *start(void)
++{
++    QTestState *s = qtest_init("-machine ast2600-evb "
++                               "-device edu,bus=pcie.rc0,addr=1");
++
++    qtest_irq_intercept_out_named(s, "/machine/soc/pcie-cfg/rc",
++                                  "sysbus-irq");
++    cfg_write(s, EDU_DEVFN, PCI_BASE_ADDRESS_0, EDU_BAR);
++    cfg_write(s, EDU_DEVFN, PCI_COMMAND, PCI_COMMAND_MEMORY);
++    return s;
++}
++
++/* Enabled INTA follows the device: up on raise, down on acknowledge */
++static void test_intx_enabled(void)
++{
++    QTestState *s = start();
++
++    qtest_writel(s, H2X_RC_H_INT_EN, INTA);
++    g_assert_false(qtest_get_irq(s, 0));
++    qtest_writel(s, EDU_RAISE, 1);
++    g_assert_true(qtest_get_irq(s, 0));
++    qtest_writel(s, EDU_ACK, 1);
++    g_assert_false(qtest_get_irq(s, 0));
++    qtest_quit(s);
++}
++
++/* An INTA raised while masked is delivered when it is unmasked */
++static void test_intx_unmask(void)
++{
++    QTestState *s = start();
++
++    qtest_writel(s, H2X_RC_H_INT_EN, 0);
++    qtest_writel(s, EDU_RAISE, 1);
++    g_assert_false(qtest_get_irq(s, 0));
++    qtest_writel(s, H2X_RC_H_INT_EN, INTA);
++    g_assert_true(qtest_get_irq(s, 0));
++    qtest_writel(s, H2X_RC_H_INT_EN, 0);
++    g_assert_false(qtest_get_irq(s, 0));
++    qtest_quit(s);
++}
++
++/* One acknowledged while masked stays quiet when unmasked */
++static void test_intx_unmask_acked(void)
++{
++    QTestState *s = start();
++
++    qtest_writel(s, H2X_RC_H_INT_EN, 0);
++    qtest_writel(s, EDU_RAISE, 1);
++    qtest_writel(s, EDU_ACK, 1);
++    qtest_writel(s, H2X_RC_H_INT_EN, INTA);
++    g_assert_false(qtest_get_irq(s, 0));
++    qtest_quit(s);
++}
++
++/* Clearing MSI status leaves a pending INTA asserted on the shared line */
++static void test_intx_msi_clear(void)
++{
++    QTestState *s = start();
++
++    qtest_writel(s, H2X_RC_H_INT_EN, INTA);
++    qtest_writel(s, EDU_RAISE, 1);
++    g_assert_true(qtest_get_irq(s, 0));
++    qtest_writel(s, H2X_RC_H_MSI_STS0, 1);
++    g_assert_true(qtest_get_irq(s, 0));
++    qtest_writel(s, EDU_ACK, 1);
++    g_assert_false(qtest_get_irq(s, 0));
++    qtest_quit(s);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    qtest_add_func("/aspeed-pcie/intx/enabled", test_intx_enabled);
++    qtest_add_func("/aspeed-pcie/intx/unmask", test_intx_unmask);
++    qtest_add_func("/aspeed-pcie/intx/unmask-acked", test_intx_unmask_acked);
++    qtest_add_func("/aspeed-pcie/intx/msi-clear", test_intx_msi_clear);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index a50dc00..49c66f0 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -258,6 +258,8 @@ qtests_arm = \
+   (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
+    config_all_devices.has_key('CONFIG_USB_NETWORK') ? ['usb-net-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_ASPEED_UDC') ? ['aspeed-udc-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
++   config_all_devices.has_key('CONFIG_EDU') ? ['aspeed-pcie-intx-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
+    config_all_devices.has_key('CONFIG_USB_EXPORT') and
+    usbredir.found() ? ['usb-export-test'] : []) + \

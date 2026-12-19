@@ -1,0 +1,583 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Build a pinned QEMU release with the patch queue in patches/series.
+#
+# Usage: ./build.sh <step>...   (see usage below; no argument prints it)
+# Environment: JOBS (default 8).
+set -eu
+# shellcheck disable=SC3040
+(set -o pipefail) 2>/dev/null && set -o pipefail
+
+ROOT=$(cd "$(dirname "$0")" && pwd -P)
+cd "$ROOT"
+# shellcheck source=manifest
+. ./manifest
+JOBS=${JOBS:-8}
+PATH=$ROOT/tools/bin:$PATH
+export PATH
+
+die() { echo "build.sh: $*" >&2; exit 1; }
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+check_sha() {
+	[ -f "$1" ] || die "missing file: $1"
+	got=$(sha "$1")
+	[ "$got" = "$2" ] || die "sha256 mismatch for $1: got $got, want $2"
+}
+
+series() {
+	{ sed -e 's/#.*//' -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//' patches/series | grep -v '^$'; } || true
+}
+
+check_series() {
+	seen=
+	for p in $(series); do
+		case $p in
+		.* | *[!A-Za-z0-9._-]*) die "bad patch name in series: $p" ;;
+		*.patch) ;;
+		*) die "series entry is not a .patch file: $p" ;;
+		esac
+		[ -f "patches/$p" ] || die "series names a missing patch: $p"
+		case " $seen " in *" $p "*) die "patch listed twice in series: $p" ;; esac
+		seen="$seen $p"
+	done
+}
+
+# Files in devices/ replace QEMU's default device set for one target each.
+devices() {
+	for f in devices/*-softmmu.mak; do [ -f "$f" ] && basename "$f" .mak; done
+	return 0
+}
+
+# Everything that changes the build beyond the manifest: the patches and the device sets.
+input_hash() {
+	{
+		for p in $(series); do printf '%s %s\n' "$p" "$(sha "patches/$p")"; done
+		for d in $(devices); do printf 'devices/%s.mak %s\n' "$d" "$(sha "devices/$d.mak")"; done
+	} | sha256sum | cut -c1-12
+}
+
+[ -f patches/series ] || die "patches/series is missing"
+check_series
+TAG=$QEMU_VERSION-$(input_hash)
+QDL=$ROOT/dl/qemu-$QEMU_VERSION
+NDL=$ROOT/dl/ninja-$NINJA_VERSION
+DDL=$ROOT/dl/dtc-$DTC_COMMIT
+SRC=$ROOT/src/$TAG
+TREE=$SRC/qemu-$QEMU_VERSION
+BLD=$ROOT/build/$TAG
+OUT=$ROOT/out/$TAG
+LOGS=$ROOT/logs
+mkdir -p "$LOGS"
+
+# Every flag is required: a missing dependency fails configure instead of
+# silently dropping a feature. README.md says why each one is here.
+configure_flags() {
+	printf '%s\n' \
+		"--prefix=$OUT" \
+		"--target-list=$TARGETS" \
+		--disable-download \
+		--without-default-features \
+		--enable-kvm \
+		--enable-tcg \
+		--enable-slirp \
+		--enable-seccomp \
+		--enable-vhost-kernel \
+		--enable-vhost-net \
+		--enable-fdt=internal \
+		--enable-pixman \
+		--enable-tools \
+		--enable-trace-backends=log \
+		--enable-usb-redir \
+		--disable-docs \
+		--disable-rust \
+		--disable-werror
+	for d in $(devices); do echo "--with-devices-${d%-softmmu}=qemu-build"; done
+}
+
+# A download that fails its pin is deleted so the next run fetches afresh.
+verify_or_remove() {
+	got=$(sha "$1")
+	[ "$got" = "$2" ] || { rm -f "$1"; die "sha256 mismatch for $1: got $got, want $2; file removed"; }
+}
+
+fetch_file() { # url dest
+	[ -f "$2" ] && return 0
+	curl -fsSL --proto '=https' --tlsv1.2 -o "$2.part" "$1" || { rm -f "$2.part"; die "download failed: $1"; }
+	mv "$2.part" "$2"
+}
+
+verify_qemu_sig() { # tarball sig
+	gh=$ROOT/tmp/gnupg.$$
+	rm -rf "$gh"
+	mkdir -p "$gh"
+	chmod 700 "$gh"
+	trap 'gpgconf --homedir "$gh" --kill all 2>/dev/null; rm -rf "$gh"' EXIT
+	keyfpr=$(gpg --homedir "$gh" --batch --quiet --with-colons --show-keys "$QEMU_KEY_FILE" | awk -F: '$1=="fpr"{print $10; exit}')
+	[ "$keyfpr" = "$QEMU_KEY_FPR" ] || die "key file fingerprint $keyfpr does not match manifest"
+	gpg --homedir "$gh" --batch --quiet --dearmor -o "$gh/ring.gpg" "$QEMU_KEY_FILE"
+	gpgv --keyring "$gh/ring.gpg" --status-fd 3 "$2" "$1" 3>"$gh/status" 2>"$gh/gpgv.err" || {
+		rm -f "$2"
+		die "signature check failed for $(basename "$1"); signature removed"
+	}
+	sigfpr=$(awk '$2=="VALIDSIG"{print ($12 != "" ? $12 : $3)}' "$gh/status")
+	[ "$sigfpr" = "$QEMU_KEY_FPR" ] || die "$(basename "$1") signed by $sigfpr, want $QEMU_KEY_FPR"
+	gpgconf --homedir "$gh" --kill all 2>/dev/null || true
+	rm -rf "$gh"
+	trap - EXIT
+	echo "signature: good, primary key $sigfpr"
+}
+
+do_fetch() {
+	mkdir -p "$QDL" "$NDL"
+	fetch_file "$QEMU_URL" "$QDL/qemu-$QEMU_VERSION.tar.xz"
+	verify_or_remove "$QDL/qemu-$QEMU_VERSION.tar.xz" "$QEMU_SHA256"
+	fetch_file "$QEMU_SIG_URL" "$QDL/qemu-$QEMU_VERSION.tar.xz.sig"
+	verify_qemu_sig "$QDL/qemu-$QEMU_VERSION.tar.xz" "$QDL/qemu-$QEMU_VERSION.tar.xz.sig"
+	fetch_file "$NINJA_URL" "$NDL/ninja-$NINJA_VERSION.tar.gz"
+	verify_or_remove "$NDL/ninja-$NINJA_VERSION.tar.gz" "$NINJA_SHA256"
+	if [ ! -d "$DDL/.git" ]; then
+		rm -rf "$DDL"
+		mkdir -p "$DDL"
+		git -C "$DDL" init -q
+		git -C "$DDL" fetch -q --depth 1 "$DTC_URL" "$DTC_COMMIT" || { rm -rf "$DDL"; die "dtc fetch failed"; }
+		git -C "$DDL" -c advice.detachedHead=false checkout -q FETCH_HEAD
+	fi
+	[ "$(git -C "$DDL" rev-parse HEAD)" = "$DTC_COMMIT" ] || die "dtc checkout is not $DTC_COMMIT"
+	echo "fetch: all inputs verified"
+}
+
+do_tools() {
+	if [ -x tools/bin/ninja ] && [ "$(tools/bin/ninja --version)" = "$NINJA_VERSION" ]; then
+		return 0
+	fi
+	check_sha "$NDL/ninja-$NINJA_VERSION.tar.gz" "$NINJA_SHA256"
+	rm -rf tools/src
+	mkdir -p tools/src tools/bin
+	tar -xzf "$NDL/ninja-$NINJA_VERSION.tar.gz" -C tools/src
+	(cd "tools/src/ninja-$NINJA_VERSION" && python3 -I configure.py --bootstrap) >"$LOGS/ninja-bootstrap.log" 2>&1 ||
+		die "ninja bootstrap failed, see logs/ninja-bootstrap.log"
+	install -m 755 "tools/src/ninja-$NINJA_VERSION/ninja" tools/bin/ninja
+	[ "$(tools/bin/ninja --version)" = "$NINJA_VERSION" ] || die "bootstrapped ninja reports the wrong version"
+}
+
+do_prepare() {
+	check_sha "$QDL/qemu-$QEMU_VERSION.tar.xz" "$QEMU_SHA256"
+	[ "$(git -C "$DDL" rev-parse HEAD)" = "$DTC_COMMIT" ] || die "dtc checkout is not $DTC_COMMIT"
+	rm -rf "$SRC"
+	mkdir -p "$SRC"
+	trap 'rm -rf "$SRC"' EXIT
+	tar -xJf "$QDL/qemu-$QEMU_VERSION.tar.xz" -C "$SRC"
+	[ -d "$TREE" ] || die "tarball did not unpack to qemu-$QEMU_VERSION"
+	check_sha "$TREE/$MESON_WHEEL" "$MESON_WHEEL_SHA256"
+	wrap=$(awk -F' *= *' '$1=="revision"{print $2}' "$TREE/subprojects/dtc.wrap")
+	[ "$wrap" = "$DTC_COMMIT" ] || die "dtc.wrap pins $wrap, manifest pins $DTC_COMMIT"
+	mkdir "$TREE/subprojects/dtc"
+	git -C "$DDL" archive HEAD | tar -x -C "$TREE/subprojects/dtc"
+	for d in $(devices); do
+		[ -d "$TREE/configs/devices/$d" ] || die "devices/$d.mak names a target QEMU does not have"
+		cp "devices/$d.mak" "$TREE/configs/devices/$d/qemu-build.mak"
+	done
+	log=$LOGS/patch-$TAG.log
+	: >"$log"
+	for p in $(series); do
+		echo "== $p $(sha "patches/$p")" >>"$log"
+		if ! patch -p1 -N --fuzz=0 --batch --no-backup-if-mismatch -d "$TREE" -i "$ROOT/patches/$p" >>"$log" 2>&1; then
+			rm -rf "$SRC"
+			die "patch $p does not apply cleanly to $QEMU_VERSION (see logs/patch-$TAG.log); source tree removed"
+		fi
+		echo "applied: $p"
+	done
+	series >"$SRC/.prepared"
+	trap - EXIT
+}
+
+do_configure() {
+	[ -f "$SRC/.prepared" ] || die "source not prepared; run ./build.sh prepare"
+	rm -rf "$BLD"
+	mkdir -p "$BLD"
+	configure_flags >"$BLD/configure-flags"
+	# shellcheck disable=SC2046
+	(cd "$BLD" && "$TREE/configure" $(cat configure-flags)) >"$LOGS/configure-$TAG.log" 2>&1 ||
+		die "configure failed, see logs/configure-$TAG.log"
+	# The venv sees system site-packages, so a host meson could win over the wheel.
+	want=$(basename "$MESON_WHEEL" | cut -d- -f2)
+	got=$("$BLD/pyvenv/bin/meson" --version)
+	[ "$got" = "$want" ] || die "configure used meson $got, not the bundled $want"
+	grep -q '^ *usb_redir *: enabled$' "$LOGS/configure-$TAG.log" || die "configure did not enable usbredir"
+}
+
+do_build() {
+	[ -f "$BLD/build.ninja" ] || die "not configured; run ./build.sh configure"
+	t0=$(date +%s)
+	ninja -C "$BLD" -j "$JOBS" >"$LOGS/build-$TAG.log" 2>&1 || die "build failed, see logs/build-$TAG.log"
+	echo $(($(date +%s) - t0)) >"$BLD/build-seconds"
+	echo "build: $(cat "$BLD/build-seconds") s with -j$JOBS"
+}
+
+do_install() {
+	[ -f "$BLD/build-seconds" ] || die "not built; run ./build.sh build"
+	rm -rf "$OUT"
+	ninja -C "$BLD" install >"$LOGS/install-$TAG.log" 2>&1 || die "install failed, see logs/install-$TAG.log"
+	cp LICENSE "$OUT/"
+	write_record >"$OUT/BUILD-RECORD"
+	echo "installed: $OUT"
+}
+
+write_record() {
+	echo "tag: $TAG"
+	echo "qemu: $QEMU_VERSION"
+	echo "qemu tarball: $QEMU_URL"
+	echo "qemu sha256: $(sha "$QDL/qemu-$QEMU_VERSION.tar.xz")"
+	echo "qemu signature key: $QEMU_KEY_FPR (verified at fetch)"
+	echo "meson: $("$BLD/pyvenv/bin/meson" --version) from bundled wheel $MESON_WHEEL sha256 $(sha "$TREE/$MESON_WHEEL")"
+	echo "ninja: $NINJA_VERSION from $NINJA_URL sha256 $(sha "$NDL/ninja-$NINJA_VERSION.tar.gz")"
+	echo "dtc: $DTC_URL commit $DTC_COMMIT"
+	echo "host: $(uname -srm)"
+	echo "cc: $(cc --version | head -n 1)"
+	echo "python: $(python3 --version)"
+	echo "libusbredirparser: $(pkg-config --modversion libusbredirparser-0.5)"
+	echo "configure: $TREE/configure $(tr '\n' ' ' <"$BLD/configure-flags")"
+	echo "build seconds: $(cat "$BLD/build-seconds") (-j$JOBS)"
+	echo "input hash: $(input_hash) (patches and device sets)"
+	echo "device sets:"
+	for d in $(devices); do echo "  devices/$d.mak $(sha "devices/$d.mak")"; done
+	echo "patches:"
+	n=0
+	for p in $(series); do
+		echo "  $p $(sha "patches/$p")"
+		n=$((n + 1))
+	done
+	[ "$n" -gt 0 ] || echo "  (none)"
+	echo "binaries:"
+	for b in "$OUT"/bin/*; do echo "  $(basename "$b") $(sha "$b")"; done
+	echo "bundled edk2: $(tr '\n' ' ' <"$TREE/roms/edk2-version")"
+	echo "edk2 firmware (installed .fd, then source .bz2):"
+	for f in "$OUT"/share/qemu/edk2-*; do echo "  $(basename "$f") $(sha "$f")"; done
+	for f in "$TREE"/pc-bios/edk2-*.bz2; do echo "  $(basename "$f") $(sha "$f")"; done
+	echo "edk2 network modules (scripts/edk2-modules.py):"
+	python3 -I scripts/edk2-modules.py "$OUT/share/qemu/edk2-x86_64-code.fd" \
+		"$OUT/share/qemu/edk2-x86_64-secure-code.fd" "$OUT/share/qemu/edk2-aarch64-code.fd" | sed 's/^/  /'
+	echo "disk: src $(du -sh "$SRC" | cut -f1), build $(du -sh "$BLD" | cut -f1), out $(du -sh "$OUT" | cut -f1)"
+}
+
+qmp_script() {
+	printf '%s\n' '{"execute":"qmp_capabilities"}' '{"execute":"query-status"}' \
+		'{"execute":"human-monitor-command","arguments":{"command-line":"info registers"}}' \
+		'{"execute":"quit"}'
+}
+
+check() { # description, then command
+	d=$1
+	shift
+	if "$@" >>"$SMOKE_LOG" 2>&1; then echo "ok   $d"; else echo "FAIL $d"; fi
+}
+
+has_lines() { # output-file pattern...
+	f=$1
+	shift
+	for pat in "$@"; do grep -q -- "$pat" "$f" || { echo "missing: $pat"; return 1; }; done
+}
+
+version_is() { "$1" --version | head -n 1 | grep -q "version $QEMU_VERSION"; }
+
+arm_runs() {
+	qmp_script | timeout 60 "$OUT/bin/qemu-system-arm" -M ast2600-evb -display none -serial null \
+		-monitor none -qmp stdio >"$ST/arm-qmp.out" 2>&1
+	grep -o '"status": "running"\|R15=[0-9a-f]*' "$ST/arm-qmp.out" | head -n 2
+	grep -q '"status": "running"' "$ST/arm-qmp.out" && grep -q 'R15=' "$ST/arm-qmp.out"
+}
+
+arm_usb_redir() {
+	qmp_script | timeout 60 "$OUT/bin/qemu-system-arm" -M ast2600-evb -display none -serial null \
+		-monitor none -chardev null,id=ur0 -device usb-redir,chardev=ur0,bus=usb-bus.0 \
+		-device aspeed.udc-gadget,udc=/machine/soc/udc,bus=usb-bus.1 -qmp stdio >"$ST/arm-usbredir.out" 2>&1
+	grep -q '"status": "running"' "$ST/arm-usbredir.out"
+}
+
+a64_ipmi() {
+	qmp_script | timeout 60 "$OUT/bin/qemu-system-aarch64" -M virt -cpu max -display none -serial null \
+		-monitor none -chardev null,id=ipmi0 -device ipmi-bmc-extern,id=bmc0,chardev=ipmi0 \
+		-device pci-ipmi-kcs,bmc=bmc0 -qmp stdio >"$ST/a64-ipmi.out" 2>&1
+	grep -q '"status": "running"' "$ST/a64-ipmi.out"
+}
+
+# Without an RNG source (virtio-rng, or RDRAND from -cpu host) this OVMF loads no
+# network stack and offers no network boot at all. PXE is off so HTTP is tried first.
+ovmf_http_boot() {
+	accel=tcg
+	[ -r /dev/kvm ] && [ -w /dev/kvm ] && accel=kvm
+	cp "$OUT/share/qemu/edk2-i386-vars.fd" "$ST/vars.fd"
+	: >"$ST/ovmf-serial.log"
+	"$OUT/bin/qemu-system-x86_64" -M q35 -accel "$accel" -m 512 -nodefaults -display none \
+		-drive "if=pflash,format=raw,unit=0,readonly=on,file=$OUT/share/qemu/edk2-x86_64-code.fd" \
+		-drive "if=pflash,format=raw,unit=1,file=$ST/vars.fd" \
+		-netdev user,id=n0 -device virtio-net-pci,netdev=n0,romfile=,bootindex=1 \
+		-device virtio-rng-pci \
+		-fw_cfg name=opt/org.tianocore/IPv4PXESupport,string=no \
+		-fw_cfg name=opt/org.tianocore/IPv6PXESupport,string=no \
+		-serial "file:$ST/ovmf-serial.log" &
+	qpid=$!
+	rc=0
+	# shellcheck disable=SC2016
+	timeout 180 sh -c 'until grep -q "HTTP Boot" "$1"; do sleep 1; done' sh "$ST/ovmf-serial.log" || rc=1
+	kill "$qpid" 2>/dev/null || true
+	wait "$qpid" 2>/dev/null || true
+	echo "accel: $accel"
+	grep -a "HTTP" "$ST/ovmf-serial.log" | head -n 5 || true
+	return $rc
+}
+
+qtest() { # target binary test
+	ninja -C "$BLD" "tests/qtest/$3" >>"$SMOKE_LOG" 2>&1 || return 1
+	(cd "$BLD" && TMPDIR=$QT QTEST_QEMU_BINARY="./qemu-system-$2" "./tests/qtest/$3")
+}
+
+do_smoke() {
+	[ -f "$OUT/BUILD-RECORD" ] || die "not installed; run ./build.sh install"
+	ST=$ROOT/tmp/smoke-$TAG
+	rm -rf "$ST"
+	mkdir -p "$ST"
+	# qtest QMP socket paths must fit in 107 bytes, so qtests run in a short temporary directory.
+	QT=$(mktemp -d /tmp/qbqt.XXXXXX)
+	SMOKE_LOG=$LOGS/smoke-$TAG.log
+	: >"$SMOKE_LOG"
+	{
+		for b in qemu-system-x86_64 qemu-system-aarch64 qemu-system-arm qemu-img; do
+			check "$b reports $QEMU_VERSION" version_is "$OUT/bin/$b"
+		done
+		"$OUT/bin/qemu-system-x86_64" -device help >"$ST/x86-dev" 2>&1
+		"$OUT/bin/qemu-system-x86_64" -M help >"$ST/x86-mach" 2>&1
+		"$OUT/bin/qemu-system-aarch64" -device help >"$ST/a64-dev" 2>&1
+		"$OUT/bin/qemu-system-aarch64" -M help >"$ST/a64-mach" 2>&1
+		"$OUT/bin/qemu-system-arm" -device help >"$ST/arm-dev" 2>&1
+		"$OUT/bin/qemu-system-arm" -M help >"$ST/arm-mach" 2>&1
+		check "x86_64 devices" has_lines "$ST/x86-dev" '"vfio-user-pci"' '"isa-ipmi-kcs"' '"ipmi-bmc-extern"' \
+			'"pxb-pcie"' '"usb-net"' '"igb"' '"virtio-net-pci"' '"qemu-xhci"' '"pcie-root-port"' '"x3130-upstream"' \
+			'"usb-redir"'
+		check "x86_64 machines" has_lines "$ST/x86-mach" '^q35 '
+		check "aarch64 devices" has_lines "$ST/a64-dev" '"vfio-user-pci"' '"usb-net"' '"pcie-root-port"' \
+			'"pci-ipmi-kcs"' '"ipmi-bmc-extern"' '"ipmi-bmc-sim"' \
+			'"usb-redir"'
+		check "aarch64 virt realizes pci-ipmi-kcs with ipmi-bmc-extern" a64_ipmi
+		check "aarch64 machines" has_lines "$ST/a64-mach" '^virt ' '^ast2600-evb '
+		check "arm devices" has_lines "$ST/arm-dev" '"tmp105"' '"at24c-eeprom"' '"emc1413"' '"usb-net"' \
+			'"usb-redir"' '"aspeed.udc-gadget"' '"i2c-extern"' \
+			'"i2c-extern-controller"'
+		check "arm machines" has_lines "$ST/arm-mach" '^ast2600-evb '
+		check "arm ast2600-evb runs with no image (QMP status, registers)" arm_runs
+		check "x86_64 OVMF reaches HTTP boot on user networking" ovmf_http_boot
+		check "arm ast2600-evb realizes usb-redir on EHCI1 and the UDC gadget on EHCI2" arm_usb_redir
+		check "qtest arm aspeed_gpio-test" qtest arm arm aspeed_gpio-test
+		check "qtest arm aspeed_lpc-test" qtest arm arm aspeed_lpc-test
+		check "qtest arm usb-net-test" qtest arm arm usb-net-test
+		check "qtest arm aspeed-udc-test" qtest arm arm aspeed-udc-test
+		check "qtest arm aspeed-udc-mmio-test" qtest arm arm aspeed-udc-mmio-test
+		check "qtest arm aspeed-udc-dma-test" qtest arm arm aspeed-udc-dma-test
+		check "qtest arm usb-export-test" qtest arm arm usb-export-test
+		check "qtest arm aspeed-vhub-test" qtest arm arm aspeed-vhub-test
+		check "qtest arm aspeed-pcie-intx-test" qtest arm arm aspeed-pcie-intx-test
+		check "qtest arm aspeed-emmc-test" qtest arm arm aspeed-emmc-test
+		check "qtest arm aspeed-ftgmac100-test" qtest arm arm aspeed-ftgmac100-test
+		check "qtest arm aspeed-i2c-extern-test" qtest arm arm aspeed-i2c-extern-test
+		check "qtest arm aspeed-i2c-extern-controller-test" qtest arm arm aspeed-i2c-extern-controller-test
+		check "qtest x86_64 ipmi-kcs-test" qtest x86_64 x86_64 ipmi-kcs-test
+		check "qtest x86_64 pcie-placeholder-test" qtest x86_64 x86_64 pcie-placeholder-test
+		check "qtest x86_64 smbios-ep-test" qtest x86_64 x86_64 smbios-ep-test
+		check "qtest x86_64 smbios-ipmi-test" qtest x86_64 x86_64 smbios-ipmi-test
+		check "qtest x86_64 xio3130-test" qtest x86_64 x86_64 xio3130-test
+		check "qtest aarch64 smbios-ep-test" qtest aarch64 aarch64 smbios-ep-test
+		check "qtest aarch64 smbios-ipmi-test" qtest aarch64 aarch64 smbios-ipmi-test
+	} | tee "$OUT/SMOKE"
+	rm -rf "$ST" "$QT"
+	! grep -q '^FAIL' "$OUT/SMOKE" || die "smoke test failed, see logs/smoke-$TAG.log"
+}
+
+# Optional, not part of all or smoke: QEMU functional tests that boot public
+# firmware images (fetched by sha256 into dl/functional on first use) and
+# exercise the USB export end to end.
+FUNCTIONAL_TESTS="arm/test_usb_export.py"
+
+do_functional() {
+	[ -f "$OUT/BUILD-RECORD" ] || die "not installed; run ./build.sh install"
+	[ -x "$BLD/pyvenv/bin/python3" ] || die "no build venv; run ./build.sh configure build"
+	FT=$ROOT/tmp/functional-$TAG
+	rm -rf "$FT"
+	mkdir -p "$FT" "$ROOT/dl/functional"
+	log=$LOGS/functional-$TAG.log
+	: >"$log"
+	for t in $FUNCTIONAL_TESTS; do
+		if (cd "$FT" && env QEMU_TEST_QEMU_BINARY="$OUT/bin/qemu-system-${t%%/*}" MESON_BUILD_ROOT="$FT" \
+			QEMU_TEST_CACHE_DIR="$ROOT/dl/functional" PYTHONPATH="$TREE/python:$TREE/tests/functional" \
+			timeout -s KILL 1800 "$BLD/pyvenv/bin/python3" "$TREE/tests/functional/$t") >"$FT/out" 2>&1; then
+			if grep -q '^ok .*# SKIP' "$FT/out"; then r=skip; else r=ok; fi
+		else
+			r=FAIL
+		fi
+		cat "$FT/out" >>"$log"
+		printf '%-4s functional %s\n' "$r" "$t"
+	done | tee "$OUT/FUNCTIONAL"
+	rm -rf "$FT"
+	! grep -q '^FAIL' "$OUT/FUNCTIONAL" || die "functional tests failed, see logs/functional-$TAG.log"
+}
+
+# Download a release, check its signature against the committed key, and print
+# the manifest lines for it. Changes nothing outside dl/.
+do_pin() {
+	v=$1
+	d=$ROOT/dl/qemu-$v
+	mkdir -p "$d"
+	fetch_file "https://download.qemu.org/qemu-$v.tar.xz" "$d/qemu-$v.tar.xz"
+	fetch_file "https://download.qemu.org/qemu-$v.tar.xz.sig" "$d/qemu-$v.tar.xz.sig"
+	verify_qemu_sig "$d/qemu-$v.tar.xz" "$d/qemu-$v.tar.xz.sig"
+	echo "QEMU_VERSION=$v"
+	echo "QEMU_URL=https://download.qemu.org/qemu-$v.tar.xz"
+	echo "QEMU_SIG_URL=https://download.qemu.org/qemu-$v.tar.xz.sig"
+	echo "QEMU_SHA256=$(sha "$d/qemu-$v.tar.xz")"
+}
+
+git_w() { git -C "$RW" -c user.name=qemu-build -c user.email=qemu-build@localhost -c commit.gpgsign=false "$@"; }
+
+# roms/ holds firmware sources (about half the tree); patches do not touch it.
+import_tree() { # tarball message
+	git_w rm -rq --ignore-unmatch .
+	tar -xJf "$1" -C "$RW" --strip-components=1 --anchored --no-wildcards-match-slash --exclude='*/roms'
+	git_w add -A -f .
+	git_w commit -q -m "$2"
+}
+
+# The pinned release with the series applied as commits, for writing new patches.
+do_worktree() {
+	check_sha "$QDL/qemu-$QEMU_VERSION.tar.xz" "$QEMU_SHA256"
+	RW=$ROOT/tmp/work-$TAG
+	rm -rf "$RW"
+	mkdir -p "$RW"
+	git -C "$RW" init -q -b queue
+	import_tree "$QDL/qemu-$QEMU_VERSION.tar.xz" "qemu $QEMU_VERSION"
+	git_w tag base
+	for p in $(series); do
+		git_w am -q "$ROOT/patches/$p" || die "patch $p is not a git format-patch file or fails on $QEMU_VERSION"
+	done
+	echo "work tree: $RW (commit on branch queue; git format-patch base..queue)"
+}
+
+# Rebase the series from the pinned version onto a newer one in tmp/rebase-<new>.
+# A clean rebase rewrites patches/*.patch in place; a conflict leaves the work tree
+# for manual resolution (see README.md).
+do_rebase() {
+	nv=$1
+	check_sha "$QDL/qemu-$QEMU_VERSION.tar.xz" "$QEMU_SHA256"
+	do_pin "$nv" >/dev/null
+	nd=$ROOT/dl/qemu-$nv
+	RW=$ROOT/tmp/rebase-$nv
+	rm -rf "$RW"
+	mkdir -p "$RW"
+	git -C "$RW" init -q -b queue
+	import_tree "$QDL/qemu-$QEMU_VERSION.tar.xz" "qemu $QEMU_VERSION"
+	git_w tag base
+	for p in $(series); do
+		git_w am -q "$ROOT/patches/$p" || die "patch $p is not a git format-patch file or fails on $QEMU_VERSION"
+	done
+	git_w checkout -q -b upstream base
+	import_tree "$nd/qemu-$nv.tar.xz" "qemu $nv"
+	git_w checkout -q queue
+	if ! git_w rebase -q --onto upstream base queue; then
+		echo "rebase stopped on a conflict in $RW" >&2
+		echo "resolve it there, run git rebase --continue, then ./build.sh rebase-export $nv" >&2
+		exit 1
+	fi
+	do_rebase_export "$nv"
+}
+
+do_rebase_export() {
+	nv=$1
+	RW=$ROOT/tmp/rebase-$nv
+	[ -d "$RW/.git" ] || die "no rebase work tree for $nv"
+	n=$(git_w rev-list --count upstream..queue)
+	[ "$n" -eq "$(series | wc -l)" ] || die "work tree has $n commits, series has $(series | wc -l)"
+	i=0
+	for p in $(series); do
+		i=$((i + 1))
+		c=$(git_w rev-list --reverse upstream..queue | sed -n "${i}p")
+		git_w format-patch -q --no-signature --zero-commit --stdout -1 "$c" >"$ROOT/patches/$p"
+		echo "rebased: $p"
+	done
+	echo "now set the manifest to $nv (./build.sh pin $nv prints the lines) and run ./build.sh all"
+}
+
+# Two archives for distribution, in dist/: the installed tree, and its complete
+# corresponding source, which builds offline (README.md, "Distributing a build").
+do_package() {
+	[ -f "$OUT/SMOKE" ] || die "not smoke-tested; run ./build.sh smoke"
+	! grep -q '^FAIL' "$OUT/SMOKE" || die "the smoke test failed for $TAG"
+	git diff --quiet HEAD -- || die "the work tree has uncommitted changes; the source archive holds the commit"
+	name=qemu-build-$TAG
+	PT=$ROOT/tmp/package-$TAG
+	rm -rf "$PT" dist
+	mkdir -p "$PT/moved" dist
+	# The firmware descriptors name absolute paths under the build's own prefix.
+	pack "$OUT" "$name-linux-x86_64" --exclude='*/share/qemu/firmware'
+	git archive --prefix="$name-source/" HEAD | tar -x -C "$PT"
+	mkdir "$PT/$name-source/dl"
+	cp -R "$QDL" "$NDL" "$DDL" "$PT/$name-source/dl/"
+	pack "$PT/$name-source" "$name-source"
+	(cd dist && sha256sum -- *.tar.xz >SHA256SUMS)
+	# The binaries must find their firmware wherever the archive is unpacked.
+	tar -xJf "dist/$name-linux-x86_64.tar.xz" -C "$PT/moved"
+	for b in x86_64 aarch64 arm; do
+		dirs=$("$PT/moved/$name-linux-x86_64/bin/qemu-system-$b" -L help)
+		case $dirs in *"$OUT"*) die "the moved qemu-system-$b looks for firmware in $OUT" ;; esac
+		echo "$dirs" | grep -q "^$PT/moved/.*/share/qemu\$" || die "the moved qemu-system-$b does not find its firmware"
+	done
+	rm -rf "$PT"
+	cat dist/SHA256SUMS
+}
+
+pack() { # directory name [tar option...]
+	dir=$1 base=$2
+	shift 2
+	tar -c --sort=name --owner=0 --group=0 --numeric-owner "$@" \
+		-C "$(dirname "$dir")" --transform="flags=r;s,^$(basename "$dir"),$base," "$(basename "$dir")" |
+		xz -T "$JOBS" >"dist/$base.tar.xz"
+}
+
+# tmp/ is kept: it may hold clones and work trees.
+do_clean() { rm -rf src build logs; }
+
+usage() {
+	cat >&2 <<-EOF
+		usage: ./build.sh <step>...
+		  steps, run in the order given: fetch tools prepare configure build install smoke clean tag worktree
+		  functional package (optional, after smoke; see README.md)
+		  all = fetch tools prepare configure build install smoke
+		  ./build.sh pin|rebase|rebase-export <version>
+		environment: JOBS (default 8)
+	EOF
+	exit 2
+}
+
+[ $# -gt 0 ] || usage
+for step in "$@"; do
+	case $step in
+	fetch) do_fetch ;;
+	tools) do_tools ;;
+	prepare) do_prepare ;;
+	configure) do_configure ;;
+	build) do_build ;;
+	install) do_install ;;
+	smoke) do_smoke ;;
+	functional) do_functional ;;
+	package) do_package ;;
+	all) do_fetch && do_tools && do_prepare && do_configure && do_build && do_install && do_smoke ;;
+	clean) do_clean ;;
+	tag) echo "$TAG" ;;
+	worktree) do_worktree ;;
+	pin | rebase | rebase-export)
+		[ $# -eq 2 ] || die "usage: ./build.sh $step <version>"
+		case $2 in *[!0-9a-z.-]* | "") die "bad version: $2" ;; esac
+		"do_$(echo "$step" | tr - _)" "$2"
+		exit 0
+		;;
+	help | -h | --help) usage ;;
+	*) die "unknown step: $step" ;;
+	esac
+done

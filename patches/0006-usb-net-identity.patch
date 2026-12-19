@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 08:05:38 -0500
+Subject: [PATCH] hw/usb/dev-network: make the USB vendor, product and strings
+ settable
+
+usb-net always presents itself as 0525:a4a2 (the NetChip Ethernet/RNDIS
+gadget IDs) with the manufacturer "QEMU" and the product "RNDIS/QEMU USB
+Network Device".  Some host software finds a USB NIC by its vendor and
+product IDs or its strings, for example a host-side Redfish Host
+Interface NIC that a BMC exposes over USB.  The stock build cannot
+present any other identity: the IDs and strings come from a const
+descriptor table, and only the serial string can be set, through the
+generic USB device "serial" property.
+
+Add "vendor-id", "product-id", "manufacturer" and "product" properties.
+realize copies the descriptor for the selected usb_version into the
+device state and sets the IDs there, so full and high speed, and both
+the RNDIS and the CDC ECM configuration, report the same identity.  The
+defaults are the old values, so existing command lines see no change.
+The IDs are rejected at realize when above 0xffff, and the strings when
+longer than 126 characters, which is the most a string descriptor's
+one-byte length can describe.
+
+The qtest reads the device descriptor and its strings on the AST2600
+EHCI: the defaults, set values in both configurations, and the realize
+errors.
+---
+ hw/usb/dev-network.c       |  46 +++++++++++-
+ tests/qtest/usb-net-test.c | 141 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 185 insertions(+), 2 deletions(-)
+
+diff --git a/hw/usb/dev-network.c b/hw/usb/dev-network.c
+index bea70d0..9ffd2dd 100644
+--- a/hw/usb/dev-network.c
++++ b/hw/usb/dev-network.c
+@@ -51,6 +51,9 @@
+ #define RNDIS_VENDOR_NUM        0x0525  /* NetChip */
+ #define RNDIS_PRODUCT_NUM       0xa4a2  /* Ethernet/RNDIS Gadget */
+ 
++/* usb_desc_string() puts bLength, 2 + 2 * strlen, in one byte */
++#define USB_NET_STRING_MAX      126
++
+ enum usbstring_idx {
+     STRING_MANUFACTURER         = 1,
+     STRING_PRODUCT,
+@@ -831,6 +834,11 @@ struct USBNetState {
+ 
+     uint16_t connection;
+     uint32_t usb_version;
++    uint32_t id_vendor;
++    uint32_t id_product;
++    char *manufacturer;
++    char *product;
++    USBDesc desc;
+ 
+     unsigned int out_ptr;
+     uint8_t out_buf[2048];
+@@ -1563,25 +1571,54 @@ static NetClientInfo net_usbnet_info = {
+     .cleanup = usbnet_cleanup,
+ };
+ 
++static bool usb_net_check_string(const char *name, const char *str,
++                                 Error **errp)
++{
++    if (str && strlen(str) > USB_NET_STRING_MAX) {
++        error_setg(errp, "usb-net %s is longer than %d characters",
++                   name, USB_NET_STRING_MAX);
++        return false;
++    }
++    return true;
++}
++
+ static void usb_net_realize(USBDevice *dev, Error **errp)
+ {
+     USBNetState *s = USB_NET(dev);
+ 
+     switch (s->usb_version) {
+     case 1:
+-        dev->usb_desc = &desc_net;
++        s->desc = desc_net;
+         break;
+     case 2:
+-        dev->usb_desc = &desc_net_high;
++        s->desc = desc_net_high;
+         break;
+     default:
+         error_setg(errp, "Invalid usb version %u for usb-net device",
+                    s->usb_version);
+         return;
+     }
++    if (s->id_vendor > 0xffff || s->id_product > 0xffff) {
++        error_setg(errp, "usb-net vendor-id and product-id must be at most "
++                   "0xffff");
++        return;
++    }
++    if (!usb_net_check_string("manufacturer", s->manufacturer, errp) ||
++        !usb_net_check_string("product", s->product, errp)) {
++        return;
++    }
++    s->desc.id.idVendor = s->id_vendor;
++    s->desc.id.idProduct = s->id_product;
++    dev->usb_desc = &s->desc;
+ 
+     usb_desc_create_serial(dev);
+     usb_desc_init(dev);
++    if (s->manufacturer) {
++        usb_desc_set_string(dev, STRING_MANUFACTURER, s->manufacturer);
++    }
++    if (s->product) {
++        usb_desc_set_string(dev, STRING_PRODUCT, s->product);
++    }
+ 
+     s->rndis_state = RNDIS_UNINITIALIZED;
+     QTAILQ_INIT(&s->rndis_resp);
+@@ -1629,6 +1666,11 @@ static const VMStateDescription vmstate_usb_net = {
+ static const Property net_properties[] = {
+     DEFINE_NIC_PROPERTIES(USBNetState, conf),
+     DEFINE_PROP_UINT32("usb_version", USBNetState, usb_version, 1),
++    DEFINE_PROP_UINT32("vendor-id", USBNetState, id_vendor, RNDIS_VENDOR_NUM),
++    DEFINE_PROP_UINT32("product-id", USBNetState, id_product,
++                       RNDIS_PRODUCT_NUM),
++    DEFINE_PROP_STRING("manufacturer", USBNetState, manufacturer),
++    DEFINE_PROP_STRING("product", USBNetState, product),
+ };
+ 
+ static void usb_net_class_initfn(ObjectClass *klass, const void *data)
+diff --git a/tests/qtest/usb-net-test.c b/tests/qtest/usb-net-test.c
+index 13c9421..bceb752 100644
+--- a/tests/qtest/usb-net-test.c
++++ b/tests/qtest/usb-net-test.c
+@@ -39,7 +39,9 @@
+ #define QTD_TOGGLE              (1u << 31)
+ #define QTD_BYTES(t)            (((t) >> 16) & 0x7fff)
+ 
++#define USB_DT_DEVICE           1
+ #define USB_DT_CONFIG           2
++#define USB_DT_STRING           3
+ #define USB_DT_OTHER_SPEED      7
+ #define USB_DT_ENDPOINT         5
+ #define DESC_LEN                255
+@@ -156,6 +158,30 @@ static int get_descriptor(QTestState *qts, uint8_t type, uint8_t *out)
+     return control(qts, req, out);
+ }
+ 
++/* Reads string descriptor @index in US English, as ASCII. */
++static char *get_string(QTestState *qts, uint8_t index)
++{
++    const uint8_t req[8] = { 0x80, 6, index, USB_DT_STRING, 0x09, 0x04,
++                             DESC_LEN, 0 };
++    uint8_t d[DESC_LEN];
++    char *str;
++    int len, i;
++
++    g_assert_cmpint(index, !=, 0);
++    len = control(qts, req, d);
++    g_assert_cmpint(len, >=, 2);
++    g_assert_cmpint(d[0], ==, len);
++    g_assert_cmpint(d[1], ==, USB_DT_STRING);
++    g_assert_cmpint(len % 2, ==, 0);
++    str = g_malloc(len / 2);
++    for (i = 2; i < len; i += 2) {
++        g_assert_cmpint(d[i + 1], ==, 0);
++        str[i / 2 - 1] = d[i];
++    }
++    str[len / 2 - 1] = 0;
++    return str;
++}
++
+ /* Checks the status and bulk endpoints of the first configuration. */
+ static void check_endpoints(const uint8_t *d, int len, uint8_t type,
+                             uint16_t bulk_mps, uint8_t int_interval)
+@@ -346,6 +372,116 @@ static void test_default_full_speed_refused(void)
+     qtest_quit(qts);
+ }
+ 
++static void check_identity(QTestState *qts, uint16_t vendor, uint16_t product,
++                           const char *mfr, const char *prod,
++                           const char *serial, bool serial_prefix)
++{
++    uint8_t d[DESC_LEN];
++    g_autofree char *got_mfr = NULL;
++    g_autofree char *got_prod = NULL;
++    g_autofree char *got_serial = NULL;
++
++    g_assert_cmpint(get_descriptor(qts, USB_DT_DEVICE, d), ==, 18);
++    g_assert_cmpint(d[1], ==, USB_DT_DEVICE);
++    g_assert_cmphex(d[8] | d[9] << 8, ==, vendor);
++    g_assert_cmphex(d[10] | d[11] << 8, ==, product);
++    got_mfr = get_string(qts, d[14]);
++    got_prod = get_string(qts, d[15]);
++    got_serial = get_string(qts, d[16]);
++    g_assert_cmpstr(got_mfr, ==, mfr);
++    g_assert_cmpstr(got_prod, ==, prod);
++    if (serial_prefix) {
++        g_assert_true(g_str_has_prefix(got_serial, serial));
++    } else {
++        g_assert_cmpstr(got_serial, ==, serial);
++    }
++}
++
++static void test_identity_default(void)
++{
++    QTestState *qts = start();
++    QDict *resp;
++
++    resp = add_usb_net(qts, 2);
++    g_assert(qdict_haskey(resp, "return"));
++    qobject_unref(resp);
++    port_reset(qts);
++
++    check_identity(qts, 0x0525, 0xa4a2, "QEMU",
++                   "RNDIS/QEMU USB Network Device", "1-", true);
++
++    qtest_quit(qts);
++}
++
++static void test_identity_set(void)
++{
++    const uint8_t set_rndis[8] = { 0x00, 9, 2, 0, 0, 0, 0, 0 };
++    const uint8_t set_ecm[8] = { 0x00, 9, 1, 0, 0, 0, 0, 0 };
++    g_autofree char *mfr = g_strnfill(126, 'm');
++    QTestState *qts = start();
++    QDict *resp;
++
++    resp = qtest_qmp(qts, "{'execute': 'device_add', 'arguments': {"
++                     " 'driver': 'usb-net', 'bus': '" EHCI1_BUS "',"
++                     " 'usb_version': 2, 'vendor-id': 43981,"
++                     " 'product-id': 65535, 'manufacturer': %s,"
++                     " 'product': 'Example Host NIC', 'serial': 'SN-42'}}",
++                     mfr);
++    g_assert(qdict_haskey(resp, "return"));
++    qobject_unref(resp);
++    port_reset(qts);
++
++    check_identity(qts, 0xabcd, 0xffff, mfr, "Example Host NIC", "SN-42",
++                   false);
++    control(qts, set_rndis, NULL);
++    check_identity(qts, 0xabcd, 0xffff, mfr, "Example Host NIC", "SN-42",
++                   false);
++    control(qts, set_ecm, NULL);
++    check_identity(qts, 0xabcd, 0xffff, mfr, "Example Host NIC", "SN-42",
++                   false);
++
++    qtest_quit(qts);
++}
++
++static void test_identity_bad_id(void)
++{
++    const char *const props[] = { "vendor-id", "product-id" };
++    QTestState *qts = start();
++    QDict *resp;
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(props); i++) {
++        resp = qtest_qmp(qts, "{'execute': 'device_add', 'arguments': {"
++                         " 'driver': 'usb-net', 'bus': '" EHCI1_BUS "',"
++                         " 'usb_version': 2, %s: 65536}}", props[i]);
++        g_assert(strstr(error_desc(resp), "must be at most 0xffff"));
++        qobject_unref(resp);
++        g_assert_false(port_connected(qts));
++    }
++
++    qtest_quit(qts);
++}
++
++static void test_identity_long_string(void)
++{
++    const char *const props[] = { "manufacturer", "product" };
++    g_autofree char *str = g_strnfill(127, 's');
++    QTestState *qts = start();
++    QDict *resp;
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(props); i++) {
++        resp = qtest_qmp(qts, "{'execute': 'device_add', 'arguments': {"
++                         " 'driver': 'usb-net', 'bus': '" EHCI1_BUS "',"
++                         " 'usb_version': 2, %s: %s}}", props[i], str);
++        g_assert(strstr(error_desc(resp), "longer than 126 characters"));
++        qobject_unref(resp);
++        g_assert_false(port_connected(qts));
++    }
++
++    qtest_quit(qts);
++}
++
+ static void test_bad_usb_version(void)
+ {
+     QTestState *qts = start();
+@@ -376,6 +512,11 @@ int main(int argc, char **argv)
+     qtest_add_func("/usb-net/ehci/default-full-speed-refused",
+                    test_default_full_speed_refused);
+     qtest_add_func("/usb-net/ehci/bad-usb-version", test_bad_usb_version);
++    qtest_add_func("/usb-net/ehci/identity-default", test_identity_default);
++    qtest_add_func("/usb-net/ehci/identity-set", test_identity_set);
++    qtest_add_func("/usb-net/ehci/identity-bad-id", test_identity_bad_id);
++    qtest_add_func("/usb-net/ehci/identity-long-string",
++                   test_identity_long_string);
+ 
+     return g_test_run();
+ }

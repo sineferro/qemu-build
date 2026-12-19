@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 09:10:38 -0500
+Subject: [PATCH 1/2] hw/pci-bridge/xio3130: add x-speed and x-width to the
+ switch ports
+
+pcie-root-port takes x-speed and x-width to set the link it advertises,
+but the TI X3130 switch ports, the only PCIe switch in QEMU outside CXL,
+have no such properties. The upstream port always reports 2.5GT/s x1 in
+LnkCap and LnkSta. The downstream port never fills its PCIESlot speed
+and width, so pcie_cap_init() writes zeros into LnkCap: no supported
+speed and width x0, which lspci prints as "unknown" and "x0" with the
+LnkSta it reflects from the device below marked "overdriven".
+
+A root port's LnkSta mirrors the upstream port below it, so every
+endpoint behind a switch sits under a 2.5GT/s x1 link whatever the root
+port and endpoint advertise, and Linux logs "limited by 2.5 GT/s PCIe
+x1 link" for each of them. The stock build cannot present a faster
+link through a switch at all.
+
+Add x-speed and x-width to both ports, with the property types and
+names of pcie-root-port. The upstream port fills LnkCap, LnkCap2 and
+LnkSta like an endpoint (pcie_cap_fill_link_ep_usp(), as
+cxl-upstream does). The downstream port uses the PCIESlot fields, so
+pcie_cap_init() fills LnkCap and LnkCap2, and LnkSta keeps following
+the device below, clamped to the port's capability.
+
+Defaults are 2.5GT/s x1. For the upstream port that is the current
+behaviour, byte for byte. For the downstream port it replaces the
+invalid zero LnkCap with 2.5GT/s x1, the same value pcie-root-port's
+instance_post_init gives a root port that sets no speed; LnkSta and
+every other bit are unchanged. A guest therefore sees a different
+LnkCap on a default downstream port, and migration from a build
+without this patch fails on that register for machines with such a
+port. Upstream this would need a compat property for older machine
+types.
+
+The qtest builds root port, upstream port and downstream port with
+explicit bus numbers, checks the configured LnkCap, LnkCap2 and LnkSta
+of both ports and that the root port then mirrors the upstream port,
+the defaults, that a downstream port still reports the narrower link
+of an e1000e below it, and that link values outside the enums are
+refused.
+---
+ MAINTAINERS                        |   1 +
+ hw/pci-bridge/xio3130_downstream.c |   5 +
+ hw/pci-bridge/xio3130_upstream.c   |  26 +++-
+ tests/qtest/meson.build            |   1 +
+ tests/qtest/xio3130-test.c         | 195 +++++++++++++++++++++++++++++
+ 5 files changed, 227 insertions(+), 1 deletion(-)
+ create mode 100644 tests/qtest/xio3130-test.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index af39c82..bdf1a6b 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -2228,6 +2228,7 @@ F: qapi/pci.json
+ F: docs/pci*
+ F: docs/specs/*pci*
+ F: docs/system/sriov.rst
++F: tests/qtest/xio3130-test.c
+ 
+ ARM PCI Hotplug
+ M: Gustavo Romero <gustavo.romero@linaro.org>
+diff --git a/hw/pci-bridge/xio3130_downstream.c b/hw/pci-bridge/xio3130_downstream.c
+index 0c3fed3..4b9763f 100644
+--- a/hw/pci-bridge/xio3130_downstream.c
++++ b/hw/pci-bridge/xio3130_downstream.c
+@@ -25,6 +25,7 @@
+ #include "hw/pci/pcie.h"
+ #include "hw/pci/pcie_port.h"
+ #include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
+ #include "migration/vmstate.h"
+ #include "qapi/error.h"
+ #include "qemu/module.h"
+@@ -137,6 +138,10 @@ static void xio3130_downstream_exitfn(PCIDevice *d)
+ static const Property xio3130_downstream_props[] = {
+     DEFINE_PROP_BIT(COMPAT_PROP_PCP, PCIDevice, cap_present,
+                     QEMU_PCIE_SLTCAP_PCP_BITNR, true),
++    DEFINE_PROP_PCIE_LINK_SPEED("x-speed", PCIESlot,
++                                speed, PCIE_LINK_SPEED_2_5),
++    DEFINE_PROP_PCIE_LINK_WIDTH("x-width", PCIESlot,
++                                width, PCIE_LINK_WIDTH_1),
+ };
+ 
+ static const VMStateDescription vmstate_xio3130_downstream = {
+diff --git a/hw/pci-bridge/xio3130_upstream.c b/hw/pci-bridge/xio3130_upstream.c
+index 40057b7..9165189 100644
+--- a/hw/pci-bridge/xio3130_upstream.c
++++ b/hw/pci-bridge/xio3130_upstream.c
+@@ -24,6 +24,8 @@
+ #include "hw/pci/msi.h"
+ #include "hw/pci/pcie.h"
+ #include "hw/pci/pcie_port.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
+ #include "migration/vmstate.h"
+ #include "qemu/module.h"
+ 
+@@ -38,6 +40,16 @@
+ #define XIO3130_EXP_OFFSET              0x90
+ #define XIO3130_AER_OFFSET              0x100
+ 
++#define TYPE_XIO3130_UPSTREAM "x3130-upstream"
++OBJECT_DECLARE_SIMPLE_TYPE(XIO3130UpstreamState, XIO3130_UPSTREAM)
++
++struct XIO3130UpstreamState {
++    PCIEPort parent_obj;
++
++    PCIExpLinkSpeed speed;
++    PCIExpLinkWidth width;
++};
++
+ static void xio3130_upstream_write_config(PCIDevice *d, uint32_t address,
+                                           uint32_t val, int len)
+ {
+@@ -56,6 +68,7 @@ static void xio3130_upstream_reset(DeviceState *qdev)
+ 
+ static void xio3130_upstream_realize(PCIDevice *d, Error **errp)
+ {
++    XIO3130UpstreamState *s = XIO3130_UPSTREAM(d);
+     PCIEPort *p = PCIE_PORT(d);
+     int rc;
+ 
+@@ -83,6 +96,8 @@ static void xio3130_upstream_realize(PCIDevice *d, Error **errp)
+     if (rc < 0) {
+         goto err_msi;
+     }
++    /* An upstream port reports its link like an endpoint does. */
++    pcie_cap_fill_link_ep_usp(d, s->width, s->speed, false);
+     pcie_cap_flr_init(d);
+     pcie_cap_deverr_init(d);
+ 
+@@ -123,6 +138,13 @@ static const VMStateDescription vmstate_xio3130_upstream = {
+     }
+ };
+ 
++static const Property xio3130_upstream_props[] = {
++    DEFINE_PROP_PCIE_LINK_SPEED("x-speed", XIO3130UpstreamState,
++                                speed, PCIE_LINK_SPEED_2_5),
++    DEFINE_PROP_PCIE_LINK_WIDTH("x-width", XIO3130UpstreamState,
++                                width, PCIE_LINK_WIDTH_1),
++};
++
+ static void xio3130_upstream_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+@@ -138,11 +160,13 @@ static void xio3130_upstream_class_init(ObjectClass *klass, const void *data)
+     dc->desc = "TI X3130 Upstream Port of PCI Express Switch";
+     device_class_set_legacy_reset(dc, xio3130_upstream_reset);
+     dc->vmsd = &vmstate_xio3130_upstream;
++    device_class_set_props(dc, xio3130_upstream_props);
+ }
+ 
+ static const TypeInfo xio3130_upstream_info = {
+-    .name          = "x3130-upstream",
++    .name          = TYPE_XIO3130_UPSTREAM,
+     .parent        = TYPE_PCIE_PORT,
++    .instance_size = sizeof(XIO3130UpstreamState),
+     .class_init    = xio3130_upstream_class_init,
+     .interfaces = (const InterfaceInfo[]) {
+         { INTERFACE_PCIE_DEVICE },
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 91e334c..572054e 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -78,6 +78,7 @@ qtests_i386 = \
+   (config_all_devices.has_key('CONFIG_HDA') ? ['intel-hda-test'] : []) +                    \
+   (config_all_devices.has_key('CONFIG_I82801B11') ? ['i82801b11-test'] : []) +             \
+   (config_all_devices.has_key('CONFIG_IOH3420') ? ['ioh3420-test'] : []) +                  \
++  (config_all_devices.has_key('CONFIG_XIO3130') ? ['xio3130-test'] : []) +                  \
+   (config_all_devices.has_key('CONFIG_LPC_ICH9') ? ['lpc-ich9-test'] : []) +              \
+   (config_all_devices.has_key('CONFIG_MC146818RTC') ? ['rtc-test'] : []) +                  \
+   (config_all_devices.has_key('CONFIG_USB_UHCI') ? ['usb-hcd-uhci-test'] : []) +            \
+diff --git a/tests/qtest/xio3130-test.c b/tests/qtest/xio3130-test.c
+new file mode 100644
+index 0000000..a991fe0
+--- /dev/null
++++ b/tests/qtest/xio3130-test.c
+@@ -0,0 +1,195 @@
++/*
++ * QTest testcase for the link properties of the TI X3130 switch ports
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "qobject/qdict.h"
++#include "hw/pci/pci_regs.h"
++#include "hw/pci-host/q35.h"
++
++#define ECAM_BASE       MCH_HOST_BRIDGE_PCIEXBAR_DEFAULT
++#define RP              0
++#define USP             1
++#define DSP             2
++#define LNK_MASK        (PCI_EXP_LNKCAP_SLS | PCI_EXP_LNKCAP_MLW)
++#define LNK(speed, width) ((speed) | ((width) << 4))
++
++/* Each port is the only function on its bus, at 0.0 except the root port. */
++static uint64_t ecam(int bus, int off)
++{
++    int devfn = bus == RP ? PCI_DEVFN(4, 0) : 0;
++
++    return ECAM_BASE + (bus << 20) + (devfn << 12) + off;
++}
++
++static void set_buses(QTestState *qts, int bus)
++{
++    qtest_writel(qts, ecam(bus, PCI_PRIMARY_BUS),
++                 bus | ((bus + 1) << 8) | (3 << 16));
++}
++
++/*
++ * pcie.0 - root port 00:04.0 - upstream port 01:00.0 - downstream port
++ * 02:00.0 - bus 3. No firmware runs, so set MMCONFIG and the bus numbers
++ * by hand.
++ */
++static QTestState *start(const char *rp, const char *usp, const char *dsp,
++                         const char *below)
++{
++    QTestState *qts = qtest_initf("-M q35 "
++        "-device pcie-root-port,id=rp,addr=04.0%s "
++        "-device x3130-upstream,id=usp,bus=rp%s "
++        "-device xio3130-downstream,id=dsp,bus=usp,chassis=1,slot=1%s %s",
++        rp, usp, dsp, below);
++
++    qtest_outl(qts, 0xcf8, 0x80000000 | MCH_HOST_BRIDGE_PCIEXBAR);
++    qtest_outl(qts, 0xcfc, ECAM_BASE | MCH_HOST_BRIDGE_PCIEXBAREN);
++    set_buses(qts, RP);
++    set_buses(qts, USP);
++    set_buses(qts, DSP);
++    return qts;
++}
++
++static int exp_cap(QTestState *qts, int bus)
++{
++    int pos = qtest_readb(qts, ecam(bus, PCI_CAPABILITY_LIST));
++
++    while (pos) {
++        if (qtest_readb(qts, ecam(bus, pos)) == PCI_CAP_ID_EXP) {
++            return pos;
++        }
++        pos = qtest_readb(qts, ecam(bus, pos + PCI_CAP_LIST_NEXT));
++    }
++    g_assert_not_reached();
++}
++
++static uint32_t lnkcap(QTestState *qts, int bus)
++{
++    return qtest_readl(qts, ecam(bus, exp_cap(qts, bus) + PCI_EXP_LNKCAP));
++}
++
++static uint16_t lnksta(QTestState *qts, int bus)
++{
++    return qtest_readw(qts, ecam(bus, exp_cap(qts, bus) + PCI_EXP_LNKSTA));
++}
++
++static uint32_t lnkcap2(QTestState *qts, int bus)
++{
++    return qtest_readl(qts, ecam(bus, exp_cap(qts, bus) + PCI_EXP_LNKCAP2));
++}
++
++static void test_set(void)
++{
++    QTestState *qts = start(",x-speed=32,x-width=16",
++                            ",x-speed=32,x-width=16",
++                            ",x-speed=16,x-width=8", "");
++
++    g_assert_cmphex(lnkcap(qts, USP) & LNK_MASK, ==,
++                    LNK(PCI_EXP_LNKCAP_SLS_32_0GB, 16));
++    g_assert_cmphex(lnksta(qts, USP) & LNK_MASK, ==,
++                    LNK(PCI_EXP_LNKSTA_CLS_32_0GB, 16));
++    g_assert_cmphex(lnkcap2(qts, USP) & PCI_EXP_LNKCAP2_SLS, ==,
++                    PCI_EXP_LNKCAP2_SLS_2_5GB | PCI_EXP_LNKCAP2_SLS_5_0GB |
++                    PCI_EXP_LNKCAP2_SLS_8_0GB | PCI_EXP_LNKCAP2_SLS_16_0GB |
++                    PCI_EXP_LNKCAP2_SLS_32_0GB);
++    /* The root port above now mirrors the upstream port's link. */
++    g_assert_cmphex(lnksta(qts, RP) & LNK_MASK, ==,
++                    LNK(PCI_EXP_LNKSTA_CLS_32_0GB, 16));
++
++    g_assert_cmphex(lnkcap(qts, DSP) & LNK_MASK, ==,
++                    LNK(PCI_EXP_LNKCAP_SLS_16_0GB, 8));
++    g_assert_cmphex(lnkcap(qts, DSP) & PCI_EXP_LNKCAP_LBNC, !=, 0);
++    /* An empty downstream port reports its own capability. */
++    g_assert_cmphex(lnksta(qts, DSP) & LNK_MASK, ==,
++                    LNK(PCI_EXP_LNKSTA_CLS_16_0GB, 8));
++    g_assert_cmphex(lnkcap2(qts, DSP) & PCI_EXP_LNKCAP2_SLS, ==,
++                    PCI_EXP_LNKCAP2_SLS_2_5GB | PCI_EXP_LNKCAP2_SLS_5_0GB |
++                    PCI_EXP_LNKCAP2_SLS_8_0GB | PCI_EXP_LNKCAP2_SLS_16_0GB);
++    qtest_quit(qts);
++}
++
++static void test_default(void)
++{
++    QTestState *qts = start(",x-speed=32,x-width=16", "", "", "");
++
++    /* The upstream port is unchanged: 2.5GT/s x1. */
++    g_assert_cmphex(lnkcap(qts, USP) & LNK_MASK, ==,
++                    LNK(PCI_EXP_LNKCAP_SLS_2_5GB, 1));
++    g_assert_cmphex(lnksta(qts, USP) & LNK_MASK, ==,
++                    LNK(PCI_EXP_LNKSTA_CLS_2_5GB, 1));
++    g_assert_cmphex(lnkcap2(qts, USP), ==, 0);
++    g_assert_cmphex(lnksta(qts, RP) & LNK_MASK, ==,
++                    LNK(PCI_EXP_LNKSTA_CLS_2_5GB, 1));
++
++    /* The downstream port's LnkCap was 0 (no speed, x0); now 2.5GT/s x1. */
++    g_assert_cmphex(lnkcap(qts, DSP) & LNK_MASK, ==,
++                    LNK(PCI_EXP_LNKCAP_SLS_2_5GB, 1));
++    g_assert_cmphex(lnkcap(qts, DSP) &
++                    (PCI_EXP_LNKCAP_LBNC | PCI_EXP_LNKCAP_DLLLARC), ==, 0);
++    g_assert_cmphex(lnksta(qts, DSP) & LNK_MASK, ==,
++                    LNK(PCI_EXP_LNKSTA_CLS_2_5GB, 1));
++    g_assert_cmphex(lnkcap2(qts, DSP), ==, 0);
++    qtest_quit(qts);
++}
++
++/* A downstream port still reports the narrower link of the device below. */
++static void test_endpoint(void)
++{
++    QTestState *qts;
++
++    if (!qtest_has_device("e1000e")) {
++        g_test_skip("e1000e not available");
++        return;
++    }
++    qts = start("", "", ",x-speed=32,x-width=16",
++                "-device e1000e,bus=dsp,netdev=n -netdev user,id=n");
++    g_assert_cmphex(lnkcap(qts, DSP) & LNK_MASK, ==,
++                    LNK(PCI_EXP_LNKCAP_SLS_32_0GB, 16));
++    g_assert_cmphex(lnksta(qts, DSP) & LNK_MASK, ==,
++                    LNK(PCI_EXP_LNKSTA_CLS_2_5GB, 1));
++    qtest_quit(qts);
++}
++
++static void plug_fails(QTestState *qts, const char *driver, const char *prop,
++                       const char *value)
++{
++    QDict *resp = qtest_qmp(qts, "{'execute': 'device_add', 'arguments': "
++                            "{'driver': %s, 'bus': 'rp', %s: %s}}",
++                            driver, prop, value);
++    QDict *err = qdict_get_qdict(resp, "error");
++
++    g_assert_nonnull(err);
++    g_assert_nonnull(strstr(qdict_get_str(err, "desc"), prop));
++    qobject_unref(resp);
++}
++
++static void test_invalid(void)
++{
++    QTestState *qts = qtest_init("-M q35 -device pcie-root-port,id=rp");
++    QDict *resp;
++
++    plug_fails(qts, "x3130-upstream", "x-speed", "7");
++    plug_fails(qts, "x3130-upstream", "x-width", "3");
++    plug_fails(qts, "xio3130-downstream", "x-speed", "1");
++    plug_fails(qts, "xio3130-downstream", "x-width", "64");
++
++    resp = qtest_qmp(qts, "{'execute': 'device_add', 'arguments': "
++                     "{'driver': 'x3130-upstream', 'bus': 'rp', "
++                     "'x-speed': '64', 'x-width': '32'}}");
++    g_assert_false(qdict_haskey(resp, "error"));
++    qobject_unref(resp);
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/xio3130/link/set", test_set);
++    qtest_add_func("/xio3130/link/default", test_default);
++    qtest_add_func("/xio3130/link/endpoint", test_endpoint);
++    qtest_add_func("/xio3130/link/invalid", test_invalid);
++    return g_test_run();
++}

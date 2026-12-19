@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Fri, 27 Nov 2026 22:40:46 -0500
+Subject: [PATCH] hw/misc/aspeed_lpc: Let the host side set the KCS
+ command/data bit
+
+The KCS registers of the Aspeed LPC controller are exposed as QOM
+properties (idrN, odrN, strN) so that something outside the guest can
+play the host side of a KCS channel over QMP. Writes to strN are
+dropped, though, so the C/D bit of the status register is never set.
+
+A KCS host writes control codes (WRITE_START, WRITE_END, READ, ABORT)
+to the command register and message bytes to the data register; the
+BMC tells them apart by C/D (IPMI v2.0, section 9). With C/D stuck at
+zero every byte looks like data, a BMC never sees WRITE_START, and no
+request can be framed. The stock build therefore cannot drive IPMI
+over KCS from outside the guest at all.
+
+Let a strN write set or clear C/D only, leaving IBF, OBF and the state
+bits, which belong to the BMC, untouched. A host then marks a byte by
+writing strN before idrN, as a real host's choice of port does.
+
+The qtest frames a Get Device ID request through KCS3 and checks the
+BMC view of IBF and C/D after every byte, and that a strN write
+changes no other status bit.
+---
+ hw/misc/aspeed_lpc.c          |   9 ++-
+ tests/qtest/aspeed_lpc-test.c | 101 ++++++++++++++++++++++++++++++++++
+ tests/qtest/meson.build       |   1 +
+ 3 files changed, 110 insertions(+), 1 deletion(-)
+ create mode 100644 tests/qtest/aspeed_lpc-test.c
+
+diff --git a/hw/misc/aspeed_lpc.c b/hw/misc/aspeed_lpc.c
+index 7f7e4f1..4df87ad 100644
+--- a/hw/misc/aspeed_lpc.c
++++ b/hw/misc/aspeed_lpc.c
+@@ -280,7 +280,14 @@ static void aspeed_kcs_set_register_property(Object *obj,
+         return;
+     }
+ 
+-    if (strncmp("str", name, 3)) {
++    /*
++     * A host can only select command or data on its side of the channel,
++     * so leave the status bits the BMC owns untouched.
++     */
++    if (!strncmp("str", name, 3)) {
++        s->regs[data->reg] = (s->regs[data->reg] & ~STR_CMD_DATA) |
++                             (val & STR_CMD_DATA);
++    } else {
+         s->regs[data->reg] = val;
+     }
+ 
+diff --git a/tests/qtest/aspeed_lpc-test.c b/tests/qtest/aspeed_lpc-test.c
+new file mode 100644
+index 0000000..0a75890
+--- /dev/null
++++ b/tests/qtest/aspeed_lpc-test.c
+@@ -0,0 +1,101 @@
++/*
++ * QTest testcase for the host side of the ASPEED LPC KCS channels
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qobject/qdict.h"
++#include "libqtest.h"
++
++#define AST2600_LPC_BASE    0x1e789000
++#define LPC_IDR3            (AST2600_LPC_BASE + 0x2c)
++#define LPC_ODR3            (AST2600_LPC_BASE + 0x38)
++#define LPC_STR3            (AST2600_LPC_BASE + 0x44)
++#define   STR_OBF           BIT(0)
++#define   STR_IBF           BIT(1)
++#define   STR_CMD_DATA      BIT(3)
++#define   STR_STATE_MASK    0xc0
++
++#define LPC_PATH            "/machine/soc/lpc"
++
++/* IPMI v2.0, section 9.10 */
++#define KCS_WRITE_START     0x61
++#define KCS_WRITE_END       0x62
++
++static void lpc_qom_set(QTestState *s, const char *prop, uint32_t val)
++{
++    QDict *r;
++
++    r = qtest_qmp(s, "{ 'execute': 'qom-set', 'arguments': "
++                  "{ 'path': %s, 'property': %s, 'value': %d } }",
++                  LPC_PATH, prop, (int)val);
++    g_assert(!qdict_haskey(r, "error"));
++    qobject_unref(r);
++}
++
++/* The host writes a byte to the command (cmd) or data (!cmd) register */
++static void host_write(QTestState *s, bool cmd, uint8_t byte)
++{
++    lpc_qom_set(s, "str3", cmd ? STR_CMD_DATA : 0);
++    lpc_qom_set(s, "idr3", byte);
++}
++
++/* The BMC sees IBF with the expected C/D bit and consumes the byte */
++static void bmc_expect(QTestState *s, bool cmd, uint8_t byte)
++{
++    uint32_t str = qtest_readl(s, LPC_STR3);
++
++    g_assert_cmphex(str & STR_IBF, ==, STR_IBF);
++    g_assert_cmphex(str & STR_CMD_DATA, ==, cmd ? STR_CMD_DATA : 0);
++    g_assert_cmphex(qtest_readl(s, LPC_IDR3), ==, byte);
++    g_assert_cmphex(qtest_readl(s, LPC_STR3) & STR_IBF, ==, 0);
++}
++
++static void test_kcs_get_device_id(void)
++{
++    QTestState *s = qtest_init("-machine ast2600-evb");
++
++    /* Get Device ID: NetFn App (0x06) LUN 0, command 0x01 */
++    host_write(s, true, KCS_WRITE_START);
++    bmc_expect(s, true, KCS_WRITE_START);
++    host_write(s, false, 0x18);
++    bmc_expect(s, false, 0x18);
++    host_write(s, true, KCS_WRITE_END);
++    bmc_expect(s, true, KCS_WRITE_END);
++    host_write(s, false, 0x01);
++    bmc_expect(s, false, 0x01);
++
++    qtest_quit(s);
++}
++
++static void test_kcs_str_keeps_bmc_bits(void)
++{
++    QTestState *s = qtest_init("-machine ast2600-evb");
++
++    /* BMC: state bits set, response byte queued (OBF) */
++    qtest_writel(s, LPC_STR3, STR_STATE_MASK);
++    qtest_writel(s, LPC_ODR3, 0xaa);
++    g_assert_cmphex(qtest_readl(s, LPC_STR3), ==, STR_STATE_MASK | STR_OBF);
++
++    lpc_qom_set(s, "str3", 0xff);
++    g_assert_cmphex(qtest_readl(s, LPC_STR3), ==,
++                    STR_STATE_MASK | STR_OBF | STR_CMD_DATA);
++
++    lpc_qom_set(s, "str3", 0);
++    g_assert_cmphex(qtest_readl(s, LPC_STR3), ==, STR_STATE_MASK | STR_OBF);
++
++    qtest_quit(s);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    qtest_add_func("/ast2600/lpc/kcs/get_device_id", test_kcs_get_device_id);
++    qtest_add_func("/ast2600/lpc/kcs/str_keeps_bmc_bits",
++                   test_kcs_str_keeps_bmc_bits);
++
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 78b3010..9c28296 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -222,6 +222,7 @@ qtests_npcm8xx = \
+ qtests_aspeed = \
+   ['aspeed_gpio-test',
+    'aspeed_hace-test',
++   'aspeed_lpc-test',
+    'aspeed_scu-test',
+    'aspeed_smc-test']
+ qtests_aspeed64 = \

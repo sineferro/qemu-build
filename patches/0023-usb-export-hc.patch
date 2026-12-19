@@ -1,0 +1,793 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 13:21:41 -0500
+Subject: [PATCH] hw/usb: add usb-export-hc, a host controller for exporting
+ devices
+
+QEMU can redirect a USB device into a guest (usb-redir, usb-host), but
+it cannot take a device model of one QEMU and offer it to another: a
+USB device only ever talks to the guest's own host controller.  A
+device-side export needs something that plays host to the device
+without a guest driver behind it.
+
+usb-export-hc is that host.  It has no registers and owns a private USB
+bus with one root port.  Its users (export channels, in a following
+patch) watch a port path, and the controller gives each watch its own
+device address; it resets devices one at a time, since only one may
+answer at address 0, and runs transfers for them: control transfers as
+one packet with the setup bytes as the parameter, data transfers with
+NAKs retried on a virtual-clock timer or at once on an endpoint wakeup.
+Completions, wakeups and port changes are deferred to bottom halves, so
+callers never run inside device code.  Transfers in flight are failed
+before a reset and on detach, because devices drop parked packets
+without completing them.
+
+A device with no bus cannot host a bus that -device can name, so the
+controller is a dynamic sysbus device, allowed on the Aspeed machines
+(the BMCs whose device controllers are the first users).  It is
+unmigratable while it exists: parked packets belong to the devices.
+
+The qtest checks that a device on ux.0 port 1 attaches at high speed,
+that there is no second port, that a system reset keeps it attached,
+and that machines that do not allow the controller refuse it.
+---
+ hw/arm/aspeed.c               |   2 +
+ hw/usb/Kconfig                |   5 +
+ hw/usb/export-hc.c            | 472 ++++++++++++++++++++++++++++++++++
+ hw/usb/meson.build            |   1 +
+ hw/usb/trace-events           |   8 +
+ include/hw/usb/export.h       | 122 +++++++++
+ tests/qtest/meson.build       |   2 +
+ tests/qtest/usb-export-test.c |  61 +++++
+ 8 files changed, 673 insertions(+)
+ create mode 100644 hw/usb/export-hc.c
+ create mode 100644 include/hw/usb/export.h
+ create mode 100644 tests/qtest/usb-export-test.c
+
+diff --git a/hw/arm/aspeed.c b/hw/arm/aspeed.c
+index a48c442..9244ce2 100644
+--- a/hw/arm/aspeed.c
++++ b/hw/arm/aspeed.c
+@@ -18,6 +18,7 @@
+ #include "hw/block/flash.h"
+ #include "hw/gpio/pca9552.h"
+ #include "hw/gpio/pca9554.h"
++#include "hw/usb/export.h"
+ #include "system/block-backend.h"
+ #include "qemu/error-report.h"
+ #include "qemu/units.h"
+@@ -415,6 +416,7 @@ static void aspeed_machine_class_init(ObjectClass *oc, const void *data)
+     mc->default_ram_id = "ram";
+     amc->macs_mask = ASPEED_MAC0_ON;
+     amc->uart_default = ASPEED_DEV_UART5;
++    machine_class_allow_dynamic_sysbus_dev(mc, TYPE_USB_EXPORT_HC);
+ 
+     aspeed_machine_class_props_init(oc);
+ }
+diff --git a/hw/usb/Kconfig b/hw/usb/Kconfig
+index 734e411..9be8558 100644
+--- a/hw/usb/Kconfig
++++ b/hw/usb/Kconfig
+@@ -154,3 +154,8 @@ config ASPEED_UDC
+ config ASPEED_VHUB
+     bool
+     select USB
++
++config USB_EXPORT
++    bool
++    default y
++    depends on USB
+diff --git a/hw/usb/export-hc.c b/hw/usb/export-hc.c
+new file mode 100644
+index 0000000..afd1a1e
+--- /dev/null
++++ b/hw/usb/export-hc.c
+@@ -0,0 +1,472 @@
++/*
++ * USB export host controller
++ *
++ * A device with no registers that owns a private USB bus with one root port and
++ * plays the host for whatever is plugged into it: it assigns addresses,
++ * resets devices and runs their transfers.  It has no guest-visible
++ * registers; its users are export channels such as usb-redir-export.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/bitmap.h"
++#include "qemu/bswap.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "hw/usb/export.h"
++#include "trace.h"
++
++static void usb_export_xfer_finish(USBExportXfer *x, int status)
++{
++    USBExportHC *hc = x->hc;
++
++    assert(x->state == USB_EXPORT_XFER_ACTIVE);
++    timer_del(x->retry);
++    x->packet.status = status;
++    QTAILQ_REMOVE(&hc->active, x, next);
++    QTAILQ_INSERT_TAIL(&hc->done, x, next);
++    x->state = USB_EXPORT_XFER_DONE;
++    qemu_bh_schedule(hc->done_bh);
++}
++
++static void usb_export_done_bh(void *opaque)
++{
++    USBExportHC *hc = opaque;
++    USBExportXfer *x;
++
++    while ((x = QTAILQ_FIRST(&hc->done))) {
++        QTAILQ_REMOVE(&hc->done, x, next);
++        x->state = USB_EXPORT_XFER_IDLE;
++        trace_usb_export_xfer_done(x->addr, x->ep, x->packet.status,
++                                   x->packet.actual_length);
++        x->done(x);
++    }
++}
++
++static void usb_export_xfer_run(USBExportXfer *x)
++{
++    USBExportHC *hc = x->hc;
++    USBDevice *dev = usb_find_device(&hc->root, x->addr);
++    USBPacket *p = &x->packet;
++    bool in;
++
++    if (!dev) {
++        usb_export_xfer_finish(x, USB_RET_NODEV);
++        return;
++    }
++    if (x->ep & 0x0f) {
++        in = x->ep & USB_DIR_IN;
++    } else {
++        in = x->setup[0] & USB_DIR_IN;
++        /* An all-zero setup would read as no setup at all */
++        if (!ldq_le_p(x->setup)) {
++            usb_export_xfer_finish(x, USB_RET_STALL);
++            return;
++        }
++    }
++    usb_packet_setup(p, in ? USB_TOKEN_IN : USB_TOKEN_OUT,
++                     usb_ep_get(dev, in ? USB_TOKEN_IN : USB_TOKEN_OUT,
++                                x->ep & 0x0f),
++                     0, ++hc->packet_id, false, false);
++    usb_packet_addbuf(p, x->buf, x->len);
++    if (!(x->ep & 0x0f)) {
++        p->parameter = ldq_le_p(x->setup);
++    }
++    usb_handle_packet(dev, p);
++    if (p->status == USB_RET_ASYNC) {
++        usb_device_flush_ep_queue(dev, p->ep);
++    } else if (p->status == USB_RET_NAK) {
++        timer_mod(x->retry,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + x->retry_ns);
++    } else {
++        usb_export_xfer_finish(x, p->status);
++    }
++}
++
++static void usb_export_xfer_retry(void *opaque)
++{
++    USBExportXfer *x = opaque;
++
++    if (x->state == USB_EXPORT_XFER_ACTIVE &&
++        !usb_packet_is_inflight(&x->packet)) {
++        usb_export_xfer_run(x);
++    }
++}
++
++void usb_export_xfer_init(USBExportXfer *x, USBExportHC *hc,
++                          USBExportXferDone *done)
++{
++    memset(x, 0, sizeof(*x));
++    usb_packet_init(&x->packet);
++    x->hc = hc;
++    x->done = done;
++    x->retry = timer_new_ns(QEMU_CLOCK_VIRTUAL, usb_export_xfer_retry, x);
++}
++
++void usb_export_xfer_cleanup(USBExportXfer *x)
++{
++    usb_export_xfer_cancel(x);
++    timer_free(x->retry);
++    usb_packet_cleanup(&x->packet);
++}
++
++void usb_export_xfer_submit(USBExportXfer *x, uint8_t addr, uint8_t ep,
++                            uint8_t *buf, uint32_t len, int64_t retry_ns)
++{
++    assert(x->state == USB_EXPORT_XFER_IDLE);
++    x->addr = addr;
++    x->ep = ep;
++    x->buf = buf;
++    x->len = len;
++    x->retry_ns = retry_ns;
++    x->state = USB_EXPORT_XFER_ACTIVE;
++    QTAILQ_INSERT_TAIL(&x->hc->active, x, next);
++    trace_usb_export_xfer_submit(addr, ep, len);
++    usb_export_xfer_run(x);
++}
++
++void usb_export_xfer_cancel(USBExportXfer *x)
++{
++    USBExportHC *hc = x->hc;
++
++    switch (x->state) {
++    case USB_EXPORT_XFER_IDLE:
++        return;
++    case USB_EXPORT_XFER_ACTIVE:
++        timer_del(x->retry);
++        if (usb_packet_is_inflight(&x->packet)) {
++            usb_cancel_packet(&x->packet);
++        }
++        QTAILQ_REMOVE(&hc->active, x, next);
++        break;
++    case USB_EXPORT_XFER_DONE:
++        QTAILQ_REMOVE(&hc->done, x, next);
++        break;
++    }
++    x->state = USB_EXPORT_XFER_IDLE;
++}
++
++/*
++ * Fails the transfers to @dev, or to every device if @dev is NULL.
++ * Devices drop parked packets on reset and detach without completing
++ * them, so this must run first.
++ */
++static void usb_export_fail(USBExportHC *hc, USBDevice *dev, int status)
++{
++    USBExportXfer *x, *next;
++
++    QTAILQ_FOREACH_SAFE(x, &hc->active, next, next) {
++        if (dev && x->packet.ep->dev != dev) {
++            continue;
++        }
++        if (usb_packet_is_inflight(&x->packet)) {
++            usb_cancel_packet(&x->packet);
++        }
++        usb_export_xfer_finish(x, status);
++    }
++}
++
++static void usb_export_notify_bh(void *opaque)
++{
++    USBExportHC *hc = opaque;
++    USBExportWatch *w, *next;
++
++    QTAILQ_FOREACH_SAFE(w, &hc->watches, next, next) {
++        w->changed(w->opaque);
++    }
++}
++
++static uint8_t usb_export_alloc_addr(USBExportHC *hc)
++{
++    unsigned long a = find_next_zero_bit(hc->addrs, 128, 1);
++
++    if (a >= 128) {
++        return 0;
++    }
++    set_bit(a, hc->addrs);
++    return a;
++}
++
++bool usb_export_hc_watch(USBExportHC *hc, USBExportWatch *w, Error **errp)
++{
++    USBExportWatch *o;
++
++    QTAILQ_FOREACH(o, &hc->watches, next) {
++        if (!strcmp(o->path, w->path)) {
++            error_setg(errp, "port %s is already exported", w->path);
++            return false;
++        }
++    }
++    w->addr = usb_export_alloc_addr(hc);
++    if (!w->addr) {
++        error_setg(errp, "no USB address left");
++        return false;
++    }
++    w->reset_queued = false;
++    QTAILQ_INSERT_TAIL(&hc->watches, w, next);
++    qemu_bh_schedule(hc->notify_bh);
++    return true;
++}
++
++void usb_export_hc_unwatch(USBExportHC *hc, USBExportWatch *w)
++{
++    usb_export_hc_reset_cancel(hc, w);
++    clear_bit(w->addr, hc->addrs);
++    QTAILQ_REMOVE(&hc->watches, w, next);
++}
++
++USBDevice *usb_export_hc_find(USBExportHC *hc, const char *path)
++{
++    USBDevice *dev = hc->root.dev;
++
++    if (!dev || !dev->attached || strcmp(path, hc->root.path)) {
++        return NULL;
++    }
++    return dev;
++}
++
++static void usb_export_reset_next(USBExportHC *hc);
++
++static void usb_export_reset_finish(USBExportHC *hc, bool ok)
++{
++    USBExportResetDone *done = hc->reset_done;
++
++    hc->resetting = NULL;
++    hc->reset_done = NULL;
++    if (done) {
++        done(hc->reset_opaque, ok);
++    }
++    usb_export_reset_next(hc);
++}
++
++static void usb_export_reset_xfer_done(USBExportXfer *x)
++{
++    usb_export_reset_finish(x->hc, x->packet.status == USB_RET_SUCCESS);
++}
++
++static void usb_export_reset_bh(void *opaque)
++{
++    USBExportHC *hc = opaque;
++
++    usb_export_reset_finish(hc, hc->reset_ok);
++}
++
++/* Finishes the current reset from a bottom half, as transfers do */
++static void usb_export_reset_later(USBExportHC *hc, bool ok)
++{
++    hc->reset_ok = ok;
++    qemu_bh_schedule(hc->reset_bh);
++}
++
++static void usb_export_reset_next(USBExportHC *hc)
++{
++    static const uint8_t set_address[8] = { 0x00, 5 };
++    USBExportWatch *w;
++    USBDevice *dev;
++
++    w = QTAILQ_FIRST(&hc->resets);
++    if (hc->resetting || !w) {
++        return;
++    }
++    QTAILQ_REMOVE(&hc->resets, w, reset_next);
++    w->reset_queued = false;
++    hc->resetting = w;
++    hc->reset_done = w->reset_done;
++    hc->reset_opaque = w->opaque;
++    dev = usb_export_hc_find(hc, w->path);
++    if (!dev) {
++        usb_export_reset_later(hc, false);
++        return;
++    }
++    trace_usb_export_reset(w->path);
++    usb_export_fail(hc, NULL, USB_RET_IOERROR);
++    usb_device_reset(dev);
++    if (!w->reset_address) {
++        usb_export_reset_later(hc, true);
++        return;
++    }
++    memcpy(hc->reset_xfer.setup, set_address, 8);
++    hc->reset_xfer.setup[2] = w->addr;
++    usb_export_xfer_submit(&hc->reset_xfer, 0, 0, NULL, 0, SCALE_MS);
++}
++
++void usb_export_hc_reset(USBExportHC *hc, USBExportWatch *w, bool address,
++                         USBExportResetDone *done)
++{
++    usb_export_hc_reset_cancel(hc, w);
++    w->reset_address = address;
++    w->reset_done = done;
++    w->reset_queued = true;
++    QTAILQ_INSERT_TAIL(&hc->resets, w, reset_next);
++    usb_export_reset_next(hc);
++}
++
++void usb_export_hc_reset_cancel(USBExportHC *hc, USBExportWatch *w)
++{
++    if (w->reset_queued) {
++        QTAILQ_REMOVE(&hc->resets, w, reset_next);
++        w->reset_queued = false;
++    }
++    if (hc->resetting == w) {
++        hc->reset_done = NULL;
++    }
++}
++
++static void usb_export_port_attach(USBPort *port)
++{
++    USBExportHC *hc = port->opaque;
++
++    trace_usb_export_attach(port->path);
++    qemu_bh_schedule(hc->notify_bh);
++}
++
++static void usb_export_port_detach(USBPort *port)
++{
++    USBExportHC *hc = port->opaque;
++
++    trace_usb_export_detach(port->path);
++    usb_export_fail(hc, NULL, USB_RET_NODEV);
++    qemu_bh_schedule(hc->notify_bh);
++}
++
++static void usb_export_port_child_detach(USBPort *port, USBDevice *child)
++{
++    USBExportHC *hc = port->opaque;
++
++    usb_export_fail(hc, child, USB_RET_NODEV);
++    qemu_bh_schedule(hc->notify_bh);
++}
++
++static void usb_export_port_wakeup(USBPort *port)
++{
++}
++
++static void usb_export_port_complete(USBPort *port, USBPacket *p)
++{
++    USBExportXfer *x = container_of(p, USBExportXfer, packet);
++
++    usb_export_xfer_finish(x, p->status);
++}
++
++static USBPortOps usb_export_port_ops = {
++    .attach = usb_export_port_attach,
++    .detach = usb_export_port_detach,
++    .child_detach = usb_export_port_child_detach,
++    .wakeup = usb_export_port_wakeup,
++    .complete = usb_export_port_complete,
++};
++
++/* Runs from a bottom half: a wakeup arrives from inside device code */
++static void usb_export_wake_bh(void *opaque)
++{
++    USBExportHC *hc = opaque;
++    USBExportXfer *x, *next;
++
++    QTAILQ_FOREACH_SAFE(x, &hc->active, next, next) {
++        if (x->woken && timer_pending(x->retry)) {
++            timer_del(x->retry);
++            usb_export_xfer_run(x);
++        }
++        x->woken = false;
++    }
++}
++
++static void usb_export_wakeup_endpoint(USBBus *bus, USBEndpoint *ep,
++                                       unsigned int stream)
++{
++    USBExportHC *hc = container_of(bus, USBExportHC, bus);
++    USBExportXfer *x;
++
++    QTAILQ_FOREACH(x, &hc->active, next) {
++        if (timer_pending(x->retry) && x->packet.ep == ep) {
++            x->woken = true;
++            qemu_bh_schedule(hc->wake_bh);
++        }
++    }
++}
++
++static USBBusOps usb_export_bus_ops = {
++    .wakeup_endpoint = usb_export_wakeup_endpoint,
++};
++
++static void usb_export_hc_reset_hold(Object *obj, ResetType type)
++{
++    USBExportHC *hc = USB_EXPORT_HC(obj);
++
++    usb_export_fail(hc, NULL, USB_RET_IOERROR);
++    hc->generation++;
++    qemu_bh_schedule(hc->notify_bh);
++}
++
++static void usb_export_hc_realize(DeviceState *dev, Error **errp)
++{
++    USBExportHC *hc = USB_EXPORT_HC(dev);
++
++    QTAILQ_INIT(&hc->active);
++    QTAILQ_INIT(&hc->done);
++    QTAILQ_INIT(&hc->watches);
++    QTAILQ_INIT(&hc->resets);
++    hc->done_bh = qemu_bh_new_guarded(usb_export_done_bh, hc,
++                                      &dev->mem_reentrancy_guard);
++    hc->notify_bh = qemu_bh_new_guarded(usb_export_notify_bh, hc,
++                                        &dev->mem_reentrancy_guard);
++    hc->wake_bh = qemu_bh_new_guarded(usb_export_wake_bh, hc,
++                                      &dev->mem_reentrancy_guard);
++    hc->reset_bh = qemu_bh_new_guarded(usb_export_reset_bh, hc,
++                                       &dev->mem_reentrancy_guard);
++    usb_export_xfer_init(&hc->reset_xfer, hc, usb_export_reset_xfer_done);
++    usb_bus_new(&hc->bus, sizeof(hc->bus), &usb_export_bus_ops, dev);
++    usb_register_port(&hc->bus, &hc->root, hc, 0, &usb_export_port_ops,
++                      USB_SPEED_MASK_LOW | USB_SPEED_MASK_FULL |
++                      USB_SPEED_MASK_HIGH);
++}
++
++static void usb_export_hc_unrealize(DeviceState *dev)
++{
++    USBExportHC *hc = USB_EXPORT_HC(dev);
++
++    usb_unregister_port(&hc->bus, &hc->root);
++    usb_bus_release(&hc->bus);
++    qemu_bh_delete(hc->done_bh);
++    qemu_bh_delete(hc->notify_bh);
++    qemu_bh_delete(hc->wake_bh);
++    qemu_bh_delete(hc->reset_bh);
++    usb_export_xfer_cleanup(&hc->reset_xfer);
++}
++
++/* Packets in flight belong to the devices and cannot be migrated */
++static const VMStateDescription vmstate_usb_export_hc = {
++    .name = TYPE_USB_EXPORT_HC,
++    .unmigratable = 1,
++};
++
++static void usb_export_hc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->desc = "USB host controller for exporting devices";
++    dc->realize = usb_export_hc_realize;
++    dc->unrealize = usb_export_hc_unrealize;
++    dc->vmsd = &vmstate_usb_export_hc;
++    rc->phases.hold = usb_export_hc_reset_hold;
++    set_bit(DEVICE_CATEGORY_USB, dc->categories);
++}
++
++static const TypeInfo usb_export_hc_info = {
++    .name          = TYPE_USB_EXPORT_HC,
++    .parent        = TYPE_DYNAMIC_SYS_BUS_DEVICE,
++    .instance_size = sizeof(USBExportHC),
++    .class_init    = usb_export_hc_class_init,
++};
++
++static void usb_export_hc_register_types(void)
++{
++    type_register_static(&usb_export_hc_info);
++}
++
++type_init(usb_export_hc_register_types)
+diff --git a/hw/usb/meson.build b/hw/usb/meson.build
+index e84c843..823b109 100644
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -28,6 +28,7 @@ system_ss.add(when: 'CONFIG_USB_DWC2', if_true: files('hcd-dwc2.c'))
+ system_ss.add(when: 'CONFIG_USB_DWC3', if_true: files('hcd-dwc3.c'))
+ system_ss.add(when: 'CONFIG_USB_CHIPIDEA', if_true: files('chipidea.c'))
+ system_ss.add(when: 'CONFIG_ASPEED_UDC', if_true: files('aspeed-udc.c'))
++system_ss.add(when: 'CONFIG_USB_EXPORT', if_true: files('export-hc.c'))
+ 
+ system_ss.add(when: 'CONFIG_IMX_USBPHY', if_true: files('imx-usb-phy.c'))
+ system_ss.add(when: 'CONFIG_ASPEED_VHUB', if_true: files('aspeed-vhub.c'))
+diff --git a/hw/usb/trace-events b/hw/usb/trace-events
+index 518b9b8..16074dd 100644
+--- a/hw/usb/trace-events
++++ b/hw/usb/trace-events
+@@ -410,3 +410,11 @@ aspeed_vhub_handle_data(int dev, int ep, int out, size_t size, int epn) "device
+ aspeed_vhub_epn_in(int epn, uint32_t rptr, uint32_t wptr, size_t size) "pool ep %d rptr %u wptr %u size %zu"
+ aspeed_vhub_epn_out(int epn, uint32_t buf, size_t size) "pool ep %d buffer %u size %zu"
+ aspeed_vhub_epn_ack(int epn) "pool ep %d"
++
++# export-hc.c
++usb_export_xfer_submit(uint8_t addr, uint8_t ep, uint32_t len) "addr %u ep 0x%02x len %u"
++usb_export_xfer_done(uint8_t addr, uint8_t ep, int status, int len) "addr %u ep 0x%02x status %d len %d"
++usb_export_reset(const char *path) "port %s"
++usb_export_attach(const char *path) "port %s"
++usb_export_detach(const char *path) "port %s"
++
+diff --git a/include/hw/usb/export.h b/include/hw/usb/export.h
+new file mode 100644
+index 0000000..a4ffb0f
+--- /dev/null
++++ b/include/hw/usb/export.h
+@@ -0,0 +1,122 @@
++/*
++ * USB export host controller: a private USB bus with a minimal host
++ * driver, from which devices are exported (for example over usbredir).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_USB_EXPORT_H
++#define HW_USB_EXPORT_H
++
++#include "hw/core/sysbus.h"
++#include "hw/usb/usb.h"
++#include "qemu/queue.h"
++#include "qemu/timer.h"
++
++#define TYPE_USB_EXPORT_HC "usb-export-hc"
++OBJECT_DECLARE_SIMPLE_TYPE(USBExportHC, USB_EXPORT_HC)
++
++typedef struct USBExportXfer USBExportXfer;
++typedef void USBExportXferDone(USBExportXfer *x);
++
++typedef enum USBExportXferState {
++    USB_EXPORT_XFER_IDLE,
++    USB_EXPORT_XFER_ACTIVE,
++    USB_EXPORT_XFER_DONE,
++} USBExportXferState;
++
++/*
++ * One transfer to a device on the export bus.  A control transfer carries
++ * its 8 setup bytes in @setup and runs setup, data and status in one
++ * packet.  @done runs from a bottom half, never from inside device code;
++ * the packet's status and actual_length hold the result.
++ */
++struct USBExportXfer {
++    USBPacket packet;
++    bool woken;
++    USBExportHC *hc;
++    uint8_t addr;
++    uint8_t ep;
++    uint8_t setup[8];
++    uint8_t *buf;
++    uint32_t len;
++    int64_t retry_ns;
++    QEMUTimer *retry;
++    USBExportXferDone *done;
++    USBExportXferState state;
++    QTAILQ_ENTRY(USBExportXfer) next;
++};
++
++/* Called from a bottom half when a device behind @path may have changed */
++typedef void USBExportWatchFn(void *opaque);
++typedef void USBExportResetDone(void *opaque, bool ok);
++
++/*
++ * A user of one port.  The controller gives each watch its own device
++ * address, which the device at @path gets on every addressed reset.
++ */
++typedef struct USBExportWatch {
++    char path[16];
++    USBExportWatchFn *changed;
++    void *opaque;
++    uint8_t addr;
++    USBExportResetDone *reset_done;
++    bool reset_address;
++    bool reset_queued;
++    QTAILQ_ENTRY(USBExportWatch) next;
++    QTAILQ_ENTRY(USBExportWatch) reset_next;
++} USBExportWatch;
++
++struct USBExportHC {
++    SysBusDevice parent_obj;
++
++    USBBus bus;
++    USBPort root;
++    uint64_t packet_id;
++    uint32_t generation;
++    DECLARE_BITMAP(addrs, 128);
++    QEMUBH *done_bh;
++    QEMUBH *notify_bh;
++    QEMUBH *wake_bh;
++    QTAILQ_HEAD(, USBExportXfer) active;
++    QTAILQ_HEAD(, USBExportXfer) done;
++    QTAILQ_HEAD(, USBExportWatch) watches;
++    /* Resets wait here: only one device may answer at address 0 */
++    QTAILQ_HEAD(, USBExportWatch) resets;
++    USBExportXfer reset_xfer;
++    USBExportWatch *resetting;
++    USBExportResetDone *reset_done;
++    void *reset_opaque;
++    bool reset_ok;
++    QEMUBH *reset_bh;
++};
++
++void usb_export_xfer_init(USBExportXfer *x, USBExportHC *hc,
++                          USBExportXferDone *done);
++void usb_export_xfer_cleanup(USBExportXfer *x);
++/*
++ * Sends @len bytes at @buf to (or fills them from) endpoint @ep of the
++ * device at @addr.  For endpoint 0, x->setup must be filled in first.
++ * NAKs are retried every @retry_ns of virtual time, or at once when the
++ * device wakes the endpoint.
++ */
++void usb_export_xfer_submit(USBExportXfer *x, uint8_t addr, uint8_t ep,
++                            uint8_t *buf, uint32_t len, int64_t retry_ns);
++/* Stops a transfer; @done is not called for it. */
++void usb_export_xfer_cancel(USBExportXfer *x);
++
++bool usb_export_hc_watch(USBExportHC *hc, USBExportWatch *w, Error **errp);
++void usb_export_hc_unwatch(USBExportHC *hc, USBExportWatch *w);
++/* The device at @path, if attached; NULL otherwise. */
++USBDevice *usb_export_hc_find(USBExportHC *hc, const char *path);
++/*
++ * Fails the transfers to the device at w->path and resets it; with
++ * @address, then gives it w->addr.  @done, if set, runs from a bottom
++ * half with the outcome.
++ */
++void usb_export_hc_reset(USBExportHC *hc, USBExportWatch *w, bool address,
++                         USBExportResetDone *done);
++/* Drops a reset that has not finished; its @done is not called. */
++void usb_export_hc_reset_cancel(USBExportHC *hc, USBExportWatch *w);
++
++#endif
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 6b8ef76..933ce2a 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -256,6 +256,8 @@ qtests_arm = \
+   (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
+    config_all_devices.has_key('CONFIG_USB_NETWORK') ? ['usb-net-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_ASPEED_UDC') ? ['aspeed-udc-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
++   config_all_devices.has_key('CONFIG_USB_EXPORT') ? ['usb-export-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_NPCM7XX') ? qtests_npcm7xx : []) + \
+   (config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['hexloader-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_TPM_TIS_I2C') ? ['tpm-tis-i2c-test', 'tpm-tis-i2c-swtpm-test'] : []) + \
+diff --git a/tests/qtest/usb-export-test.c b/tests/qtest/usb-export-test.c
+new file mode 100644
+index 0000000..b61dbfd
+--- /dev/null
++++ b/tests/qtest/usb-export-test.c
+@@ -0,0 +1,61 @@
++/*
++ * QTest testcase for usb-export-hc
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qobject/qdict.h"
++#include "libqtest.h"
++
++static void test_hc_attach(void)
++{
++    QTestState *qts = qtest_init("-machine ast2600-evb "
++                                 "-device usb-export-hc,id=ux "
++                                 "-device usb-net,bus=ux.0,port=1,"
++                                 "usb_version=2");
++    g_autofree char *info = qtest_hmp(qts, "info usb");
++    g_autofree char *after = NULL;
++    QDict *r;
++
++    g_assert(strstr(info, "Port 1, Speed 480 Mb/s, "
++                    "Product QEMU USB Network Interface"));
++    r = qtest_qmp(qts, "{'execute': 'device_add', 'arguments': {"
++                  " 'driver': 'usb-kbd', 'bus': 'ux.0', 'port': '2'}}");
++    g_assert(strstr(qdict_get_str(qdict_get_qdict(r, "error"), "desc"),
++                    "usb port 2 (bus ux.0) not found"));
++    qobject_unref(r);
++    qtest_system_reset(qts);
++    after = qtest_hmp(qts, "info usb");
++    g_assert_cmpstr(after, ==, info);
++    qtest_quit(qts);
++}
++
++static void test_hc_not_on_machine(void)
++{
++    QTestState *qts = qtest_init("-machine none");
++    QDict *r;
++
++    r = qtest_qmp(qts, "{'execute': 'device_add', 'arguments': {"
++                  " 'driver': 'usb-export-hc'}}");
++    g_assert(qdict_haskey(r, "error"));
++    qobject_unref(r);
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    if (!qtest_has_machine("ast2600-evb") ||
++        !qtest_has_device("usb-export-hc") ||
++        !qtest_has_device("usb-net")) {
++        g_test_skip("ast2600-evb, usb-export-hc or usb-net missing");
++        return g_test_run();
++    }
++
++    qtest_add_func("/usb-export/hc/attach", test_hc_attach);
++    qtest_add_func("/usb-export/hc/not-on-machine", test_hc_not_on_machine);
++
++    return g_test_run();
++}

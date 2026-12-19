@@ -1,0 +1,484 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 28 Nov 2026 08:50:18 -0500
+Subject: [PATCH] hw/smbios: make the SMBIOS 3.x entry point version selectable
+
+QEMU always reports SMBIOS 3.0.0 in the 64-bit entry point, and 2.8 in
+the 32-bit one. A guest that is given a type 42 (Management Controller
+Host Interface) structure with -smbios file= cannot use it: SMBIOS 3.2
+fixed the layout of that structure's interface and protocol records,
+and consumers such as dmidecode decode those records only when the
+entry point reports 3.2 or later. Stock QEMU has no option to change
+the reported version, so the guest sees the interface type and nothing
+after it.
+
+Add "-smbios entry-point-version=3.N". It sets the minor version in the
+64-bit entry point; the docrev stays 0 and the structures are built
+exactly as before. Only major version 3 is accepted: the 2.1 entry
+point cannot describe a 3.x implementation (firmware such as edk2
+rejects a 32-bit anchor whose major version is not 2), so the option
+selects the 64-bit entry point when smbios-entry-point-type is "auto"
+and is refused when it is "32", and refused on machine types that
+use the legacy fw_cfg SMBIOS interface. Without the option nothing
+changes.
+
+The option is handled entirely in hw/smbios, so it works on every
+machine that builds SMBIOS tables through smbios_get_tables(),
+including pc, q35 and arm virt.
+
+The qtest reads the anchor from fw_cfg on q35 and virt: the default
+entry points are unchanged, the chosen version is reported, the tables
+are identical with and without the option, and malformed versions, the
+32-bit entry point and the legacy machine type are refused.
+---
+ MAINTAINERS                  |   1 +
+ hw/smbios/smbios.c           |  46 ++++++-
+ hw/smbios/smbios_legacy.c    |   6 +
+ include/hw/firmware/smbios.h |   1 +
+ qemu-options.hx              |  12 ++
+ tests/qtest/meson.build      |   2 +
+ tests/qtest/smbios-ep-test.c | 246 +++++++++++++++++++++++++++++++++++
+ 7 files changed, 311 insertions(+), 3 deletions(-)
+ create mode 100644 tests/qtest/smbios-ep-test.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 902db77..af39c82 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -2248,6 +2248,7 @@ F: hw/i386/acpi-build.[hc]
+ F: hw/arm/virt-acpi-build.c
+ F: qapi/acpi.json
+ F: tests/qtest/bios-tables-test*
++F: tests/qtest/smbios-ep-test.c
+ F: tests/qtest/acpi-utils.[hc]
+ F: tests/data/acpi/
+ F: docs/specs/acpi_cpu_hotplug.rst
+diff --git a/hw/smbios/smbios.c b/hw/smbios/smbios.c
+index 7d71418..e9b04f0 100644
+--- a/hw/smbios/smbios.c
++++ b/hw/smbios/smbios.c
+@@ -18,6 +18,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/units.h"
+ #include "qemu/bswap.h"
++#include "qemu/cutils.h"
+ #include "qapi/error.h"
+ #include "qemu/config-file.h"
+ #include "qemu/module.h"
+@@ -46,6 +47,9 @@ unsigned smbios_table_cnt;
+ 
+ static SmbiosEntryPoint ep;
+ 
++/* SMBIOS 3.x minor version for the 64-bit entry point, or -1 for 3.0 */
++int smbios_ep_minor = -1;
++
+ static int smbios_type4_count = 0;
+ static bool smbios_have_defaults;
+ static uint32_t smbios_cpuid_version, smbios_cpuid_features;
+@@ -145,6 +149,15 @@ static QemuOptsList qemu_smbios_opts = {
+     }
+ };
+ 
++static const QemuOptDesc qemu_smbios_ep_opts[] = {
++    {
++        .name = "entry-point-version",
++        .type = QEMU_OPT_STRING,
++        .help = "SMBIOS 3.x version reported by the entry point",
++    },
++    { /* end of list */ }
++};
++
+ static const QemuOptDesc qemu_smbios_file_opts[] = {
+     {
+         .name = "file",
+@@ -1074,9 +1087,9 @@ static void smbios_entry_point_setup(SmbiosEntryPointType ep_type)
+         ep.ep30.entry_point_revision = 1;
+         ep.ep30.reserved = 0;
+ 
+-        /* compliant with smbios spec 3.0 */
++        /* compliant with smbios spec 3.0, or 3.N from entry-point-version */
+         ep.ep30.smbios_major_version = 3;
+-        ep.ep30.smbios_minor_version = 0;
++        ep.ep30.smbios_minor_version = MAX(smbios_ep_minor, 0);
+         ep.ep30.smbios_doc_rev = 0;
+ 
+         /* set during table construct, but BIOS might override */
+@@ -1212,6 +1225,16 @@ void smbios_get_tables(MachineState *ms,
+     bool is_valid;
+     ERRP_GUARD();
+ 
++    /* a 2.x entry point cannot report a 3.x version */
++    if (smbios_ep_minor >= 0) {
++        if (ep_type == SMBIOS_ENTRY_POINT_TYPE_32) {
++            error_setg(errp, "SMBIOS entry-point-version requires "
++                       "the 64-bit entry point");
++            return;
++        }
++        ep_type = SMBIOS_ENTRY_POINT_TYPE_64;
++    }
++
+     switch (ep_type) {
+     case SMBIOS_ENTRY_POINT_TYPE_AUTO:
+     case SMBIOS_ENTRY_POINT_TYPE_32:
+@@ -1331,6 +1354,23 @@ void smbios_entry_add(QemuOpts *opts, Error **errp)
+ {
+     const char *val;
+ 
++    val = qemu_opt_get(opts, "entry-point-version");
++    if (val) {
++        unsigned int minor;
++
++        if (!qemu_opts_validate(opts, qemu_smbios_ep_opts, errp)) {
++            return;
++        }
++        if (!g_str_has_prefix(val, "3.") || !g_ascii_isdigit(val[2]) ||
++            qemu_strtoui(val + 2, NULL, 10, &minor) < 0 || minor > 255) {
++            error_setg(errp, "SMBIOS entry-point-version must be 3.N, "
++                       "with N from 0 to 255");
++            return;
++        }
++        smbios_ep_minor = minor;
++        return;
++    }
++
+     val = qemu_opt_get(opts, "file");
+     if (val) {
+         struct smbios_structure_header *header;
+@@ -1577,5 +1617,5 @@ void smbios_entry_add(QemuOpts *opts, Error **errp)
+         }
+     }
+ 
+-    error_setg(errp, "Must specify type= or file=");
++    error_setg(errp, "Must specify type=, file= or entry-point-version=");
+ }
+diff --git a/hw/smbios/smbios_legacy.c b/hw/smbios/smbios_legacy.c
+index 14319d4..65c96bd 100644
+--- a/hw/smbios/smbios_legacy.c
++++ b/hw/smbios/smbios_legacy.c
+@@ -133,6 +133,12 @@ uint8_t *smbios_get_table_legacy(size_t *length, Error **errp)
+     int i;
+     size_t usr_offset;
+ 
++    if (smbios_ep_minor >= 0) {
++        error_setg(errp, "SMBIOS entry-point-version is not supported "
++                   "on legacy machine types");
++        goto err_exit;
++    }
++
+     /* complain if fields were given for types > 1 */
+     if (find_next_bit(smbios_have_fields_bitmap,
+                       SMBIOS_MAX_TYPE + 1, 2) < SMBIOS_MAX_TYPE + 1) {
+diff --git a/include/hw/firmware/smbios.h b/include/hw/firmware/smbios.h
+index 3ea732f..35a0789 100644
+--- a/include/hw/firmware/smbios.h
++++ b/include/hw/firmware/smbios.h
+@@ -19,6 +19,7 @@
+ 
+ extern uint8_t *usr_blobs;
+ extern GArray *usr_blobs_sizes;
++extern int smbios_ep_minor;
+ 
+ typedef struct {
+     const char *vendor, *version, *date;
+diff --git a/qemu-options.hx b/qemu-options.hx
+index 34970ff..dd3a140 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -2847,6 +2847,8 @@ ERST
+ DEF("smbios", HAS_ARG, QEMU_OPTION_smbios,
+     "-smbios file=binary\n"
+     "                load SMBIOS entry from binary file\n"
++    "-smbios entry-point-version=3.N\n"
++    "                report SMBIOS version 3.N in the 64-bit entry point\n"
+     "-smbios type=0[,vendor=str][,version=str][,date=str][,release=%d.%d]\n"
+     "              [,uefi=on|off][,vm=on|off]\n"
+     "                specify SMBIOS type 0 fields\n"
+@@ -2877,6 +2879,16 @@ SRST
+ ``-smbios file=binary``
+     Load SMBIOS entry from binary file.
+ 
++``-smbios entry-point-version=3.N``
++    Report SMBIOS version 3.N in the 64-bit (SMBIOS 3.0) entry point,
++    instead of 3.0. For example, version 3.2 or later makes guests decode a
++    type 42 (Management Controller Host Interface) structure loaded with
++    ``-smbios file=``. QEMU still builds the same structures, which use only
++    fields defined by SMBIOS 3.0; newer optional fields are absent.
++    The option selects the 64-bit entry point when the machine's
++    ``smbios-entry-point-type`` is ``auto``, and it is an error when that
++    property is ``32``.
++
+ ``-smbios type=0[,vendor=str][,version=str][,date=str][,release=%d.%d][,uefi=on|off]``
+     Specify SMBIOS type 0 fields
+ 
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index ee52411..af1f144 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -62,6 +62,7 @@ qtests_i386 = \
+   (config_all_devices.has_key('CONFIG_Q35') ? ['e820-test'] : []) +                          \
+   (config_all_devices.has_key('CONFIG_FW_CFG_DMA') ? ['vmcoreinfo-test'] : []) +            \
+   (config_all_devices.has_key('CONFIG_Q35') ? ['dump-test'] : []) +                         \
++  (config_all_devices.has_key('CONFIG_Q35') ? ['smbios-ep-test'] : []) +                    \
+   (config_all_devices.has_key('CONFIG_I440FX') ? ['i440fx-test'] : []) +                    \
+   (config_all_devices.has_key('CONFIG_I440FX') ? ['ide-test'] : []) +                       \
+   (config_all_devices.has_key('CONFIG_I440FX') ? ['numa-test'] : []) +                      \
+@@ -265,6 +266,7 @@ qtests_arm = \
+ 
+ # TODO: once aarch64 TCG is fixed on ARM 32 bit host, make bios-tables-test unconditional
+ qtests_aarch64 = \
++  (config_all_devices.has_key('CONFIG_ARM_VIRT') ? ['smbios-ep-test'] : []) +               \
+   (cpu != 'arm' and unpack_edk2_blobs ? ['bios-tables-test'] : []) +                            \
+   (config_all_accel.has_key('CONFIG_TCG') and config_all_devices.has_key('CONFIG_TPM_TIS_SYSBUS') ?            \
+     ['tpm-tis-device-test', 'tpm-tis-device-swtpm-test'] : []) +                                         \
+diff --git a/tests/qtest/smbios-ep-test.c b/tests/qtest/smbios-ep-test.c
+new file mode 100644
+index 0000000..5e21150
+--- /dev/null
++++ b/tests/qtest/smbios-ep-test.c
+@@ -0,0 +1,246 @@
++/*
++ * QTest testcase for the SMBIOS entry point version
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "qemu/bswap.h"
++#include "libqos/fw_cfg.h"
++
++#define VIRT_FW_CFG_BASE 0x09020000
++#define SMBIOS_BUF_SIZE 0x10000
++
++typedef struct {
++    uint8_t anchor[32];
++    size_t anchor_len;
++    uint8_t *tables;
++    size_t tables_len;
++} SmbiosBlobs;
++
++static bool is_x86(void)
++{
++    const char *arch = qtest_get_arch();
++
++    return !strcmp(arch, "i386") || !strcmp(arch, "x86_64");
++}
++
++/* virt has data at +0 and a big-endian selector at +8, unlike mm_fw_cfg */
++static void virt_fw_cfg_select(QFWCFG *fw_cfg, uint16_t key)
++{
++    qtest_writew(fw_cfg->qts, fw_cfg->base + 8, bswap16(key));
++}
++
++static void virt_fw_cfg_read(QFWCFG *fw_cfg, void *data, size_t len)
++{
++    uint8_t *ptr = data;
++    size_t i;
++
++    for (i = 0; i < len; i++) {
++        ptr[i] = qtest_readb(fw_cfg->qts, fw_cfg->base);
++    }
++}
++
++static void read_smbios(const char *args, SmbiosBlobs *b)
++{
++    QTestState *qts = qtest_init(args);
++    QFWCFG virt_fw_cfg = {
++        .base = VIRT_FW_CFG_BASE,
++        .qts = qts,
++        .select = virt_fw_cfg_select,
++        .read = virt_fw_cfg_read,
++    };
++    QFWCFG *fw_cfg = is_x86() ? pc_fw_cfg_init(qts) : &virt_fw_cfg;
++
++    memset(b->anchor, 0, sizeof(b->anchor));
++    b->anchor_len = qfw_cfg_get_file(fw_cfg, "etc/smbios/smbios-anchor",
++                                     b->anchor, sizeof(b->anchor));
++    b->tables = g_malloc0(SMBIOS_BUF_SIZE);
++    b->tables_len = qfw_cfg_get_file(fw_cfg, "etc/smbios/smbios-tables",
++                                     b->tables, SMBIOS_BUF_SIZE);
++    g_assert_cmpuint(b->tables_len, >, 0);
++    g_assert_cmpuint(b->tables_len, <=, SMBIOS_BUF_SIZE);
++
++    if (is_x86()) {
++        pc_fw_cfg_uninit(fw_cfg);
++    }
++    qtest_quit(qts);
++}
++
++static void assert_ep64(const SmbiosBlobs *b, uint8_t minor)
++{
++    g_assert_cmpuint(b->anchor_len, ==, 0x18);
++    g_assert_cmpmem(b->anchor, 5, "_SM3_", 5);
++    g_assert_cmpuint(b->anchor[6], ==, 0x18);
++    g_assert_cmpuint(b->anchor[7], ==, 3);
++    g_assert_cmpuint(b->anchor[8], ==, minor);
++    g_assert_cmpuint(b->anchor[9], ==, 0);
++    g_assert_cmpuint(b->anchor[10], ==, 1);
++}
++
++static const char *machine_args(void)
++{
++    return is_x86() ? "-machine q35" : "-machine virt";
++}
++
++static void test_default(void)
++{
++    g_autofree char *args = g_strdup(machine_args());
++    SmbiosBlobs b;
++
++    read_smbios(args, &b);
++    if (is_x86()) {
++        /* small q35 guests get the 2.8 entry point from "auto" */
++        g_assert_cmpuint(b.anchor_len, ==, 0x1f);
++        g_assert_cmpmem(b.anchor, 4, "_SM_", 4);
++        g_assert_cmpuint(b.anchor[6], ==, 2);
++        g_assert_cmpuint(b.anchor[7], ==, 8);
++    } else {
++        assert_ep64(&b, 0);
++    }
++    g_free(b.tables);
++}
++
++static void test_version(const char *machine_extra, const char *version,
++                         uint8_t minor)
++{
++    g_autofree char *base = g_strdup_printf("%s%s", machine_args(),
++                                            machine_extra);
++    g_autofree char *args = g_strdup_printf("%s -smbios entry-point-version=%s",
++                                            base, version);
++    SmbiosBlobs plain, versioned;
++
++    read_smbios(args, &versioned);
++    assert_ep64(&versioned, minor);
++
++    /* only the entry point changes, never the structures */
++    read_smbios(is_x86() ? "-machine q35,smbios-entry-point-type=64" : base,
++                &plain);
++    assert_ep64(&plain, 0);
++    g_assert_cmpmem(versioned.tables, versioned.tables_len,
++                    plain.tables, plain.tables_len);
++    g_free(plain.tables);
++    g_free(versioned.tables);
++}
++
++static void test_version_auto(void)
++{
++    test_version("", "3.2", 2);
++}
++
++static void test_version_ep64(void)
++{
++    if (is_x86()) {
++        test_version(",smbios-entry-point-type=64", "3.7", 7);
++    } else {
++        test_version("", "3.255", 255);
++    }
++}
++
++typedef struct {
++    const char *path;
++    const char *args;
++    const char *stderr_pattern;
++} RefusedCase;
++
++static void test_refused(gconstpointer opaque)
++{
++    const RefusedCase *c = opaque;
++
++    if (g_test_subprocess()) {
++        qtest_quit(qtest_init(c->args));
++        return;
++    }
++    g_test_trap_subprocess(NULL, 0, 0);
++    g_test_trap_assert_failed();
++    g_test_trap_assert_stderr(c->stderr_pattern);
++}
++
++/* These fail at machine init, after QEMU has connected to qtest */
++static void add_refused(const char *name, const char *args,
++                        const char *pattern)
++{
++    RefusedCase *c = g_new0(RefusedCase, 1);
++
++    c->path = g_strdup_printf("/smbios-ep/refused/%s", name);
++    c->args = args;
++    c->stderr_pattern = pattern;
++    qtest_add_data_func(c->path, c, test_refused);
++}
++
++/*
++ * A malformed version fails while options are parsed, before QEMU
++ * connects to qtest, so run QEMU directly. "-version" exits with
++ * status 0 once the preceding -smbios option has been accepted.
++ */
++static void run_parse_only(const char *version, int *status, char **err)
++{
++    g_autofree char *opt = g_strdup_printf("entry-point-version=%s", version);
++    const char *argv[] = {
++        qtest_qemu_binary(NULL), "-smbios", opt, "-version", NULL
++    };
++    GError *gerr = NULL;
++
++    g_assert_true(g_spawn_sync(NULL, (char **)argv, NULL,
++                               G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL,
++                               NULL, err, status, &gerr));
++    g_assert_no_error(gerr);
++    g_assert_true(WIFEXITED(*status));
++}
++
++static void test_parse_good(void)
++{
++    g_autofree char *err = NULL;
++    int status;
++
++    run_parse_only("3.2", &status, &err);
++    g_assert_cmpint(WEXITSTATUS(status), ==, 0);
++    g_assert_cmpstr(err, ==, "");
++}
++
++static void test_parse_bad(gconstpointer opaque)
++{
++    g_autofree char *err = NULL;
++    int status;
++
++    run_parse_only(opaque, &status, &err);
++    g_assert_cmpint(WEXITSTATUS(status), !=, 0);
++    g_assert_nonnull(strstr(err, "entry-point-version must be 3.N"));
++}
++
++static const char *const bad_versions[] = {
++    "", "3", "3.", "2.8", "4.0", "03.2", "3.256", "3.2.0", "3.x", "3.-1",
++    "3.+2", "3. 2", "3.2 ", "3.0x2",
++};
++
++int main(int argc, char **argv)
++{
++    size_t i;
++
++    g_test_init(&argc, &argv, NULL);
++
++    qtest_add_func("/smbios-ep/default", test_default);
++    qtest_add_func("/smbios-ep/version-auto", test_version_auto);
++    qtest_add_func("/smbios-ep/version-ep64", test_version_ep64);
++
++    qtest_add_func("/smbios-ep/parse/good", test_parse_good);
++    for (i = 0; i < ARRAY_SIZE(bad_versions); i++) {
++        g_autofree char *path = g_strdup_printf("/smbios-ep/parse/bad-%zu", i);
++
++        qtest_add_data_func(path, bad_versions[i], test_parse_bad);
++    }
++    if (is_x86()) {
++        add_refused("ep32",
++                    "-machine q35,smbios-entry-point-type=32 "
++                    "-smbios entry-point-version=3.2",
++                    "*requires the 64-bit entry point*");
++        if (qtest_has_machine("isapc")) {
++            add_refused("legacy",
++                        "-machine isapc -smbios entry-point-version=3.2",
++                        "*not supported on legacy machine types*");
++        }
++    }
++
++    return g_test_run();
++}
