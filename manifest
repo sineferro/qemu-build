@@ -23,4 +23,43 @@ NINJA_SHA256=821bdff48a3f683bc4bb3b6f0b5fe7b2d647cf65d52aeb63328c91a6c6df285a
 DTC_URL=https://gitlab.com/qemu-project/dtc.git
 DTC_COMMIT=b6910bec11614980a21e46fbccc35934b671bd81
 
+# libslirp: built from this release and linked into the binaries, with the patches in
+# patches/slirp/series, in place of the host's shared library. The tarball is the release
+# upload; its contents equal the tree of LIBSLIRP_COMMIT, the commit tagged v4.9.8.
+LIBSLIRP_VERSION=4.9.8
+LIBSLIRP_URL=https://gitlab.freedesktop.org/-/project/2767/uploads/7b52eb027d0d9f289ecc6ec633382a50/libslirp-4.9.8.tar.xz
+LIBSLIRP_SHA256=75aa613c21953c7a99c8582aa748edaa9b4b93d577bdea6d4593b1d7158580ea
+LIBSLIRP_GIT=https://gitlab.freedesktop.org/slirp/libslirp.git
+LIBSLIRP_COMMIT=73e7e5f592966de8cda3479869328c3dd7a13ef8
+
 TARGETS=x86_64-softmmu,aarch64-softmmu,arm-softmmu
+
+# Libraries built from these releases by the deps step and linked statically, so that a
+# release needs only the C library at run time. They are built in this order, each against
+# the ones before it. The signed or checksummed upstream release was checked when pinned.
+STATIC_DEPS="zlib libffi pcre2 glib pixman libseccomp usbredir"
+ZLIB_VERSION=1.3.2
+ZLIB_URL=https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.xz
+ZLIB_SHA256=d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3
+LIBFFI_VERSION=3.8.3
+LIBFFI_URL=https://github.com/libffi/libffi/releases/download/v3.8.3/libffi-3.8.3.tar.gz
+LIBFFI_SHA256=ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2
+PCRE2_VERSION=10.50
+PCRE2_URL=https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50/pcre2-10.50.tar.bz2
+PCRE2_SHA256=7fab184d17d8f24f52deb4eb3782af7484541913cbc75295c5d292b1cf9e1a1d
+GLIB_VERSION=2.90.3
+GLIB_URL=https://download.gnome.org/sources/glib/2.90/glib-2.90.3.tar.xz
+GLIB_SHA256=03210c169b2e5f122fd7e12070c7423f4fbf9139cecdeb9c6a11ef4d46773574
+PIXMAN_VERSION=0.46.4
+PIXMAN_URL=https://cairographics.org/releases/pixman-0.46.4.tar.xz
+PIXMAN_SHA256=a098c33924754ad43f981b740f6d576c70f9ed1006e12221b1845431ebce1239
+LIBSECCOMP_VERSION=2.6.2
+LIBSECCOMP_URL=https://github.com/seccomp/libseccomp/releases/download/v2.6.2/libseccomp-2.6.2.tar.gz
+LIBSECCOMP_SHA256=6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42
+USBREDIR_VERSION=0.15.0
+USBREDIR_URL=https://www.spice-space.org/download/usbredir/usbredir-0.15.0.tar.xz
+USBREDIR_SHA256=6dc2a380277688a068191245dac2ab7063a552999d8ac3ad8e841c10ff050961
+
+# The newest C library symbol version a binary may need: a release runs on glibc 2.34 and
+# later, so it is built on a glibc 2.34 system (README.md, "Build").
+GLIBC_MAX=2.34

@@ -8,11 +8,14 @@ It is made for [tyto](https://github.com/sineferro/tyto), a BMC simulator, which
 virtual hosts and emulated controllers on it. It needs nothing from tyto and works on its own.
 
 Every input is pinned by hash or commit, the QEMU tarball's signature is checked, and the
-build itself uses no network. Each build records what went into it.
+build itself uses no network. Each build records what went into it. The binaries carry their
+libraries, built from pinned releases, and need nothing from the system they run on but its C
+library: a release runs on any x86_64 or aarch64 Linux with glibc 2.34 or newer.
 
 ## What the patches add
 
-The order is that of `patches/series`. Each patch's message says what it changes and why.
+The order is that of `patches/series`, then `patches/slirp/series` for libslirp. Each patch's
+message says what it changes and why.
 
 | Patches | Adds |
 |---|---|
@@ -62,25 +65,28 @@ Everything fetched or built lives in gitignored directories here:
 
 | Directory | Holds |
 |---|---|
-| `dl/` | Verified downloads: the QEMU tarball and signature, the ninja source, the dtc checkout |
-| `tools/` | ninja, bootstrapped from the pinned source |
+| `dl/` | Verified downloads: the QEMU tarball and signature, the ninja source, the dtc checkout, the libslirp tarball, the static libraries' tarballs |
+| `tools/` | ninja, bootstrapped from the pinned source, and `tools/meson`, a venv with the meson wheel QEMU bundles |
+| `deps/<tag>/` | The static libraries, built and installed for this tag |
 | `src/<tag>/` | The unpacked, patched source tree |
 | `build/<tag>/` | The QEMU build tree |
 | `out/<tag>/` | The install prefix, with `BUILD-RECORD`, `SMOKE` and `FUNCTIONAL` |
 | `dist/` | The archives `make package` writes |
 | `logs/`, `tmp/` | Step logs; scratch for signature checks, smoke tests, packaging, work trees and rebases |
 
-The committed inputs are `manifest`, `keys/`, `patches/` and `devices/`.
+The committed inputs are `manifest`, `keys/`, `patches/` (with `patches/slirp/`) and `devices/`.
 
 `<tag>` is `<qemu version>-<input hash>`. The input hash is the first 12 hex digits
-of the sha256 over the lines `<patch name> <patch sha256>` (in series order), followed
-by `devices/<file> <sha256>` for each device set. `./build.sh tag` prints the current tag.
+of the sha256 over the lines `<patch name> <patch sha256>` (in series order), then
+`slirp/<patch name> <patch sha256>` for the libslirp series, then
+`devices/<file> <sha256>` for each device set, then `libslirp <tarball sha256>`, then
+`<library> <tarball sha256>` for each static library. `./build.sh tag` prints the current tag.
 
 ## Build
 
 ```
 make                  # prints help; builds nothing
-make all              # fetch tools prepare configure build install smoke
+make all              # fetch tools prepare deps configure build install smoke
 make all JOBS=4       # default is -j8
 make smoke            # rerun one step
 make functional       # optional end-to-end tests, after a build
@@ -93,18 +99,36 @@ The Makefile is a thin wrapper: each target runs the build.sh step of the same n
 (`./build.sh prepare configure build`). With no argument it prints usage and exits 2;
 it never starts a build by default.
 
-Host requirements: a C toolchain, python3 with venv, pip, setuptools and wheel, curl, git,
-gpg/gpgv, xz, bzip2, patch, pkg-config, and the development files for glib, pixman, libslirp,
-libseccomp and libusbredirparser (usbredir 0.6 or later; BUILD-RECORD records the version
-found). On Ubuntu 26.04 that is:
+Build on glibc 2.34, the oldest C library a release supports: the binaries need the
+C library they were linked against or a newer one, and `smoke` fails on a symbol newer than
+`GLIBC_MAX`, so a build on a newer system may fail `smoke`, if a symbol needs a newer glibc.
+Rocky Linux 9 or AlmaLinux 9 will do, or their container. The host needs a C and C++ toolchain
+(C++ for ninja), python3 with pip, setuptools, wheel and tomli, curl, git, gpg/gpgv, xz, bzip2,
+patch, pkg-config, gperf (libseccomp) and binutils. No library's development files are needed:
+every library but the C library is built from source (see below). On Rocky Linux 9:
 
 ```
-sudo apt-get install build-essential python3-venv python3-pip python3-setuptools python3-wheel \
-  curl git gpg gpgv xz-utils bzip2 patch pkg-config libglib2.0-dev libpixman-1-dev \
-  libslirp-dev libseccomp-dev libusbredirparser-dev
+dnf install --enablerepo=crb gcc gcc-c++ make python3 python3-pip python3-setuptools python3-wheel \
+  python3-tomli git gnupg2 xz bzip2 patch pkgconf-pkg-config diffutils findutils binutils tar gperf
 ```
 
-A build tree takes about 3.5 GB (src 0.9, build 1.8, out 0.65).
+or, from this directory, in a container (CI pins the image by digest). dnf runs as root; the
+build needs no root and runs as the owner of this directory, so the trees it writes are yours:
+
+```
+docker run --rm -v "$PWD:$PWD" -w "$PWD" rockylinux/rockylinux:9 sh -c \
+  'dnf install -qy --enablerepo=crb gcc gcc-c++ make python3 python3-pip python3-setuptools \
+     python3-wheel python3-tomli git gnupg2 xz bzip2 patch pkgconf-pkg-config diffutils findutils \
+     binutils tar gperf || exit 1
+   if [ "$(stat -c %u .)" = 0 ]; then TAR_OPTIONS=--no-same-owner make all
+   else setpriv --reuid="$(stat -c %u .)" --regid="$(stat -c %g .)" --clear-groups env HOME=/tmp make all; fi'
+```
+
+Under rootful docker the directory is your uid's and the build drops to it; under a rootless
+engine (podman, nerdctl) it is the container root's, which is you, and `TAR_OPTIONS=--no-same-owner`
+stops tar giving an unpacked file its tarball's owner, a subordinate uid on the host.
+
+A build tree takes about 3.6 GB (src 0.9, build 1.8, out 0.65, deps 0.07).
 
 No meson or ninja is needed. Meson comes from the wheel bundled in the QEMU tarball,
 and ninja is built from source.
@@ -132,6 +156,11 @@ meson cannot pull a wrap or a PyPI package behind the pins.
 - dtc: fetched at `DTC_COMMIT`, and `HEAD` must equal that commit. `prepare` also
   checks that the tarball's `subprojects/dtc.wrap` pins the same commit, so a version
   bump that moves dtc fails loudly.
+- libslirp: the release tarball's sha256 must equal `LIBSLIRP_SHA256`. Its contents
+  equal the tree of `LIBSLIRP_COMMIT`, the commit of the release tag; that was checked
+  when it was pinned. `prepare` also checks the version in its `meson.build`.
+- The static libraries: each release tarball's sha256 must equal `<LIBRARY>_SHA256`. Each
+  was checked against the digest or signature its project publishes when it was pinned.
 
 ### Configure flags
 
@@ -144,9 +173,11 @@ dropping the feature.
 |---|---|
 | `--target-list=x86_64-softmmu,aarch64-softmmu,arm-softmmu` | x86_64 for the host VM; arm and aarch64 for the Aspeed BMC machines, such as `ast2600-evb` |
 | `--disable-download` | No network after fetch (see above) |
-| `--enable-kvm` | The x86_64 host VM runs under KVM |
+| `--enable-kvm` | The x86_64 host VM runs under KVM on an x86_64 host |
 | `--enable-tcg` | The Aspeed machines are emulated; it is also the fallback without `/dev/kvm` |
 | `--enable-slirp` | User-mode networking for the BMC and for tests. Tap needs no library |
+| `-Dforce_fallback_for=slirp -Dslirp:default_library=static` | libslirp from the pinned, patched release in `subprojects/slirp`, linked statically, even when the host has its own |
+| `-Dslirp:version_suffix=-qemu-build` | libslirp's version string reads `4.9.8-qemu-build`, so it does not pass for the plain release |
 | `--enable-seccomp` | `-sandbox on` for QEMUs that run untrusted firmware images |
 | `--enable-vhost-kernel --enable-vhost-net` | vhost-net for tap NICs that carry traffic between nodes |
 | `--enable-fdt=internal` | Device trees for `virt` and the Aspeed machines. The pinned dtc is built in, so the host needs no libfdt |
@@ -161,6 +192,29 @@ the IPMI devices on x86_64 (`isa-ipmi-kcs`, `pci-ipmi-kcs`, `ipmi-bmc-extern`),
 `usb-net`, `igb`, `pxb-pcie` and the PCIe switch ports. `smoke` checks that they are
 present.
 
+### Static libraries
+
+`deps` builds the libraries QEMU needs from the release tarballs pinned in `manifest`
+(`STATIC_DEPS`), static only and position-independent, into `deps/<tag>/`, and `configure`
+links them in. pkg-config sees only that prefix (`PKG_CONFIG_LIBDIR`, with `--static`), so no
+library comes from the host but the C library, and `configure` fails unless it found each one
+at its pinned version. QEMU's `--static` is not used, as it links the C library statically too.
+
+| Library | Version | Licence | In the binaries |
+|---|---|---|---|
+| glib | 2.90.3 | LGPL-2.1-or-later | yes |
+| pixman | 0.46.4 | MIT | yes |
+| zlib | 1.3.2 | Zlib | yes |
+| libseccomp | 2.6.2 | LGPL-2.1-only | yes |
+| usbredir (libusbredirparser) | 0.15.0 | LGPL-2.1-or-later | yes |
+| libffi | 3.8.3 | MIT | no: glib needs it to build |
+| pcre2 | 10.50 | BSD-3-Clause, with an exception for binaries | no: glib needs it to build |
+
+glib is built with every optional feature off. usbredir's host library and test client need
+libusb, and QEMU uses only the parser, so `deps` drops them from its build. Static linking takes
+only the objects a binary uses, and QEMU uses neither GClosure's libffi marshaller nor GRegex:
+`smoke` checks that no binary contains libffi or pcre2, so a release ships no licence of theirs.
+
 ### Device sets
 
 Each `devices/<target>.mak` replaces QEMU's default device set for that target. `prepare`
@@ -172,6 +226,17 @@ In stock QEMU only x86 selects the IPMI devices, so without this file the aarch6
 binary has none at all. With it, aarch64 gets `pci-ipmi-kcs`, `ipmi-bmc-extern` and
 `ipmi-bmc-sim`. The ISA variants (`isa-ipmi-kcs`, `isa-ipmi-bt`) cannot be enabled:
 aarch64 has no ISA bus, and minikconf rejects them ("contradiction between clauses").
+
+### libslirp
+
+User networking (`-netdev user`) comes from libslirp. QEMU takes the host's shared library
+when there is one; this build always uses the pinned libslirp release instead, so that it
+can carry patches and the binaries do not depend on the host's version. `prepare` unpacks
+it into `subprojects/slirp`, replaces QEMU's `subprojects/slirp.wrap` (which names a git
+revision to download) with one that names the pinned commit, and applies
+`patches/slirp/series` with `patch -p1 --fuzz=0` inside it. `configure` fails unless
+meson took libslirp from there and its version string carries the `-qemu-build` suffix,
+and `smoke` fails if any binary loads a shared libslirp.
 
 Left off: TPM (nothing relies on it yet; it has no dependency, so it can be added
 with `--enable-tpm`), VNC, GTK and SDL (headless), vhost-user, io_uring and Linux AIO,
@@ -187,7 +252,8 @@ IPv4 starts once both `opt/org.tianocore/IPv4PXESupport` and `IPv6PXESupport` ar
 ### Output
 
 `out/<tag>/BUILD-RECORD` lists the inputs and their hashes, the host toolchain, the
-configure line, the build time, the applied patches with their sha256, every binary's
+configure line, the build time, the applied patches with their sha256 (QEMU's, then
+libslirp's), every binary's
 sha256, the bundled edk2 version, and the sha256 of every installed edk2 firmware file
 and of its source `.bz2`.
 
@@ -202,12 +268,20 @@ Binaries are not bit-reproducible: two builds of the same tag on one host gave t
 same `qemu-system-x86_64` but a different `qemu-system-arm`. Compare builds by their
 inputs (`BUILD-RECORD`), not by binary hashes.
 
+`out/<tag>/LICENSE.libslirp` holds libslirp's licence and the copyright notice of each of
+its source files, since the binaries contain it. `LICENSE.<library>` holds the licence of
+each static library the binaries contain.
+
 ### Smoke test
 
 `./build.sh smoke` writes `out/<tag>/SMOKE`, with one `ok`/`FAIL` line per check. The
 details go to `logs/smoke-<tag>.log`. It checks:
 
 - each `qemu-system-*` binary and `qemu-img` reports the pinned version;
+- no binary loads a shared libslirp (`ldd`, which must list each binary's libraries);
+- no binary needs a shared library but the C library's (`libc`, `libm` and the loader), nor a
+  C library symbol version newer than `GLIBC_MAX` (2.34);
+- no binary contains libffi or pcre2 (see "Static libraries");
 - the devices and machines listed above are present, including the aarch64 IPMI devices;
 - aarch64 `virt` starts with `ipmi-bmc-extern` (on a null chardev) and `pci-ipmi-kcs`;
 - `ast2600-evb` with no image starts and runs (QMP `query-status` is `running`,
@@ -275,6 +349,14 @@ pinned release, so that `rebase` can replay them with `git am`.
 Keep each patch small and single-purpose. Record in its commit message why the
 stock build cannot do the job.
 
+A libslirp patch works the same way. `./build.sh worktree` also prints `tmp/work-<tag>-slirp`,
+the pinned libslirp release with `patches/slirp/series` applied as commits. Commit there,
+write the patch to `patches/slirp/` with the same `git format-patch` line, and add its name to
+`patches/slirp/series`. A test for it goes into libslirp's `test/` and its `meson.build`, and
+into `smoke`. To move to another libslirp release, set the `LIBSLIRP_*` lines in `manifest`
+from the release page (its tarball and the commit of its tag), check that the tarball holds
+exactly that commit's tree, and run `./build.sh fetch worktree` to replay the series on it.
+
 ### Bump the QEMU version
 
 1. Download and verify the new release, and print its manifest lines:
@@ -320,12 +402,22 @@ Never share `src/` or `build/`: two builds of one tag would corrupt each other.
 
 ## Continuous integration
 
-- `check`: shellcheck, the Python script's syntax, and that the patch queue is complete and
-  replays with `git am`.
-- `build`: on every pull request and push to `main`, the whole build on Ubuntu 26.04, then
-  `smoke`, `functional` and `package`. A push to `main` keeps the archives for 7 days.
-- `release`: on a pushed tag `<qemu version>-sineferro-<n>`, the same build, then a draft release with
-  the archives, their checksums and a build provenance attestation.
+- `check`: shellcheck, the Python script's syntax, and that both patch queues are complete and
+  replay with `git am`.
+- `build`: on every pull request and push to `main`, the whole build in a Rocky Linux 9
+  container (glibc 2.34), then `smoke`, `functional` and `package`. A push to `main` keeps the
+  archives for 7 days.
+- `build-aarch64`: the same build on a GitHub arm64 runner, in the same container image.
+- `release-smoke`: each packed release, on a runner of its architecture, unpacked and run by `scripts/release-check.sh` on
+  Ubuntu 22.04 and Debian 13, with nothing added to their images: the release holds the binaries
+  the build installs, each starts, `ast2600-evb` and `virt` run (one sandboxed, with user
+  networking and `usb-redir`), and `qemu-img` writes a compressed image. Those images carry their
+  own base libraries (zlib, libseccomp, libgcc_s, libstdc++), so it is `smoke`'s check that no
+  binary needs a shared library but the C library's that shows a release needs nothing else.
+  The script needs a POSIX shell and `diff`, which those images have; the bare Rocky Linux 9
+  image has no `diff` until `diffutils` is installed.
+- `release`: on a pushed tag `<qemu version>-sineferro-<n>`, the same builds, then a draft release with
+  the Linux and source archives, their checksums and a build provenance attestation.
 
 None of it needs `/dev/kvm`: the firmware check falls back to TCG without it.
 
@@ -342,10 +434,14 @@ keeps that file's licence; `hw/usb/dev-network.c`, which `0003` and `0006` chang
 the MIT licence in its header, and those hunks stay MIT. `keys/qemu-release.asc` is the QEMU
 release manager's public key as published on qemu.org.
 
+The patches in `patches/slirp/` change libslirp and carry its licensing: a changed file keeps
+the licence in its header, and a new file states its own (BSD-3-Clause, like libslirp's tests).
+
 Nothing here relicenses anything fetched or bundled. QEMU's own files under BSD, MIT or
 LGPL terms, the edk2/OVMF firmware (BSD-2-Clause-Patent), dtc (GPL-2.0 or BSD-2-Clause),
-ninja (Apache-2.0), meson (Apache-2.0) and the other firmware sources keep their own
-licences.
+libslirp (BSD-3-Clause, with some files under MIT), the static libraries (see "Static
+libraries"), ninja (Apache-2.0), meson (Apache-2.0) and the other firmware sources keep their
+own licences.
 
 The backports (`0004` and `0011` to `0014`) keep the upstream author, the upstream sign-off and
 review trailers, and the `cherry picked from` line; the backport note is added below them.
@@ -356,6 +452,12 @@ QEMU is licensed under GPL-2.0 as a whole, with parts under GPL-2.0-or-later,
 LGPL-2.1 and BSD. Other components carry their own licences:
 
 - dtc: GPL-2.0 or BSD-2-Clause;
+- libslirp: BSD-3-Clause, with some files under MIT; `LICENSE.libslirp` holds the notices;
+- glib, usbredir's parser (LGPL-2.1-or-later), libseccomp (LGPL-2.1-only), pixman (MIT) and
+  zlib (Zlib), linked statically; `LICENSE.<library>` holds each licence. The LGPL lets a
+  GPL-2.0 program link them statically when the recipient can relink it with a changed
+  library: the source archive below is the complete corresponding source of the whole, every
+  library's tarball included, and rebuilds the binaries;
 - the bundled edk2 firmware: BSD-2-Clause-Patent plus the licences in
   `share/qemu/edk2-licenses.txt`;
 - the other firmware blobs (SeaBIOS, iPXE and so on): their sources are under
@@ -367,20 +469,19 @@ Before you pass any binary from `out/` to somebody else, provide the complete co
 source with it, under GPL-2.0 section 3. `make package` writes both, and they belong together
 (section 3(a)):
 
-- `qemu-build-<tag>-linux-x86_64.tar.xz`: the installed tree, with `LICENSE`, `BUILD-RECORD` and `SMOKE`.
+- `qemu-build-<tag>-linux-x86_64.tar.xz` (or `-linux-aarch64`): the installed tree, with `LICENSE`, `LICENSE.libslirp`,
+  `LICENSE.<library>`, `BUILD-RECORD` and `SMOKE`.
   It runs from wherever it is unpacked. It leaves out `share/qemu/firmware/`, whose
   descriptors name absolute paths.
 - `qemu-build-<tag>-source.tar.xz`: this repository at the commit that was built, with the
-  QEMU tarball and its signature, the dtc source and the ninja source in `dl/`. Its
-  `./build.sh all` rebuilds the binaries with no network.
+  QEMU tarball and its signature, the dtc source, the libslirp tarball, the static libraries'
+  tarballs and the ninja source in `dl/`. Its `./build.sh all` rebuilds the binaries with no
+  network, on a host set up as in "Build".
 - `SHA256SUMS`.
 
-The binaries link dynamically to the libraries of the host that built them. Those of a
-release need Ubuntu 26.04's:
-
-```
-sudo apt-get install libglib2.0-0t64 libpixman-1-0 libslirp0 libseccomp2 libusbredirparser1t64
-```
+The binaries carry every library but the C library, so a release runs on any Linux of its architecture
+with glibc 2.34 or newer (RHEL 9 and its rebuilds, Ubuntu 22.04, Debian 12 and later) and
+needs nothing installed.
 
 ## Backports
 

@@ -8,7 +8,8 @@ Open an issue before a large change. `README.md` describes how to add a patch an
   Backports keep the upstream author, trailers and commit hash.
 - Tests use generic QEMU machines and publicly released firmware only, such as OpenBMC images, fetched by hash. Firmware
   images are not committed.
-- `make all` and `make functional` pass before you open a pull request.
+- `make all` and `make functional` pass before you open a pull request, on glibc 2.34, such as in the Rocky Linux 9
+  container (see `README.md`, "Build").
 
 Contributions are under the licence of the files they change: GPL-2.0-only for this repository's own files, and QEMU's
 licensing for the patches.

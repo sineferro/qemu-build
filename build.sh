@@ -18,26 +18,34 @@ export PATH
 
 die() { echo "build.sh: $*" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
+# The release is named for the system it runs on.
+PLATFORM=linux-$(uname -m)
+
 check_sha() {
 	[ -f "$1" ] || die "missing file: $1"
 	got=$(sha "$1")
 	[ "$got" = "$2" ] || die "sha256 mismatch for $1: got $got, want $2"
 }
 
-series() {
-	{ sed -e 's/#.*//' -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//' patches/series | grep -v '^$'; } || true
+# patches/series patches QEMU; patches/slirp/series patches libslirp.
+SLIRP_SERIES=patches/slirp/series
+# libslirp's version string carries this, so a binary's libslirp tells it is not the plain release.
+SLIRP_SUFFIX=-qemu-build
+
+series() { # [series file]
+	{ sed -e 's/#.*//' -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//' "${1:-patches/series}" | grep -v '^$'; } || true
 }
 
-check_series() {
+check_series() { # series file
 	seen=
-	for p in $(series); do
+	for p in $(series "$1"); do
 		case $p in
-		.* | *[!A-Za-z0-9._-]*) die "bad patch name in series: $p" ;;
+		.* | *[!A-Za-z0-9._-]*) die "bad patch name in $1: $p" ;;
 		*.patch) ;;
-		*) die "series entry is not a .patch file: $p" ;;
+		*) die "$1 entry is not a .patch file: $p" ;;
 		esac
-		[ -f "patches/$p" ] || die "series names a missing patch: $p"
-		case " $seen " in *" $p "*) die "patch listed twice in series: $p" ;; esac
+		[ -f "$(dirname "$1")/$p" ] || die "$1 names a missing patch: $p"
+		case " $seen " in *" $p "*) die "patch listed twice in $1: $p" ;; esac
 		seen="$seen $p"
 	done
 }
@@ -48,24 +56,38 @@ devices() {
 	return 0
 }
 
-# Everything that changes the build beyond the manifest: the patches and the device sets.
+# dep <library> <field>: the manifest's <LIBRARY>_<FIELD> for one of STATIC_DEPS.
+dep() { eval "printf '%s' \"\${$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')_$2}\""; }
+dep_tarball() { printf '%s' "$ROOT/dl/$1-$(dep "$1" VERSION)/$(basename "$(dep "$1" URL)")"; }
+
+# Everything that changes the build beyond the QEMU version: the patches, the device sets,
+# libslirp and the static libraries, which are pinned apart from QEMU.
 input_hash() {
 	{
 		for p in $(series); do printf '%s %s\n' "$p" "$(sha "patches/$p")"; done
+		for p in $(series "$SLIRP_SERIES"); do printf 'slirp/%s %s\n' "$p" "$(sha "patches/slirp/$p")"; done
 		for d in $(devices); do printf 'devices/%s.mak %s\n' "$d" "$(sha "devices/$d.mak")"; done
+		printf 'libslirp %s\n' "$LIBSLIRP_SHA256"
+		for d in $STATIC_DEPS; do printf '%s %s\n' "$d" "$(dep "$d" SHA256)"; done
 	} | sha256sum | cut -c1-12
 }
 
 [ -f patches/series ] || die "patches/series is missing"
-check_series
+[ -f "$SLIRP_SERIES" ] || die "$SLIRP_SERIES is missing"
+check_series patches/series
+check_series "$SLIRP_SERIES"
 TAG=$QEMU_VERSION-$(input_hash)
 QDL=$ROOT/dl/qemu-$QEMU_VERSION
 NDL=$ROOT/dl/ninja-$NINJA_VERSION
 DDL=$ROOT/dl/dtc-$DTC_COMMIT
+SDL=$ROOT/dl/libslirp-$LIBSLIRP_VERSION
+STAR=$SDL/libslirp-$LIBSLIRP_VERSION.tar.xz
 SRC=$ROOT/src/$TAG
 TREE=$SRC/qemu-$QEMU_VERSION
 BLD=$ROOT/build/$TAG
 OUT=$ROOT/out/$TAG
+DP=$ROOT/deps/$TAG
+MESON=$ROOT/tools/meson/bin/meson
 LOGS=$ROOT/logs
 mkdir -p "$LOGS"
 
@@ -80,6 +102,9 @@ configure_flags() {
 		--enable-kvm \
 		--enable-tcg \
 		--enable-slirp \
+		-Dforce_fallback_for=slirp \
+		-Dslirp:default_library=static \
+		"-Dslirp:version_suffix=$SLIRP_SUFFIX" \
 		--enable-seccomp \
 		--enable-vhost-kernel \
 		--enable-vhost-net \
@@ -135,6 +160,14 @@ do_fetch() {
 	verify_qemu_sig "$QDL/qemu-$QEMU_VERSION.tar.xz" "$QDL/qemu-$QEMU_VERSION.tar.xz.sig"
 	fetch_file "$NINJA_URL" "$NDL/ninja-$NINJA_VERSION.tar.gz"
 	verify_or_remove "$NDL/ninja-$NINJA_VERSION.tar.gz" "$NINJA_SHA256"
+	mkdir -p "$SDL"
+	fetch_file "$LIBSLIRP_URL" "$STAR"
+	verify_or_remove "$STAR" "$LIBSLIRP_SHA256"
+	for d in $STATIC_DEPS; do
+		mkdir -p "$(dirname "$(dep_tarball "$d")")"
+		fetch_file "$(dep "$d" URL)" "$(dep_tarball "$d")"
+		verify_or_remove "$(dep_tarball "$d")" "$(dep "$d" SHA256)"
+	done
 	if [ ! -d "$DDL/.git" ]; then
 		rm -rf "$DDL"
 		mkdir -p "$DDL"
@@ -147,6 +180,11 @@ do_fetch() {
 }
 
 do_tools() {
+	tools_ninja
+	tools_meson
+}
+
+tools_ninja() {
 	if [ -x tools/bin/ninja ] && [ "$(tools/bin/ninja --version)" = "$NINJA_VERSION" ]; then
 		return 0
 	fi
@@ -160,8 +198,38 @@ do_tools() {
 	[ "$(tools/bin/ninja --version)" = "$NINJA_VERSION" ] || die "bootstrapped ninja reports the wrong version"
 }
 
+# The static libraries that use meson are built with the wheel QEMU bundles, in a venv of its own.
+tools_meson() {
+	want=$(basename "$MESON_WHEEL" | cut -d- -f2)
+	if [ -x "$MESON" ] && [ "$("$MESON" --version)" = "$want" ]; then
+		return 0
+	fi
+	check_sha "$QDL/qemu-$QEMU_VERSION.tar.xz" "$QEMU_SHA256"
+	rm -rf tools/meson tools/wheel
+	mkdir -p tools/wheel
+	tar -xJf "$QDL/qemu-$QEMU_VERSION.tar.xz" -C tools/wheel --strip-components=1 "qemu-$QEMU_VERSION/$MESON_WHEEL"
+	check_sha "tools/wheel/$MESON_WHEEL" "$MESON_WHEEL_SHA256"
+	{ python3 -m venv tools/meson && tools/meson/bin/pip install --no-index --no-deps "tools/wheel/$MESON_WHEEL"; } \
+		>"$LOGS/meson-venv.log" 2>&1 || die "meson venv failed, see logs/meson-venv.log"
+	rm -rf tools/wheel
+	[ "$("$MESON" --version)" = "$want" ] || die "the meson venv reports the wrong version"
+}
+
+apply_series() { # series file, tree, log
+	for p in $(series "$1"); do
+		pd=$(dirname "$1")
+		echo "== $pd/$p $(sha "$pd/$p")" >>"$3"
+		if ! patch -p1 -N --fuzz=0 --batch --no-backup-if-mismatch -d "$2" -i "$ROOT/$pd/$p" >>"$3" 2>&1; then
+			rm -rf "$SRC"
+			die "patch $pd/$p does not apply cleanly (see logs/patch-$TAG.log); source tree removed"
+		fi
+		echo "applied: $pd/$p"
+	done
+}
+
 do_prepare() {
 	check_sha "$QDL/qemu-$QEMU_VERSION.tar.xz" "$QEMU_SHA256"
+	check_sha "$STAR" "$LIBSLIRP_SHA256"
 	[ "$(git -C "$DDL" rev-parse HEAD)" = "$DTC_COMMIT" ] || die "dtc checkout is not $DTC_COMMIT"
 	rm -rf "$SRC"
 	mkdir -p "$SRC"
@@ -173,37 +241,125 @@ do_prepare() {
 	[ "$wrap" = "$DTC_COMMIT" ] || die "dtc.wrap pins $wrap, manifest pins $DTC_COMMIT"
 	mkdir "$TREE/subprojects/dtc"
 	git -C "$DDL" archive HEAD | tar -x -C "$TREE/subprojects/dtc"
+	# The pinned release takes the place of the wrap's revision and of the host's libslirp. Built
+	# static, libslirp overrides only the static dependency, so the wrap names its variable.
+	[ -f "$TREE/subprojects/slirp.wrap" ] || die "qemu-$QEMU_VERSION has no subprojects/slirp.wrap"
+	printf '[wrap-git]\nurl = %s\nrevision = %s\n\n[provide]\nslirp = libslirp_libdep\n' \
+		"$LIBSLIRP_GIT" "$LIBSLIRP_COMMIT" >"$TREE/subprojects/slirp.wrap"
+	mkdir "$TREE/subprojects/slirp"
+	tar -xJf "$STAR" -C "$TREE/subprojects/slirp" --strip-components=1
+	grep -q "^ *version : '$LIBSLIRP_VERSION',\$" "$TREE/subprojects/slirp/meson.build" ||
+		die "the libslirp tarball is not version $LIBSLIRP_VERSION"
+	# libslirp asks git for its version, which in a clone of this repository would be ours.
+	echo "$LIBSLIRP_VERSION" >"$TREE/subprojects/slirp/.tarball-version"
 	for d in $(devices); do
 		[ -d "$TREE/configs/devices/$d" ] || die "devices/$d.mak names a target QEMU does not have"
 		cp "devices/$d.mak" "$TREE/configs/devices/$d/qemu-build.mak"
 	done
 	log=$LOGS/patch-$TAG.log
 	: >"$log"
-	for p in $(series); do
-		echo "== $p $(sha "patches/$p")" >>"$log"
-		if ! patch -p1 -N --fuzz=0 --batch --no-backup-if-mismatch -d "$TREE" -i "$ROOT/patches/$p" >>"$log" 2>&1; then
-			rm -rf "$SRC"
-			die "patch $p does not apply cleanly to $QEMU_VERSION (see logs/patch-$TAG.log); source tree removed"
-		fi
-		echo "applied: $p"
-	done
-	series >"$SRC/.prepared"
+	apply_series patches/series "$TREE" "$log"
+	apply_series "$SLIRP_SERIES" "$TREE/subprojects/slirp" "$log"
+	{
+		series
+		series "$SLIRP_SERIES" | sed 's,^,slirp/,'
+	} >"$SRC/.prepared"
 	trap - EXIT
+}
+
+# STATIC_DEPS, built static into deps/<tag> from the pinned releases. pkg-config sees only that
+# prefix, here and in configure, so no library is taken from the host but the C library.
+do_deps() {
+	[ -x "$MESON" ] && [ -x tools/bin/ninja ] || die "no meson or ninja; run ./build.sh tools"
+	for d in $STATIC_DEPS; do check_sha "$(dep_tarball "$d")" "$(dep "$d" SHA256)"; done
+	DW=$ROOT/deps/$TAG-src
+	rm -rf "$DP" "$DW"
+	mkdir -p "$DW"
+	trap 'rm -rf "$DP" "$DW"' EXIT
+	for d in $STATIC_DEPS; do
+		mkdir "$DW/$d"
+		tar -xf "$(dep_tarball "$d")" -C "$DW/$d" --strip-components=1
+		(
+			unset PKG_CONFIG_PATH
+			PKG_CONFIG_LIBDIR=$DP/lib/pkgconfig
+			export PKG_CONFIG_LIBDIR
+			cd "$DW/$d" && "build_$d"
+		) >"$LOGS/deps-$d-$TAG.log" 2>&1 || die "building $d failed, see logs/deps-$d-$TAG.log"
+		echo "built: $d $(dep "$d" VERSION)"
+	done
+	rm -rf "$DW"
+	touch "$DP/.built"
+	trap - EXIT
+}
+
+# set -e does not hold in a function whose status is tested, so every step is chained.
+autotools_dep() { # configure option...
+	./configure --prefix="$DP" --libdir="$DP/lib" --disable-shared --enable-static --with-pic "$@" &&
+		make -j "$JOBS" && make install
+}
+
+meson_dep() { # meson option...
+	"$MESON" setup _build --prefix="$DP" --libdir=lib --buildtype=release --default-library=static \
+		--prefer-static --wrap-mode=nodownload "$@" &&
+		ninja -C _build -j "$JOBS" && "$MESON" install -C _build
+}
+
+# Each runs in the library's unpacked source and copies its licence for install.
+build_zlib() {
+	CFLAGS="-O2 -fPIC" ./configure --static --prefix="$DP" --libdir="$DP/lib" &&
+		make -j "$JOBS" && make install && cp LICENSE "$DP/LICENSE.zlib"
+}
+
+# glib needs libffi and pcre2 to build, but no binary links them (smoke checks), so they ship no licence.
+build_libffi() { autotools_dep --disable-docs --disable-multi-os-directory; }
+
+build_pcre2() { autotools_dep; }
+
+build_glib() {
+	meson_dep -Dauto_features=disabled -Dtests=false -Dxattr=false && cp COPYING "$DP/LICENSE.glib"
+}
+
+build_pixman() {
+	meson_dep -Dopenmp=disabled -Dgtk=disabled -Dlibpng=disabled -Dtests=disabled -Ddemos=disabled &&
+		cp COPYING "$DP/LICENSE.pixman"
+}
+
+build_libseccomp() { autotools_dep --disable-python && cp LICENSE "$DP/LICENSE.libseccomp"; }
+
+# QEMU uses only libusbredirparser. libusbredirhost and the test client built on it need libusb,
+# so the two lines that build them are dropped.
+build_usbredir() {
+	awk '/^ *subdir\(.usbredir(host|testclient).\)$/ { n++; next } { print } END { exit n != 2 }' \
+		meson.build >meson.build.new && mv meson.build.new meson.build &&
+		meson_dep -Dtools=disabled -Dtests=disabled -Dfuzzing=disabled -Dgit_werror=disabled &&
+		cp COPYING.LIB "$DP/LICENSE.usbredir"
 }
 
 do_configure() {
 	[ -f "$SRC/.prepared" ] || die "source not prepared; run ./build.sh prepare"
+	[ -f "$DP/.built" ] || die "static libraries not built; run ./build.sh deps"
 	rm -rf "$BLD"
 	mkdir -p "$BLD"
 	configure_flags >"$BLD/configure-flags"
+	# --static would make the C library static too, so pkg-config is asked for static flags instead.
 	# shellcheck disable=SC2046
-	(cd "$BLD" && "$TREE/configure" $(cat configure-flags)) >"$LOGS/configure-$TAG.log" 2>&1 ||
+	(cd "$BLD" && env -u PKG_CONFIG_PATH PKG_CONFIG_LIBDIR="$DP/lib/pkgconfig" PKG_CONFIG="pkg-config --static" \
+		"$TREE/configure" $(cat configure-flags)) >"$LOGS/configure-$TAG.log" 2>&1 ||
 		die "configure failed, see logs/configure-$TAG.log"
 	# The venv sees system site-packages, so a host meson could win over the wheel.
 	want=$(basename "$MESON_WHEEL" | cut -d- -f2)
 	got=$("$BLD/pyvenv/bin/meson" --version)
 	[ "$got" = "$want" ] || die "configure used meson $got, not the bundled $want"
 	grep -q '^ *usb_redir *: enabled$' "$LOGS/configure-$TAG.log" || die "configure did not enable usbredir"
+	grep -q "^Dependency slirp for host machine from subproject subprojects/slirp found: YES $LIBSLIRP_VERSION\$" \
+		"$LOGS/configure-$TAG.log" || die "configure did not take libslirp from subprojects/slirp"
+	grep -q "^#define SLIRP_VERSION_STRING \"$LIBSLIRP_VERSION$SLIRP_SUFFIX\"\$" \
+		"$BLD/subprojects/slirp/libslirp-version.h" || die "configure did not set libslirp's version suffix"
+	for p in "glib-2.0 $GLIB_VERSION" "pixman-1 $PIXMAN_VERSION" "zlib $ZLIB_VERSION" \
+		"libseccomp $LIBSECCOMP_VERSION" "libusbredirparser-0.5 $USBREDIR_VERSION"; do
+		grep -q "^Run-time dependency ${p% *} found: YES ${p#* }\$" "$LOGS/configure-$TAG.log" ||
+			die "configure did not find ${p% *} ${p#* } in deps/$TAG"
+	done
 }
 
 do_build() {
@@ -219,8 +375,23 @@ do_install() {
 	rm -rf "$OUT"
 	ninja -C "$BLD" install >"$LOGS/install-$TAG.log" 2>&1 || die "install failed, see logs/install-$TAG.log"
 	cp LICENSE "$OUT/"
+	slirp_notices >"$OUT/LICENSE.libslirp"
+	cp "$DP"/LICENSE.* "$OUT/"
 	write_record >"$OUT/BUILD-RECORD"
 	echo "installed: $OUT"
+}
+
+# libslirp is linked in, so its licence and every source file's copyright notice ship with the binaries.
+slirp_notices() {
+	st=$TREE/subprojects/slirp
+	cat "$st/LICENSE"
+	echo
+	cat "$st/COPYRIGHT"
+	for f in "$st"/src/*.[ch]; do
+		echo
+		echo "== src/$(basename "$f")"
+		awk '!c && $0 !~ /^[ \t]*(\/\*|$)/ { exit } { print } /\/\*/ { c = 1 } /\*\// { c = 0 }' "$f"
+	done
 }
 
 write_record() {
@@ -232,19 +403,31 @@ write_record() {
 	echo "meson: $("$BLD/pyvenv/bin/meson" --version) from bundled wheel $MESON_WHEEL sha256 $(sha "$TREE/$MESON_WHEEL")"
 	echo "ninja: $NINJA_VERSION from $NINJA_URL sha256 $(sha "$NDL/ninja-$NINJA_VERSION.tar.gz")"
 	echo "dtc: $DTC_URL commit $DTC_COMMIT"
+	echo "libslirp: $LIBSLIRP_VERSION from $LIBSLIRP_URL sha256 $(sha "$STAR"), commit $LIBSLIRP_COMMIT, linked statically, version string $LIBSLIRP_VERSION$SLIRP_SUFFIX"
+	for d in $STATIC_DEPS; do
+		case $d in libffi | pcre2) how="built for glib, not linked" ;; *) how="linked statically" ;; esac
+		echo "$d: $(dep "$d" VERSION) from $(dep "$d" URL) sha256 $(sha "$(dep_tarball "$d")"), $how"
+	done
 	echo "host: $(uname -srm)"
+	echo "libc: $(getconf GNU_LIBC_VERSION)"
 	echo "cc: $(cc --version | head -n 1)"
 	echo "python: $(python3 --version)"
-	echo "libusbredirparser: $(pkg-config --modversion libusbredirparser-0.5)"
 	echo "configure: $TREE/configure $(tr '\n' ' ' <"$BLD/configure-flags")"
 	echo "build seconds: $(cat "$BLD/build-seconds") (-j$JOBS)"
-	echo "input hash: $(input_hash) (patches and device sets)"
+	echo "input hash: $(input_hash) (patches, device sets, libslirp and the static libraries)"
 	echo "device sets:"
 	for d in $(devices); do echo "  devices/$d.mak $(sha "devices/$d.mak")"; done
 	echo "patches:"
 	n=0
 	for p in $(series); do
 		echo "  $p $(sha "patches/$p")"
+		n=$((n + 1))
+	done
+	[ "$n" -gt 0 ] || echo "  (none)"
+	echo "libslirp patches:"
+	n=0
+	for p in $(series "$SLIRP_SERIES"); do
+		echo "  $p $(sha "patches/slirp/$p")"
 		n=$((n + 1))
 	done
 	[ "$n" -gt 0 ] || echo "  (none)"
@@ -278,6 +461,60 @@ has_lines() { # output-file pattern...
 	for pat in "$@"; do grep -q -- "$pat" "$f" || { echo "missing: $pat"; return 1; }; done
 }
 
+# A release carries every library but the C library, and runs on any glibc from GLIBC_MAX on.
+# Each check covers every executable a release ships, and fails on an empty or missing directory.
+only_libc() {
+	for b in "$OUT"/bin/* "$OUT"/libexec/*; do
+		[ -f "$b" ] || { echo "no binary at $b" && return 1; }
+		readelf -d "$b" >"$ST/dyn" || return 1
+		sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' "$ST/dyn" >"$ST/needed"
+		[ -s "$ST/needed" ] || { echo "$(basename "$b") lists no shared library" && return 1; }
+		while read -r l; do
+			case $l in
+			libc.so.* | libm.so.* | libpthread.so.* | libdl.so.* | librt.so.* | libutil.so.* | ld-linux*.so.*) ;;
+			*) echo "$(basename "$b") needs $l" && return 1 ;;
+			esac
+		done <"$ST/needed"
+	done
+}
+
+# Static linking takes only the objects a binary uses: QEMU uses neither GClosure's libffi marshaller nor GRegex.
+no_ffi_pcre2() {
+	for b in "$OUT"/bin/* "$OUT"/libexec/*; do
+		[ -f "$b" ] || { echo "no binary at $b" && return 1; }
+		nm "$b" >"$ST/nm" || return 1
+		grep -q ' T main$' "$ST/nm" || { echo "$(basename "$b") has no symbol table" && return 1; }
+		! grep -q -e ' ffi_' -e ' pcre2_' "$ST/nm" || { echo "$(basename "$b") links libffi or pcre2" && return 1; }
+	done
+}
+
+vsort() { sort -t. -k1,1n -k2,2n -k3,3n; }
+
+# A GLIBC_ name that is no release, such as GLIBC_ABI_DT_RELR or GLIBC_PRIVATE, needs more than a version.
+libc_max() {
+	for b in "$OUT"/bin/* "$OUT"/libexec/*; do
+		[ -f "$b" ] || { echo "no binary at $b" && return 1; }
+		readelf -V "$b" >"$ST/ver" || return 1
+		sed -n 's/.*Name: \(GLIBC_[^ ]*\).*/\1/p' "$ST/ver" >"$ST/glibc"
+		[ -s "$ST/glibc" ] || { echo "$(basename "$b") needs no GLIBC version" && return 1; }
+		if grep -vx 'GLIBC_[0-9][0-9]*\(\.[0-9][0-9]*\)*' "$ST/glibc"; then
+			echo "$(basename "$b") needs a GLIBC version that is no release" && return 1
+		fi
+		m=$(sed 's/^GLIBC_//' "$ST/glibc" | vsort | tail -n 1)
+		echo "$(basename "$b") needs GLIBC_$m"
+		[ "$(printf '%s\n' "$m" "$GLIBC_MAX" | vsort | tail -n 1)" = "$GLIBC_MAX" ] || return 1
+	done
+}
+
+# ldd must list each binary's libraries: a failure or an empty list would hide a shared libslirp.
+no_shared_slirp() {
+	for b in "$OUT"/bin/*; do
+		libs=$(ldd "$b") || return 1
+		case $libs in *' => '*) ;; *) return 1 ;; esac
+		case $libs in *libslirp*) echo "$b loads libslirp" && return 1 ;; esac
+	done
+}
+
 version_is() { "$1" --version | head -n 1 | grep -q "version $QEMU_VERSION"; }
 
 arm_runs() {
@@ -305,7 +542,7 @@ a64_ipmi() {
 # network stack and offers no network boot at all. PXE is off so HTTP is tried first.
 ovmf_http_boot() {
 	accel=tcg
-	[ -r /dev/kvm ] && [ -w /dev/kvm ] && accel=kvm
+	[ "$(uname -m)" = x86_64 ] && [ -r /dev/kvm ] && [ -w /dev/kvm ] && accel=kvm
 	cp "$OUT/share/qemu/edk2-i386-vars.fd" "$ST/vars.fd"
 	: >"$ST/ovmf-serial.log"
 	"$OUT/bin/qemu-system-x86_64" -M q35 -accel "$accel" -m 512 -nodefaults -display none \
@@ -351,6 +588,10 @@ do_smoke() {
 		"$OUT/bin/qemu-system-aarch64" -M help >"$ST/a64-mach" 2>&1
 		"$OUT/bin/qemu-system-arm" -device help >"$ST/arm-dev" 2>&1
 		"$OUT/bin/qemu-system-arm" -M help >"$ST/arm-mach" 2>&1
+		check "no binary loads a shared libslirp" no_shared_slirp
+		check "no binary needs a shared library but the C library's" only_libc
+		check "no binary needs a C library symbol newer than GLIBC_$GLIBC_MAX" libc_max
+		check "no binary links libffi or pcre2" no_ffi_pcre2
 		check "x86_64 devices" has_lines "$ST/x86-dev" '"vfio-user-pci"' '"isa-ipmi-kcs"' '"ipmi-bmc-extern"' \
 			'"pxb-pcie"' '"usb-net"' '"igb"' '"virtio-net-pci"' '"qemu-xhci"' '"pcie-root-port"' '"x3130-upstream"' \
 			'"usb-redir"'
@@ -458,6 +699,18 @@ do_worktree() {
 		git_w am -q "$ROOT/patches/$p" || die "patch $p is not a git format-patch file or fails on $QEMU_VERSION"
 	done
 	echo "work tree: $RW (commit on branch queue; git format-patch base..queue)"
+	check_sha "$STAR" "$LIBSLIRP_SHA256"
+	RW=$ROOT/tmp/work-$TAG-slirp
+	rm -rf "$RW"
+	mkdir -p "$RW"
+	git -C "$RW" init -q -b queue
+	import_tree "$STAR" "libslirp $LIBSLIRP_VERSION"
+	git_w tag base
+	for p in $(series "$SLIRP_SERIES"); do
+		git_w am -q "$ROOT/patches/slirp/$p" ||
+			die "patch slirp/$p is not a git format-patch file or fails on libslirp $LIBSLIRP_VERSION"
+	done
+	echo "libslirp work tree: $RW (commit on branch queue; git format-patch base..queue)"
 }
 
 # Rebase the series from the pinned version onto a newer one in tmp/rebase-<new>.
@@ -515,16 +768,17 @@ do_package() {
 	rm -rf "$PT" dist
 	mkdir -p "$PT/moved" dist
 	# The firmware descriptors name absolute paths under the build's own prefix.
-	pack "$OUT" "$name-linux-x86_64" --exclude='*/share/qemu/firmware'
+	pack "$OUT" "$name-$PLATFORM" --exclude='*/share/qemu/firmware'
 	git archive --prefix="$name-source/" HEAD | tar -x -C "$PT"
 	mkdir "$PT/$name-source/dl"
-	cp -R "$QDL" "$NDL" "$DDL" "$PT/$name-source/dl/"
+	cp -R "$QDL" "$NDL" "$DDL" "$SDL" "$PT/$name-source/dl/"
+	for d in $STATIC_DEPS; do cp -R "$(dirname "$(dep_tarball "$d")")" "$PT/$name-source/dl/"; done
 	pack "$PT/$name-source" "$name-source"
 	(cd dist && sha256sum -- *.tar.xz >SHA256SUMS)
 	# The binaries must find their firmware wherever the archive is unpacked.
-	tar -xJf "dist/$name-linux-x86_64.tar.xz" -C "$PT/moved"
+	tar -xJf "dist/$name-$PLATFORM.tar.xz" -C "$PT/moved"
 	for b in x86_64 aarch64 arm; do
-		dirs=$("$PT/moved/$name-linux-x86_64/bin/qemu-system-$b" -L help)
+		dirs=$("$PT/moved/$name-$PLATFORM/bin/qemu-system-$b" -L help)
 		case $dirs in *"$OUT"*) die "the moved qemu-system-$b looks for firmware in $OUT" ;; esac
 		echo "$dirs" | grep -q "^$PT/moved/.*/share/qemu\$" || die "the moved qemu-system-$b does not find its firmware"
 	done
@@ -541,14 +795,14 @@ pack() { # directory name [tar option...]
 }
 
 # tmp/ is kept: it may hold clones and work trees.
-do_clean() { rm -rf src build logs; }
+do_clean() { rm -rf src build deps logs; }
 
 usage() {
 	cat >&2 <<-EOF
 		usage: ./build.sh <step>...
-		  steps, run in the order given: fetch tools prepare configure build install smoke clean tag worktree
+		  steps, run in the order given: fetch tools prepare deps configure build install smoke clean tag worktree
 		  functional package (optional, after smoke; see README.md)
-		  all = fetch tools prepare configure build install smoke
+		  all = fetch tools prepare deps configure build install smoke
 		  ./build.sh pin|rebase|rebase-export <version>
 		environment: JOBS (default 8)
 	EOF
@@ -560,6 +814,7 @@ for step in "$@"; do
 	case $step in
 	fetch) do_fetch ;;
 	tools) do_tools ;;
+	deps) do_deps ;;
 	prepare) do_prepare ;;
 	configure) do_configure ;;
 	build) do_build ;;
@@ -567,7 +822,7 @@ for step in "$@"; do
 	smoke) do_smoke ;;
 	functional) do_functional ;;
 	package) do_package ;;
-	all) do_fetch && do_tools && do_prepare && do_configure && do_build && do_install && do_smoke ;;
+	all) do_fetch && do_tools && do_prepare && do_deps && do_configure && do_build && do_install && do_smoke ;;
 	clean) do_clean ;;
 	tag) echo "$TAG" ;;
 	worktree) do_worktree ;;
