@@ -747,6 +747,7 @@ do_smoke() {
 		check "qtest arm aspeed-i2c-extern-test" qtest arm arm aspeed-i2c-extern-test
 		check "qtest arm aspeed-i2c-extern-controller-test" qtest arm arm aspeed-i2c-extern-controller-test
 		check "qtest arm aspeed-flash-drive-test" qtest arm arm aspeed-flash-drive-test
+		check "qtest arm aspeed-secondary-start-test" qtest arm arm aspeed-secondary-start-test
 		check "qtest x86_64 ipmi-kcs-test" qtest x86_64 x86_64 ipmi-kcs-test
 		check "qtest x86_64 pcie-placeholder-test" qtest x86_64 x86_64 pcie-placeholder-test
 		check "qtest x86_64 smbios-ep-test" qtest x86_64 x86_64 smbios-ep-test

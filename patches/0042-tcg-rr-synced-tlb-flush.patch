@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Tue, 22 Dec 2026 14:25:15 -0500
+Subject: [PATCH] accel/tcg: flush every vCPU at once for a synced TLB flush
+ with one thread
+
+A TLB flush that must reach every vCPU before the caller goes on, as
+for an Arm TLB invalidation broadcast to the inner shareable domain,
+queues work on the other vCPUs and safe work on the caller, which ends
+the caller's time slice. With one TCG thread for all vCPUs the next
+vCPU then runs for a whole slice, up to 100 ms, before the caller's
+flush completes. If that vCPU spins while it waits for the caller, as,
+for example, in Linux's stop_machine() while one CPU changes kernel
+page permissions and invalidates the TLB page by page, each page costs
+a whole slice and the boot slows to a crawl.
+
+With one TCG thread no other vCPU runs while the caller does, so when
+the caller runs on that thread, flush every created vCPU's TLB at once
+and keep the slice. Any other caller still queues the work.
+
+Such a flush now takes effect at once, as a flush local to one vCPU
+already does, and the caller no longer leaves its chain of translation
+blocks at the next block start because of it. On Arm a TLB
+invalidation ends the block anyway. The ppc, riscv and s390x callers
+were checked: those that do not end the block themselves, such as
+s390x IPTE, IDTE and PTLB, now behave as their local flushes already
+do. Record and replay recordings made before and after this change
+diverge, as the vCPUs now interleave differently.
+
+A new case in the AST2600 secondary-start qtest has the secondary core
+spin while the primary core runs 64 broadcast TLB invalidations, which
+must take well under 10 ms of virtual time.
+---
+ accel/tcg/cputlb.c                        | 44 +++++++++++++++
+ tests/qtest/aspeed-secondary-start-test.c | 69 +++++++++++++++++++++++
+ 2 files changed, 113 insertions(+)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index dc83f3b..238cef7 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -27,6 +27,7 @@
+ #include "exec/page-protection.h"
+ #include "system/memory.h"
+ #include "system/physmem.h"
++#include "system/tcg.h"
+ #include "accel/tcg/cpu-ldst-common.h"
+ #include "accel/tcg/cpu-mmu-index.h"
+ #include "exec/cputlb.h"
+@@ -421,12 +422,35 @@ void tlb_flush(CPUState *cpu)
+     tlb_flush_by_mmuidx(cpu, ALL_MMUIDX_BITS);
+ }
+ 
++/*
++ * With one TCG thread no other vCPU runs while the caller does, so a
++ * synced flush can be done on every vCPU at once. Deferring it to safe
++ * work would end the caller's time slice, and the next vCPU, perhaps
++ * spinning while it waits for the caller, would run for a whole slice
++ * per flush. Only the thread that runs the vCPUs may touch their TLBs,
++ * and a vCPU that is no longer created may have its TLB freed.
++ */
++static bool tlb_flush_all_at_once(CPUState *src_cpu)
++{
++    return !qemu_tcg_mttcg_enabled() && qemu_cpu_is_self(src_cpu);
++}
++
+ void tlb_flush_by_mmuidx_all_cpus_synced(CPUState *src_cpu, MMUIdxMap idxmap)
+ {
+     const run_on_cpu_func fn = tlb_flush_by_mmuidx_async_work;
++    CPUState *c;
+ 
+     tlb_debug("mmu_idx: 0x%"PRIx16"\n", idxmap);
+ 
++    if (tlb_flush_all_at_once(src_cpu)) {
++        CPU_FOREACH(c) {
++            if (c->created) {
++                fn(c, RUN_ON_CPU_HOST_INT(idxmap));
++            }
++        }
++        return;
++    }
++
+     flush_all_helper(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
+     async_safe_run_on_cpu(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
+ }
+@@ -619,11 +643,22 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+                                               vaddr addr,
+                                               MMUIdxMap idxmap)
+ {
++    CPUState *c;
++
+     tlb_debug("addr: %016" VADDR_PRIx " mmu_idx:%"PRIx16"\n", addr, idxmap);
+ 
+     /* This should already be page aligned */
+     addr &= TARGET_PAGE_MASK;
+ 
++    if (tlb_flush_all_at_once(src_cpu)) {
++        CPU_FOREACH(c) {
++            if (c->created) {
++                tlb_flush_page_by_mmuidx_async_0(c, addr, idxmap);
++            }
++        }
++        return;
++    }
++
+     /*
+      * Allocate memory to hold addr+idxmap only when needed.
+      * See tlb_flush_page_by_mmuidx for details.
+@@ -830,6 +865,15 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+     d.idxmap = idxmap;
+     d.bits = bits;
+ 
++    if (tlb_flush_all_at_once(src_cpu)) {
++        CPU_FOREACH(dst_cpu) {
++            if (dst_cpu->created) {
++                tlb_flush_range_by_mmuidx_async_0(dst_cpu, d);
++            }
++        }
++        return;
++    }
++
+     /* Allocate a separate data block for each destination cpu.  */
+     CPU_FOREACH(dst_cpu) {
+         if (dst_cpu != src_cpu) {
+diff --git a/tests/qtest/aspeed-secondary-start-test.c b/tests/qtest/aspeed-secondary-start-test.c
+index ead548d..91113bf 100644
+--- a/tests/qtest/aspeed-secondary-start-test.c
++++ b/tests/qtest/aspeed-secondary-start-test.c
+@@ -41,6 +41,12 @@
+ #define SEV_WORD 0x24
+ #define SEV_SEEN 0x28
+ #define SEV_ARMED 0x2c
++#define TLBI_T0 0x30
++#define TLBI_T1 0x34
++#define TLBI_FRQ 0x38
++#define TLBI_DONE 0x3c
++#define MARK_TLBI 0x600d0004
++#define TLBI_COUNT 64
+ #define WORD_EARLY 0x1111
+ #define WORD_LATE 0x2222
+ #define SEV_LOOPS 0x40000
+@@ -62,6 +68,7 @@
+ #define MRRC_CNTVCT_R7_R8 0xec587f1e
+ #define ANDS_R0_FF 0xe21000ff
+ #define SUBS_R4_1 0xe2544001
++#define TLBIMVAIS_R0 0xee080f33
+ #define DSB 0xf57ff04f
+ #define WFE 0xe320f002
+ #define WFI 0xe320f003
+@@ -187,6 +194,40 @@ static const uint32_t sev_prog[] = {
+     /* 33 */ B(33, 33),
+ };
+ 
++/*
++ * The secondary core spins without waiting for an event while the
++ * primary core invalidates TLB entries on both cores; the primary core
++ * records the virtual counter around its invalidations. r1 = SCU,
++ * r4 = count, r5 scratch, r6 = SRAM, r7:r8 = counter, r9 = frequency
++ */
++static const uint32_t tlbi_prog[] = {
++    /* 0 */  MRC_MPIDR_R0,
++    /* 1 */  ANDS_R0_FF,
++    /* 2 */  MOVW(1, SCU_BASE),
++    /* 3 */  MOVT(1, SCU_BASE),
++    /* 4 */  MOVW(6, SRAM),
++    /* 5 */  MOVT(6, SRAM),
++    /* 6 */  BEQ(6, 9),
++    /* secondary */
++    /* 7 */  LDR(5, 1, MBOX_READY),
++    /* 8 */  B(8, 8),
++    /* primary */
++    /* 9 */  MRRC_CNTVCT_R7_R8,
++    /* 10 */ STR(7, 6, TLBI_T0),
++    /* 11 */ MOVW(4, TLBI_COUNT),
++    /* 12 */ TLBIMVAIS_R0,
++    /* 13 */ SUBS_R4_1,
++    /* 14 */ BNE(14, 12),
++    /* 15 */ MRRC_CNTVCT_R7_R8,
++    /* 16 */ STR(7, 6, TLBI_T1),
++    /* 17 */ MRC_CNTFRQ_R9,
++    /* 18 */ STR(9, 6, TLBI_FRQ),
++    /* 19 */ MOVW(5, MARK_TLBI),
++    /* 20 */ MOVT(5, MARK_TLBI),
++    /* 21 */ STR(5, 6, TLBI_DONE),
++    /* 22 */ B(22, 22),
++};
++
+ /* Loaded into SRAM with the primary core's PC set to it */
+ static const uint32_t loader_prog[] = {
+     /* 0 */ MOVW(6, SRAM),
+@@ -331,6 +372,33 @@ static void test_sev(void)
+     g_free(path);
+ }
+ 
++/*
++ * One TCG thread runs both cores: a TLB invalidation broadcast to both
++ * must not hand the rest of the time slice to the spinning core each
++ * time, which on hardware would cost nothing.
++ */
++static void test_tlbi(void)
++{
++    char *path;
++    QTestState *s = start(tlbi_prog, ARRAY_SIZE(tlbi_prog), &path,
++                          "-icount shift=0,sleep=off");
++    uint32_t frq;
++
++    if (!wait_mark(s, SRAM + TLBI_DONE, MARK_TLBI)) {
++        g_test_message("the primary core did not finish its invalidations");
++        g_test_fail();
++    } else {
++        frq = qtest_readl(s, SRAM + TLBI_FRQ);
++        g_assert_cmpuint(frq, !=, 0);
++        g_assert_cmpuint(qtest_readl(s, SRAM + TLBI_T1) -
++                         qtest_readl(s, SRAM + TLBI_T0), <, frq / 100);
++    }
++
++    qtest_quit(s);
++    unlink(path);
++    g_free(path);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -338,5 +406,6 @@ int main(int argc, char **argv)
+     qtest_add_func("/ast2600/secondary-start/parked", test_parked);
+     qtest_add_func("/ast2600/secondary-start/loader", test_loader);
+     qtest_add_func("/ast2600/secondary-start/sev", test_sev);
++    qtest_add_func("/ast2600/secondary-start/tlbi", test_tlbi);
+     return g_test_run();
+ }
+-- 
+2.56.1
+
