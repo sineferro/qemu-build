@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Mon, 21 Dec 2026 20:20:50 -0500
+Subject: [PATCH] hw/i2c: trace a start that no device answers
+
+A start that no device answers looks in traces like one that a device
+answers, or does not show at all, and neither its bus nor its address is
+given. A program that watches the buses of a machine cannot tell which
+parts were looked for and found missing.
+
+Add the trace event i2c_start_unanswered, with the bus's name as -device
+bus= takes it, the address and the direction. It is emitted once for each
+start, a repeated start included, that the bus reports as not answered:
+no device has the address, a device with the address refuses the start,
+or it cannot take an asynchronous start. A general call is reported only
+when the bus has no device at all, since the core ignores refusals then.
+
+A case in the i2c-extern test makes starts behind the AST2600's
+controller to a TMP105, to an empty address, and to an i2c-extern that
+refuses a repeated start and then has no peer, and checks the lines.
+---
+ hw/i2c/core.c                        | 17 +++++++-
+ hw/i2c/trace-events                  |  1 +
+ tests/qtest/aspeed-i2c-extern-test.c | 60 +++++++++++++++++++++++++++-
+ 3 files changed, 74 insertions(+), 4 deletions(-)
+
+diff --git a/hw/i2c/core.c b/hw/i2c/core.c
+index 2fa57c6..0d67cf9 100644
+--- a/hw/i2c/core.c
++++ b/hw/i2c/core.c
+@@ -118,8 +118,8 @@ bool i2c_scan_bus(I2CBus *bus, uint8_t address, bool broadcast,
+  *
+  * @event must be one of the I2C_START_* events.
+  */
+-static int i2c_do_start_transfer(I2CBus *bus, uint8_t address,
+-                                 enum i2c_event event)
++static int i2c_try_start_transfer(I2CBus *bus, uint8_t address,
++                                  enum i2c_event event)
+ {
+     I2CSlaveClass *sc;
+     I2CNode *node;
+@@ -184,6 +184,19 @@ static int i2c_do_start_transfer(I2CBus *bus, uint8_t address,
+     return 0;
+ }
+ 
++static int i2c_do_start_transfer(I2CBus *bus, uint8_t address,
++                                 enum i2c_event event)
++{
++    int rv = i2c_try_start_transfer(bus, address, event);
++
++    if (rv) {
++        trace_i2c_start_unanswered(bus->qbus.name, address,
++                                   event == I2C_START_RECV ||
++                                   event == I2C_START_RECV_ASYNC);
++    }
++    return rv;
++}
++
+ int i2c_start_transfer(I2CBus *bus, uint8_t address, bool is_recv)
+ {
+     return i2c_do_start_transfer(bus, address, is_recv
+diff --git a/hw/i2c/trace-events b/hw/i2c/trace-events
+index 5730207..2951287 100644
+--- a/hw/i2c/trace-events
++++ b/hw/i2c/trace-events
+@@ -14,6 +14,7 @@ i2c_send(uint8_t address, uint8_t data) "send(addr:0x%02x) data:0x%02x"
+ i2c_send_async(uint8_t address, uint8_t data) "send_async(addr:0x%02x) data:0x%02x"
+ i2c_recv(uint8_t address, uint8_t data) "recv(addr:0x%02x) data:0x%02x"
+ i2c_ack(void) ""
++i2c_start_unanswered(const char *bus, uint8_t address, bool is_recv) "bus=%s address=0x%02x recv=%d"
+ 
+ # pm_smbus.c
+ 
+diff --git a/tests/qtest/aspeed-i2c-extern-test.c b/tests/qtest/aspeed-i2c-extern-test.c
+index 4a01188..7bc9f69 100644
+--- a/tests/qtest/aspeed-i2c-extern-test.c
++++ b/tests/qtest/aspeed-i2c-extern-test.c
+@@ -135,12 +135,17 @@ static bool bus_cmd(Part *p, uint32_t cmd)
+     return (sts & TX_ACK) && !(sts & TX_NAK);
+ }
+ 
+-static bool bus_start(Part *p, bool read)
++static bool bus_start_at(Part *p, uint8_t addr, bool read)
+ {
+-    qtest_writel(p->qts, BUS + BYTE_BUF, ADDR << 1 | read);
++    qtest_writel(p->qts, BUS + BYTE_BUF, addr << 1 | read);
+     return bus_cmd(p, CMD_START | CMD_TX);
+ }
+ 
++static bool bus_start(Part *p, bool read)
++{
++    return bus_start_at(p, ADDR, read);
++}
++
+ static bool bus_write(Part *p, uint8_t v)
+ {
+     qtest_writel(p->qts, BUS + BYTE_BUF, v);
+@@ -323,6 +328,56 @@ static void test_unasked(gconstpointer how)
+     part_close(&p);
+ }
+ 
++/*
++ * Starts that no device answers are traced with their bus and address, a
++ * repeated start included, and those that a device answers are not
++ */
++static void test_trace(void)
++{
++    static const int answers[] = { 0, 0, 1, -1 };
++    g_autoptr(GError) err = NULL;
++    g_autofree char *path = NULL, *opts = NULL, *log = NULL;
++    Part p;
++    int fd;
++
++    fd = g_file_open_tmp("i2c-trace-XXXXXX", &path, &err);
++    g_assert_no_error(err);
++    close(fd);
++    opts = g_strdup_printf(" -device tmp105,bus=aspeed.i2c.bus.4,address=0x4a"
++                           " -trace i2c_start_unanswered,file=%s", path);
++    part_open(&p, opts);
++
++    g_assert_true(bus_start_at(&p, 0x4a, false));
++    g_assert_true(bus_write(&p, 0));
++    g_assert_true(bus_start_at(&p, 0x4a, true));
++    bus_read(&p, false);
++    bus_read(&p, true);
++    bus_stop(&p);
++
++    g_assert_false(bus_start_at(&p, 0x0b, false));
++    g_assert_false(bus_start_at(&p, 0x0b, true));
++    bus_stop(&p);
++
++    peer_start(&p, answers);
++    g_assert_true(bus_start(&p, false));
++    g_assert_true(bus_write(&p, 0x05));
++    g_assert_false(bus_start(&p, true));
++    bus_stop(&p);
++    g_assert_false(bus_start(&p, false));
++    bus_stop(&p);
++    peer_check(&p, "Ww05RpW");
++    part_close(&p);
++
++    g_file_get_contents(path, &log, NULL, &err);
++    g_assert_no_error(err);
++    g_assert_cmpstr(log, ==,
++        "i2c_start_unanswered bus=aspeed.i2c.bus.4 address=0x0b recv=0\n"
++        "i2c_start_unanswered bus=aspeed.i2c.bus.4 address=0x0b recv=1\n"
++        "i2c_start_unanswered bus=aspeed.i2c.bus.4 address=0x48 recv=1\n"
++        "i2c_start_unanswered bus=aspeed.i2c.bus.4 address=0x48 recv=0\n");
++    unlink(path);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -336,6 +391,7 @@ int main(int argc, char **argv)
+                         test_unasked);
+     qtest_add_data_func("/ast2600/i2c-extern/flood", GINT_TO_POINTER(FLOOD),
+                         test_unasked);
++    qtest_add_func("/ast2600/i2c-extern/trace", test_trace);
+ 
+     return g_test_run();
+ }
