@@ -44,6 +44,9 @@ message says what it changes and why.
 | `0036` | `i2c-extern-controller`: an I2C controller that a program outside QEMU plays, such as a host that sends IPMI over SMBus |
 | `0037` | A trace event, `i2c_start_unanswered`, for an I2C start that no device answers, with its bus and address |
 | `0038` | A fix to the ASPEED machines' `-drive if=mtd` units: the second SPI controller's flash (on `gb200nvl-bmc`) takes a unit of its own, after the first SPI controller's, instead of the FMC's second chip's |
+| `0039` | A fix to the AST2600's start: the primary core waits at reset until the secondary core reaches the SCU boot mailbox, as both cores start together on hardware, so the secondary core's entry code no longer wipes the mailbox the primary core set up |
+| `0041` | A fix to Arm `SEV` with one TCG thread (`-accel tcg,thread=single`, or record and replay): when the event wakes another core from `WFE`, the sending core's time slice ends so the woken core runs sooner (next, with two cores), as it resumes at once on hardware, instead of up to 100 ms later |
+| `0042` | A fix to TLB flushes that must reach every core, such as Arm's broadcast TLB invalidations, with one TCG thread: every core's TLB is flushed at once instead of the sending core giving up its time slice for each flush, which can slow a Linux boot to a crawl, as, for example, in Linux's `stop_machine()` while one core changes kernel page permissions and the other waits |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 
@@ -376,7 +379,8 @@ details go to `logs/smoke-<tag>.log`. It checks:
   complex interrupt patch), `aspeed-emmc-test` (arm, added by the SDHCI and eMMC patches),
   `aspeed-ftgmac100-test` (arm, added by the FTGMAC100 patch), `aspeed-i2c-extern-test` (arm,
   added by the I2C target patch), `aspeed-i2c-extern-controller-test` (arm, added by the I2C
-  controller patch) and `aspeed-flash-drive-test` (arm, added by the flash drive unit patch);
+  controller patch), `aspeed-flash-drive-test` (arm, added by the flash drive unit patch) and
+  `aspeed-secondary-start-test` (arm, added by the AST2600 start, `SEV` and TLB flush patches);
 - libslirp's `restrictedudptest` and `hostfwdeoftest`, added by the libslirp patches
   `slirp/0001` and `slirp/0002`. They drive libslirp through its API, with no QEMU.
 

@@ -1,0 +1,674 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Tue, 22 Dec 2026 12:44:07 -0500
+Subject: [PATCH] hw/arm/aspeed_ast2600: hold the primary core until the
+ secondary core reaches the boot mailbox
+
+On the AST2600 both Cortex-A7 cores leave reset together and run the
+same reset code from the boot flash. U-Boot's AST2600 reset code, both
+upstream and in the ASPEED SDK, has every core clear the ready word of
+the SMP boot mailbox in the SCU (SCU180 on) on entry, while the SCU is
+still locked, and then sends the secondary core to wait for that word.
+Later the primary core unlocks the SCU, writes the mailbox and sets the
+ready word. On hardware the secondary core's clear comes long before
+the primary core's setup.
+
+In QEMU the secondary core's thread can start late, and with a single
+TCG thread it starts only after the primary core's whole time slice.
+Its clear then lands after the unlock and wipes the ready word the
+primary core wrote: the secondary core waits for good, and firmware
+that waits for it in turn stops booting. One TCG thread does this on
+every start; the default threads do it on some starts, more often on a
+loaded host.
+
+Hold the primary core powered off at reset, on every reset, until a
+secondary core first reads or writes the boot mailbox, SCU180 to
+SCU1FC, which the SCU now signals on a "boot-mailbox" GPIO line. In
+U-Boot that first access is each core's early clear of the ready word.
+If no secondary core has touched the mailbox after 100 ms of virtual
+time, the primary core is released once every secondary core is halted
+(in WFI or WFE, or off), and after 1 s in any case, so a secondary core
+that a loaded host has not yet scheduled still gets its turn.
+
+The release powers the primary core on without resetting it, so a PC
+set at reset by a generic loader or a debugger stays. The hold state
+and its timer migrate with the SoC. A new SoC property, hold-primary,
+is on by default; the ASPEED machines turn it off for a -kernel boot,
+which starts the secondary core in QEMU's own boot stub.
+
+A new qtest runs small programs from the boot flash under one TCG
+thread. In the first, the secondary core clears the ready word and
+waits as U-Boot does, and must reach the entry point the primary core
+posts, before and after a system reset; under -icount the primary core
+must also start well before the fallback timer would release it. In
+the second, the secondary core parks without touching the mailbox and
+the primary core must still run; that case passes without the hold
+too, and guards the fallback. In the third, a generic loader sets the
+primary core's PC, which must survive the hold.
+---
+ hw/arm/aspeed.c                           |   4 +
+ hw/arm/aspeed_ast2600.c                   | 101 +++++++++
+ hw/misc/aspeed_scu.c                      |  13 ++
+ include/hw/arm/aspeed_soc.h               |   4 +
+ include/hw/misc/aspeed_scu.h              |   2 +
+ target/arm/arm-powerctl.c                 |  23 +-
+ target/arm/arm-powerctl.h                 |  12 +
+ tests/qtest/aspeed-secondary-start-test.c | 263 ++++++++++++++++++++++
+ tests/qtest/meson.build                   |   1 +
+ 9 files changed, 417 insertions(+), 6 deletions(-)
+ create mode 100644 tests/qtest/aspeed-secondary-start-test.c
+
+diff --git a/hw/arm/aspeed.c b/hw/arm/aspeed.c
+index a54dc39..f39c7b1 100644
+--- a/hw/arm/aspeed.c
++++ b/hw/arm/aspeed.c
+@@ -184,6 +184,10 @@ static void aspeed_machine_init(MachineState *machine)
+          */
+         object_property_set_int(OBJECT(bmc->soc), "hw-prot-key",
+                                 ASPEED_SCU_PROT_KEY, &error_abort);
++        if (object_property_find(OBJECT(bmc->soc), "hold-primary")) {
++            object_property_set_bool(OBJECT(bmc->soc), "hold-primary", false,
++                                     &error_abort);
++        }
+     }
+     aspeed_connect_serial_hds_to_uarts(bmc);
+     qdev_realize(DEVICE(bmc->soc), NULL, &error_abort);
+diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
+index 5ce47ec..ab5c627 100644
+--- a/hw/arm/aspeed_ast2600.c
++++ b/hw/arm/aspeed_ast2600.c
+@@ -13,10 +13,16 @@
+ #include "hw/arm/aspeed_soc.h"
+ #include "qemu/module.h"
+ #include "qemu/error-report.h"
++#include "qemu/timer.h"
+ #include "hw/i2c/aspeed_i2c.h"
+ #include "net/net.h"
+ #include "system/system.h"
++#include "system/reset.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "hw/core/irq.h"
+ #include "target/arm/cpu-qom.h"
++#include "target/arm/arm-powerctl.h"
+ 
+ #define ASPEED_SOC_IOMEM_SIZE       0x00200000
+ #define ASPEED_SOC_DPMCU_SIZE       0x00040000
+@@ -302,6 +308,79 @@ static uint64_t aspeed_calc_affinity(int cpu)
+     return (0xf << ARM_AFF1_SHIFT) | cpu;
+ }
+ 
++/*
++ * Both cores leave reset together and run the same reset code, so on
++ * hardware the secondary core reaches its boot mailbox in the SCU long
++ * before the primary core has set the mailbox up. QEMU can start the
++ * secondary core's thread late, or with one TCG thread only after the
++ * primary core's time slice, and the secondary core's entry code then
++ * undoes what the primary core wrote. Hold the primary core at reset
++ * until a secondary core first accesses the mailbox; in U-Boot that
++ * access is each core's early clear of the ready word. A secondary core
++ * that sits halted without touching the mailbox releases the primary
++ * core after a short wait, one that is still running gets up to a cap.
++ */
++#define AST2600_PRIMARY_HOLD_MS 100
++#define AST2600_PRIMARY_HOLD_MAX_MS 1000
++
++static void aspeed_soc_ast2600_release_primary(Aspeed2600SoCState *a)
++{
++    if (!a->primary_held) {
++        return;
++    }
++    a->primary_held = false;
++    timer_del(a->primary_release);
++    arm_set_cpu_on_keep_state(aspeed_calc_affinity(0));
++}
++
++static void aspeed_soc_ast2600_hold_expired(void *opaque)
++{
++    Aspeed2600SoCState *a = opaque;
++    AspeedSoCClass *sc = ASPEED_SOC_GET_CLASS(a);
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
++    int i;
++
++    for (i = 1; i < sc->num_cpus; i++) {
++        if (!CPU(&a->cpu[i])->halted && now < a->primary_hold_end) {
++            timer_mod(a->primary_release,
++                      MIN(now + AST2600_PRIMARY_HOLD_MS, a->primary_hold_end));
++            return;
++        }
++    }
++    aspeed_soc_ast2600_release_primary(a);
++}
++
++static void aspeed_soc_ast2600_boot_mailbox(void *opaque, int n, int level)
++{
++    Aspeed2600SoCState *a = opaque;
++
++    if (level && current_cpu && current_cpu != CPU(&a->cpu[0])) {
++        aspeed_soc_ast2600_release_primary(a);
++    }
++}
++
++static void aspeed_soc_ast2600_reset_hold(Object *obj, ResetType type)
++{
++    Aspeed2600SoCState *a = ASPEED2600_SOC(obj);
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
++
++    a->primary_held = true;
++    a->primary_hold_end = now + AST2600_PRIMARY_HOLD_MAX_MS;
++    timer_mod(a->primary_release, now + AST2600_PRIMARY_HOLD_MS);
++}
++
++static const VMStateDescription vmstate_aspeed_soc_ast2600 = {
++    .name = "aspeed.soc.ast2600",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(primary_held, Aspeed2600SoCState),
++        VMSTATE_INT64(primary_hold_end, Aspeed2600SoCState),
++        VMSTATE_TIMER_PTR(primary_release, Aspeed2600SoCState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ /*
+  * PCIe Root Complex (RC)
+  *
+@@ -396,8 +475,14 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+                                   "aspeed.emmc-boot-controller",
+                                   sc->memmap[ASPEED_DEV_EMMC_BC], 0x1000);
+ 
++    a->hold_primary = a->hold_primary && sc->num_cpus > 1;
++
+     /* CPU */
+     for (i = 0; i < sc->num_cpus; i++) {
++        if (i == 0 && a->hold_primary) {
++            object_property_set_bool(OBJECT(&a->cpu[i]), "start-powered-off",
++                                     true, &error_abort);
++        }
+         if (sc->num_cpus > 1) {
+             object_property_set_int(OBJECT(&a->cpu[i]), "reset-cbar",
+                                     ASPEED_A7MPCORE_ADDR, &error_abort);
+@@ -465,6 +550,13 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+     }
+     aspeed_mmio_map(s->memory, SYS_BUS_DEVICE(&s->scu), 0,
+                     sc->memmap[ASPEED_DEV_SCU]);
++    a->primary_release = timer_new_ms(QEMU_CLOCK_VIRTUAL,
++                                      aspeed_soc_ast2600_hold_expired, a);
++    if (a->hold_primary) {
++        qdev_connect_gpio_out_named(DEVICE(&s->scu), "boot-mailbox", 0,
++            qemu_allocate_irq(aspeed_soc_ast2600_boot_mailbox, a, 0));
++        qemu_register_resettable(OBJECT(a));
++    }
+ 
+     /* RTC */
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->rtc), errp)) {
+@@ -802,6 +894,11 @@ static bool aspeed_soc_ast2600_boot_from_emmc(AspeedSoCState *s)
+     return !!(hw_strap1 & SCU_AST2600_HW_STRAP_BOOT_SRC_EMMC);
+ }
+ 
++/* A -kernel boot starts with the secondary cores in QEMU's own boot stub. */
++static const Property aspeed_soc_ast2600_properties[] = {
++    DEFINE_PROP_BOOL("hold-primary", Aspeed2600SoCState, hold_primary, true),
++};
++
+ static void aspeed_soc_ast2600_class_init(ObjectClass *oc, const void *data)
+ {
+     static const char * const valid_cpu_types[] = {
+@@ -809,11 +906,15 @@ static void aspeed_soc_ast2600_class_init(ObjectClass *oc, const void *data)
+         NULL
+     };
+     DeviceClass *dc = DEVICE_CLASS(oc);
++    ResettableClass *rc = RESETTABLE_CLASS(oc);
+     AspeedSoCClass *sc = ASPEED_SOC_CLASS(oc);
+ 
+     dc->realize      = aspeed_soc_ast2600_realize;
+     /* Reason: The Aspeed SoC can only be instantiated from a board */
+     dc->user_creatable = false;
++    dc->vmsd = &vmstate_aspeed_soc_ast2600;
++    device_class_set_props(dc, aspeed_soc_ast2600_properties);
++    rc->phases.hold = aspeed_soc_ast2600_reset_hold;
+ 
+     sc->valid_cpu_types = valid_cpu_types;
+     sc->silicon_rev  = AST2600_A3_SILICON_REV;
+diff --git a/hw/misc/aspeed_scu.c b/hw/misc/aspeed_scu.c
+index 5dbf81c..e5df452 100644
+--- a/hw/misc/aspeed_scu.c
++++ b/hw/misc/aspeed_scu.c
+@@ -11,6 +11,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "hw/misc/aspeed_scu.h"
++#include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
+ #include "migration/vmstate.h"
+ #include "qapi/error.h"
+@@ -105,6 +106,8 @@
+ #define AST2600_DEBUG_CTRL        TO_REG(0xC8)
+ #define AST2600_DEBUG_CTRL2       TO_REG(0xD8)
+ #define AST2600_SDRAM_HANDSHAKE   TO_REG(0x100)
++#define AST2600_SMP_MBOX_FIRST    TO_REG(0x180)
++#define AST2600_SMP_MBOX_LAST     TO_REG(0x1FC)
+ #define AST2600_HPLL_PARAM        TO_REG(0x200)
+ #define AST2600_HPLL_EXT          TO_REG(0x204)
+ #define AST2600_APLL_PARAM        TO_REG(0x210)
+@@ -598,6 +601,8 @@ static void aspeed_scu_realize(DeviceState *dev, Error **errp)
+     memory_region_init_io(&s->iomem, OBJECT(s), asc->ops, s,
+                           TYPE_ASPEED_SCU, SCU_IO_REGION_SIZE);
+ 
++    qdev_init_gpio_out_named(dev, &s->boot_mailbox, "boot-mailbox", 1);
++
+     sysbus_init_mmio(sbd, &s->iomem);
+ }
+ 
+@@ -672,6 +677,10 @@ static uint64_t aspeed_ast2600_scu_read(void *opaque, hwaddr offset,
+         return 0;
+     }
+ 
++    if (reg >= AST2600_SMP_MBOX_FIRST && reg <= AST2600_SMP_MBOX_LAST) {
++        qemu_irq_pulse(s->boot_mailbox);
++    }
++
+     switch (reg) {
+     case AST2600_HPLL_EXT:
+     case AST2600_EPLL_EXT:
+@@ -710,6 +719,10 @@ static void aspeed_ast2600_scu_write(void *opaque, hwaddr offset,
+         return;
+     }
+ 
++    if (reg >= AST2600_SMP_MBOX_FIRST && reg <= AST2600_SMP_MBOX_LAST) {
++        qemu_irq_pulse(s->boot_mailbox);
++    }
++
+     if ((reg != AST2600_PROT_KEY && reg != AST2600_PROT_KEY2) && !unlocked) {
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: SCU is locked!\n", __func__);
+         return;
+diff --git a/include/hw/arm/aspeed_soc.h b/include/hw/arm/aspeed_soc.h
+index 7afed40..84c4984 100644
+--- a/include/hw/arm/aspeed_soc.h
++++ b/include/hw/arm/aspeed_soc.h
+@@ -143,6 +143,10 @@ struct Aspeed2600SoCState {
+ 
+     A15MPPrivState a7mpcore;
+     ARMCPU cpu[ASPEED_CPUS_NUM]; /* XXX belong to a7mpcore */
++    bool hold_primary;
++    bool primary_held;
++    int64_t primary_hold_end;
++    QEMUTimer *primary_release;
+     AspeedUDCState udc;
+     OrIRQState ehci2_udc_orgate;
+     AspeedVHubState vhub;
+diff --git a/include/hw/misc/aspeed_scu.h b/include/hw/misc/aspeed_scu.h
+index c30940a..51ae961 100644
+--- a/include/hw/misc/aspeed_scu.h
++++ b/include/hw/misc/aspeed_scu.h
+@@ -39,6 +39,8 @@ struct AspeedSCUState {
+     uint32_t hw_strap1;
+     uint32_t hw_strap2;
+     uint32_t hw_prot_key;
++
++    qemu_irq boot_mailbox;
+ };
+ 
+ #define AST2400_A1_SILICON_REV   0x02010303U
+diff --git a/target/arm/arm-powerctl.c b/target/arm/arm-powerctl.c
+index a06be5c..49b9261 100644
+--- a/target/arm/arm-powerctl.c
++++ b/target/arm/arm-powerctl.c
+@@ -180,8 +180,10 @@ static void arm_set_cpu_on_and_reset_async_work(CPUState *target_cpu_state,
+ {
+     ARMCPU *target_cpu = ARM_CPU(target_cpu_state);
+ 
+-    /* Initialize the cpu we are turning on */
+-    cpu_reset(target_cpu_state);
++    /* Initialize the cpu we are turning on, unless asked to keep its state */
++    if (data.host_int) {
++        cpu_reset(target_cpu_state);
++    }
+     target_cpu_state->halted = 0;
+ 
+     /* Finally set the power status */
+@@ -189,15 +191,13 @@ static void arm_set_cpu_on_and_reset_async_work(CPUState *target_cpu_state,
+     arm_set_cpu_power_state(target_cpu, PSCI_ON);
+ }
+ 
+-int arm_set_cpu_on_and_reset(uint64_t cpuid)
++static int arm_power_on(uint64_t cpuid, bool reset)
+ {
+     CPUState *target_cpu_state;
+     ARMCPU *target_cpu;
+ 
+     assert(bql_locked());
+ 
+-    trace_arm_powerctl_set_cpu_on_and_reset(cpuid);
+-
+     /* Retrieve the cpu we are powering up */
+     target_cpu_state = arm_get_cpu_by_id(cpuid);
+     if (!target_cpu_state) {
+@@ -227,12 +227,23 @@ int arm_set_cpu_on_and_reset(uint64_t cpuid)
+     }
+ 
+     async_run_on_cpu(target_cpu_state, arm_set_cpu_on_and_reset_async_work,
+-                     RUN_ON_CPU_NULL);
++                     RUN_ON_CPU_HOST_INT(reset));
+ 
+     /* We are good to go */
+     return QEMU_ARM_POWERCTL_RET_SUCCESS;
+ }
+ 
++int arm_set_cpu_on_and_reset(uint64_t cpuid)
++{
++    trace_arm_powerctl_set_cpu_on_and_reset(cpuid);
++    return arm_power_on(cpuid, true);
++}
++
++int arm_set_cpu_on_keep_state(uint64_t cpuid)
++{
++    return arm_power_on(cpuid, false);
++}
++
+ static void arm_set_cpu_off_async_work(CPUState *target_cpu_state,
+                                        run_on_cpu_data data)
+ {
+diff --git a/target/arm/arm-powerctl.h b/target/arm/arm-powerctl.h
+index 37c8a04..98da5a1 100644
+--- a/target/arm/arm-powerctl.h
++++ b/target/arm/arm-powerctl.h
+@@ -90,4 +90,16 @@ int arm_reset_cpu(uint64_t cpuid);
+  */
+ int arm_set_cpu_on_and_reset(uint64_t cpuid);
+ 
++/*
++ * arm_set_cpu_on_keep_state:
++ * @cpuid: the id of the CPU we want to start
++ *
++ * Start the cpu designated by @cpuid, which is off, without resetting
++ * it: it runs from the state it holds, such as a PC that a loader or a
++ * debugger set while it was off.
++ *
++ * Returns: as arm_set_cpu_on_and_reset().
++ */
++int arm_set_cpu_on_keep_state(uint64_t cpuid);
++
+ #endif
+diff --git a/tests/qtest/aspeed-secondary-start-test.c b/tests/qtest/aspeed-secondary-start-test.c
+new file mode 100644
+index 0000000..e62ad65
+--- /dev/null
++++ b/tests/qtest/aspeed-secondary-start-test.c
+@@ -0,0 +1,263 @@
++/*
++ * QTest testcase for the start of the AST2600's secondary core
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Both cores run a small program from the boot flash. As U-Boot does, the
++ * secondary core clears the ready word of the SCU boot mailbox on entry
++ * and waits for it, while the primary core unlocks the SCU, sets the
++ * ready word and posts an entry point and a go word. The secondary core
++ * then marks SRAM from the posted entry point. A single TCG thread runs
++ * the primary core first for a whole time slice, which leaves the
++ * secondary core's clear for last unless the machine holds the primary
++ * core back. The primary core records the virtual counter when it
++ * starts, so a release by the fallback timer instead of the mailbox
++ * access shows; -icount makes that counter independent of the host.
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "qemu/bswap.h"
++
++#define FLASH_SIZE (64 * 1024 * 1024)
++#define SRAM 0x10000000
++#define WAIT_MS 10000
++
++#define SCU_BASE 0x1e6e2000
++#define SCU_PROT_KEY 0x1688a8a8
++#define MBOX_ENTRY 0x180
++#define MBOX_GO 0x184
++#define MBOX_READY 0x188
++#define READY_MAGIC 0xbabecafe
++#define GO_CPU1 0xabbaab01
++
++#define MARK_SECONDARY 0x600d0001
++#define MARK_PRIMARY 0x600d0002
++#define MARK_LOADER 0x600d0003
++#define START_VCT (SRAM + 8)
++#define START_FRQ (SRAM + 16)
++#define LOADER_ADDR (SRAM + 0x1000)
++
++#define MOVW(rd, v) (0xe3000000 | (((v) & 0xf000) << 4) | ((rd) << 12) | \
++                     ((v) & 0xfff))
++#define MOVT(rd, v) (0xe3400000 | ((((v) >> 16) & 0xf000) << 4) | \
++                     ((rd) << 12) | (((v) >> 16) & 0xfff))
++#define STR(rt, rn, off) (0xe5800000 | ((rn) << 16) | ((rt) << 12) | (off))
++#define LDR(rt, rn, off) (0xe5900000 | ((rn) << 16) | ((rt) << 12) | (off))
++#define CMP(rn, rm) (0xe1500000 | ((rn) << 16) | (rm))
++#define BRANCH(cond, from, to) (((uint32_t)(cond) << 28) | 0x0a000000 | \
++                                (((to) - (from) - 2) & 0xffffff))
++#define B(from, to) BRANCH(0xe, from, to)
++#define BEQ(from, to) BRANCH(0x0, from, to)
++#define BNE(from, to) BRANCH(0x1, from, to)
++#define MRC_MPIDR_R0 0xee100fb0
++#define MRC_CNTFRQ_R9 0xee1e9f10
++#define MRRC_CNTVCT_R7_R8 0xec587f1e
++#define ANDS_R0_FF 0xe21000ff
++#define DSB 0xf57ff04f
++#define WFE 0xe320f002
++#define WFI 0xe320f003
++#define SEV 0xe320f004
++
++/*
++ * r1 = SCU, r2 = ready magic, r3 = go word, r5 scratch, r6 = SRAM,
++ * r7:r8 = virtual counter, r9 = counter frequency
++ */
++static const uint32_t mailbox_prog[] = {
++    /* 0 */  MRC_MPIDR_R0,
++    /* 1 */  ANDS_R0_FF,
++    /* 2 */  MOVW(1, SCU_BASE),
++    /* 3 */  MOVT(1, SCU_BASE),
++    /* 4 */  MOVW(2, READY_MAGIC),
++    /* 5 */  MOVT(2, READY_MAGIC),
++    /* 6 */  MOVW(3, GO_CPU1),
++    /* 7 */  MOVT(3, GO_CPU1),
++    /* 8 */  BNE(8, 29),
++    /* primary */
++    /* 9 */  MRRC_CNTVCT_R7_R8,
++    /* 10 */ MRC_CNTFRQ_R9,
++    /* 11 */ MOVW(6, SRAM),
++    /* 12 */ MOVT(6, SRAM),
++    /* 13 */ STR(7, 6, 8),
++    /* 14 */ STR(8, 6, 12),
++    /* 15 */ STR(9, 6, 16),
++    /* 16 */ MOVW(5, SCU_PROT_KEY),
++    /* 17 */ MOVT(5, SCU_PROT_KEY),
++    /* 18 */ STR(5, 1, 0x0),
++    /* 19 */ STR(5, 1, 0x10),
++    /* 20 */ STR(2, 1, MBOX_READY),
++    /* 21 */ MOVW(5, 41 * 4),
++    /* 22 */ MOVT(5, 41 * 4),
++    /* 23 */ STR(5, 1, MBOX_ENTRY),
++    /* 24 */ DSB,
++    /* 25 */ STR(3, 1, MBOX_GO),
++    /* 26 */ DSB,
++    /* 27 */ SEV,
++    /* 28 */ B(28, 28),
++    /* secondary */
++    /* 29 */ MOVW(5, 0),
++    /* 30 */ STR(5, 1, MBOX_READY),
++    /* 31 */ LDR(5, 1, MBOX_READY),
++    /* 32 */ CMP(5, 2),
++    /* 33 */ BEQ(33, 36),
++    /* 34 */ WFE,
++    /* 35 */ B(35, 31),
++    /* 36 */ LDR(5, 1, MBOX_GO),
++    /* 37 */ CMP(5, 3),
++    /* 38 */ BEQ(38, 40),
++    /* 39 */ B(39, 34),
++    /* 40 */ LDR(15, 1, MBOX_ENTRY),
++    /* entry */
++    /* 41 */ MOVW(6, SRAM),
++    /* 42 */ MOVT(6, SRAM),
++    /* 43 */ MOVW(5, MARK_SECONDARY),
++    /* 44 */ MOVT(5, MARK_SECONDARY),
++    /* 45 */ STR(5, 6, 0),
++    /* 46 */ WFI,
++    /* 47 */ B(47, 46),
++};
++
++/* The secondary core never touches the mailbox */
++static const uint32_t parked_prog[] = {
++    /* 0 */  MRC_MPIDR_R0,
++    /* 1 */  ANDS_R0_FF,
++    /* 2 */  BNE(2, 9),
++    /* 3 */  MOVW(6, SRAM),
++    /* 4 */  MOVT(6, SRAM),
++    /* 5 */  MOVW(5, MARK_PRIMARY),
++    /* 6 */  MOVT(5, MARK_PRIMARY),
++    /* 7 */  STR(5, 6, 4),
++    /* 8 */  B(8, 8),
++    /* 9 */  WFI,
++    /* 10 */ B(10, 9),
++};
++
++/* Loaded into SRAM with the primary core's PC set to it */
++static const uint32_t loader_prog[] = {
++    /* 0 */ MOVW(6, SRAM),
++    /* 1 */ MOVT(6, SRAM),
++    /* 2 */ MOVW(5, MARK_LOADER),
++    /* 3 */ MOVT(5, MARK_LOADER),
++    /* 4 */ STR(5, 6, 8),
++    /* 5 */ B(5, 5),
++};
++
++static char *write_prog(const uint32_t *prog, size_t n, off_t size)
++{
++    uint32_t le[64];
++    char *path;
++    size_t i;
++    int fd;
++
++    g_assert(n <= ARRAY_SIZE(le));
++    for (i = 0; i < n; i++) {
++        le[i] = cpu_to_le32(prog[i]);
++    }
++    fd = g_file_open_tmp("qtest.secondary-start.XXXXXX", &path, NULL);
++    g_assert(fd >= 0);
++    g_assert(ftruncate(fd, size) == 0);
++    g_assert(pwrite(fd, le, n * 4, 0) == n * 4);
++    close(fd);
++    return path;
++}
++
++static QTestState *start(const uint32_t *prog, size_t n, char **path,
++                         const char *extra)
++{
++    *path = write_prog(prog, n, FLASH_SIZE);
++    return qtest_initf("-machine ast2600-evb -accel tcg,thread=single "
++                       "-drive file=%s,format=raw,if=mtd,unit=0 %s",
++                       *path, extra);
++}
++
++static bool wait_mark(QTestState *s, uint64_t addr, uint32_t mark)
++{
++    gint64 end = g_get_monotonic_time() + WAIT_MS * 1000;
++
++    while (qtest_readl(s, addr) != mark) {
++        if (g_get_monotonic_time() > end) {
++            return false;
++        }
++        g_usleep(10 * 1000);
++    }
++    return true;
++}
++
++static void test_mailbox(void)
++{
++    char *path;
++    QTestState *s = start(mailbox_prog, ARRAY_SIZE(mailbox_prog), &path,
++                          "-icount shift=0,sleep=off");
++    uint64_t vct;
++    uint32_t frq;
++
++    if (!wait_mark(s, SRAM, MARK_SECONDARY)) {
++        g_test_message("the secondary core did not reach its entry point");
++        g_test_fail();
++    } else {
++        vct = qtest_readq(s, START_VCT);
++        frq = qtest_readl(s, START_FRQ);
++        g_assert_cmpuint(frq, !=, 0);
++        /* The fallback timer would release the primary core at 100 ms */
++        g_assert_cmpuint(vct, <, frq / 1000);
++        qtest_writel(s, SRAM, 0);
++        qtest_qmp_assert_success(s, "{ 'execute': 'system_reset' }");
++        if (!wait_mark(s, SRAM, MARK_SECONDARY)) {
++            g_test_message("after a reset, the secondary core did not "
++                           "reach its entry point");
++            g_test_fail();
++        }
++    }
++
++    qtest_quit(s);
++    unlink(path);
++    g_free(path);
++}
++
++static void test_parked(void)
++{
++    char *path;
++    QTestState *s = start(parked_prog, ARRAY_SIZE(parked_prog), &path, "");
++
++    if (!wait_mark(s, SRAM + 4, MARK_PRIMARY)) {
++        g_test_message("the primary core did not start");
++        g_test_fail();
++    }
++
++    qtest_quit(s);
++    unlink(path);
++    g_free(path);
++}
++
++/* The primary core starts where a loader set its PC, not at its reset vector */
++static void test_loader(void)
++{
++    char *path;
++    char *blob = write_prog(loader_prog, ARRAY_SIZE(loader_prog),
++                            sizeof(loader_prog));
++    g_autofree char *extra = g_strdup_printf(
++        "-device loader,file=%s,addr=0x%x,cpu-num=0,force-raw=on",
++        blob, LOADER_ADDR);
++    QTestState *s = start(parked_prog, ARRAY_SIZE(parked_prog), &path, extra);
++
++    if (!wait_mark(s, SRAM + 8, MARK_LOADER)) {
++        g_test_message("the primary core did not start at the loaded image");
++        g_test_fail();
++    }
++    g_assert_cmphex(qtest_readl(s, SRAM + 4), !=, MARK_PRIMARY);
++
++    qtest_quit(s);
++    unlink(path);
++    unlink(blob);
++    g_free(path);
++    g_free(blob);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/ast2600/secondary-start/mailbox", test_mailbox);
++    qtest_add_func("/ast2600/secondary-start/parked", test_parked);
++    qtest_add_func("/ast2600/secondary-start/loader", test_loader);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 373b070..032a42e 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -231,6 +231,7 @@ qtests_aspeed = \
+    'aspeed-ftgmac100-test',
+    'aspeed-i2c-extern-test',
+    'aspeed-i2c-extern-controller-test',
++   'aspeed-secondary-start-test',
+    'aspeed-vhub-test',
+    'aspeed_hace-test',
+    'aspeed_lpc-test',

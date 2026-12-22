@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Tue, 22 Dec 2026 14:09:13 -0500
+Subject: [PATCH] target/arm: end a single-threaded TCG slice when SEV wakes
+ another core
+
+SEV sets every core's event register and kicks the other cores'
+threads, so a core waiting in WFE resumes at once, as on hardware.
+With one TCG thread for all cores the kick is skipped, since that
+thread is the caller's own, and the woken core runs only when the
+caller's time slice ends, up to 100 ms later. Boot code in which one
+core releases another with SEV and then changes memory the other
+should have read first can leave both cores waiting for good.
+
+When SEV wakes a core that runs on the caller's own thread and is
+halted in WFE, end the caller's slice, so the woken core runs sooner:
+next, with two cores, and otherwise after any runnable core between
+the two. SEV with no core waiting in WFE, as in a spin unlock, keeps
+the slice. Record and replay recordings made before and after this
+change diverge, as the cores now interleave differently.
+
+A new case in the AST2600 secondary-start qtest has the secondary core
+wait in WFE for a flag, and the primary core set a word and the flag,
+send an event, and change the word after a delay; the secondary core
+must read the word as first set.
+---
+ target/arm/tcg/op_helper.c                | 18 +++++-
+ tests/qtest/aspeed-secondary-start-test.c | 79 +++++++++++++++++++++++
+ 2 files changed, 96 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/op_helper.c b/target/arm/tcg/op_helper.c
+index 56d7983..2b1ec2e 100644
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -475,14 +475,30 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
+ 
+ void HELPER(sev)(CPUARMState *env)
+ {
+-    CPUState *cs = env_cpu(env);
++    CPUState *self = env_cpu(env);
++    CPUState *cs;
++    bool woke_sibling = false;
++
+     CPU_FOREACH(cs) {
+         ARMCPU *target_cpu = ARM_CPU(cs);
+         target_cpu->env.event_register = true;
+         if (!qemu_cpu_is_self(cs)) {
+             qemu_cpu_kick(cs);
++        } else if (cs != self && cs->halted &&
++                   target_cpu->env.halt_reason == HALT_WFE) {
++            woke_sibling = true;
+         }
+     }
++
++    /*
++     * With one TCG thread for all vCPUs, a vCPU this event wakes from
++     * WFE would otherwise wait until the end of our time slice, while
++     * on hardware it resumes at once. End the slice so it runs sooner
++     * (next, with two cores).
++     */
++    if (woke_sibling) {
++        cpu_exit(self);
++    }
+ }
+ 
+ #ifndef CONFIG_USER_ONLY
+diff --git a/tests/qtest/aspeed-secondary-start-test.c b/tests/qtest/aspeed-secondary-start-test.c
+index e62ad65..ead548d 100644
+--- a/tests/qtest/aspeed-secondary-start-test.c
++++ b/tests/qtest/aspeed-secondary-start-test.c
+@@ -37,6 +37,13 @@
+ #define START_VCT (SRAM + 8)
+ #define START_FRQ (SRAM + 16)
+ #define LOADER_ADDR (SRAM + 0x1000)
++#define SEV_FLAG 0x20
++#define SEV_WORD 0x24
++#define SEV_SEEN 0x28
++#define SEV_ARMED 0x2c
++#define WORD_EARLY 0x1111
++#define WORD_LATE 0x2222
++#define SEV_LOOPS 0x40000
+ 
+ #define MOVW(rd, v) (0xe3000000 | (((v) & 0xf000) << 4) | ((rd) << 12) | \
+                      ((v) & 0xfff))
+@@ -54,6 +61,7 @@
+ #define MRC_CNTFRQ_R9 0xee1e9f10
+ #define MRRC_CNTVCT_R7_R8 0xec587f1e
+ #define ANDS_R0_FF 0xe21000ff
++#define SUBS_R4_1 0xe2544001
+ #define DSB 0xf57ff04f
+ #define WFE 0xe320f002
+ #define WFI 0xe320f003
+@@ -132,6 +140,53 @@ static const uint32_t parked_prog[] = {
+     /* 10 */ B(10, 9),
+ };
+ 
++/*
++ * The secondary core waits in WFE for a flag, and marks itself armed in
++ * the block that ends in the WFE, so the primary core sees the mark
++ * only once it is halted there. The primary core then sets a word and
++ * the flag, sends an event, and changes the word only after a delay of
++ * half a million instructions; on hardware the secondary core reads the
++ * word long before. r1 = SCU, r2 = 1, r4 = delay, r5 scratch, r6 = SRAM
++ */
++static const uint32_t sev_prog[] = {
++    /* 0 */  MRC_MPIDR_R0,
++    /* 1 */  ANDS_R0_FF,
++    /* 2 */  MOVW(1, SCU_BASE),
++    /* 3 */  MOVT(1, SCU_BASE),
++    /* 4 */  MOVW(6, SRAM),
++    /* 5 */  MOVT(6, SRAM),
++    /* 6 */  MOVW(2, 1),
++    /* 7 */  BEQ(7, 19),
++    /* secondary: its first mailbox access releases the primary core */
++    /* 8 */  LDR(5, 1, MBOX_READY),
++    /* 9 */  LDR(5, 6, SEV_FLAG),
++    /* 10 */ CMP(5, 2),
++    /* 11 */ BEQ(11, 15),
++    /* 12 */ STR(2, 6, SEV_ARMED),
++    /* 13 */ WFE,
++    /* 14 */ B(14, 9),
++    /* 15 */ LDR(5, 6, SEV_WORD),
++    /* 16 */ STR(5, 6, SEV_SEEN),
++    /* 17 */ WFI,
++    /* 18 */ B(18, 17),
++    /* primary */
++    /* 19 */ LDR(5, 6, SEV_ARMED),
++    /* 20 */ CMP(5, 2),
++    /* 21 */ BNE(21, 19),
++    /* 22 */ MOVW(5, WORD_EARLY),
++    /* 23 */ STR(5, 6, SEV_WORD),
++    /* 24 */ STR(2, 6, SEV_FLAG),
++    /* 25 */ DSB,
++    /* 26 */ SEV,
++    /* 27 */ MOVW(4, SEV_LOOPS),
++    /* 28 */ MOVT(4, SEV_LOOPS),
++    /* 29 */ SUBS_R4_1,
++    /* 30 */ BNE(30, 29),
++    /* 31 */ MOVW(5, WORD_LATE),
++    /* 32 */ STR(5, 6, SEV_WORD),
++    /* 33 */ B(33, 33),
++};
++
+ /* Loaded into SRAM with the primary core's PC set to it */
+ static const uint32_t loader_prog[] = {
+     /* 0 */ MOVW(6, SRAM),
+@@ -253,11 +308,35 @@ static void test_loader(void)
+     g_free(blob);
+ }
+ 
++/*
++ * One TCG thread runs both cores: an event that wakes the secondary core
++ * from WFE must let it run before the primary core's time slice ends.
++ */
++static void test_sev(void)
++{
++    char *path;
++    QTestState *s = start(sev_prog, ARRAY_SIZE(sev_prog), &path,
++                          "-icount shift=0,sleep=off");
++    gint64 end = g_get_monotonic_time() + WAIT_MS * 1000;
++    uint32_t seen;
++
++    while (!(seen = qtest_readl(s, SRAM + SEV_SEEN)) &&
++           g_get_monotonic_time() < end) {
++        g_usleep(10 * 1000);
++    }
++    g_assert_cmphex(seen, ==, WORD_EARLY);
++
++    qtest_quit(s);
++    unlink(path);
++    g_free(path);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+     qtest_add_func("/ast2600/secondary-start/mailbox", test_mailbox);
+     qtest_add_func("/ast2600/secondary-start/parked", test_parked);
+     qtest_add_func("/ast2600/secondary-start/loader", test_loader);
++    qtest_add_func("/ast2600/secondary-start/sev", test_sev);
+     return g_test_run();
+ }
+-- 
+2.56.1
+

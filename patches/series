@@ -38,3 +38,6 @@
 0036-i2c-extern-controller.patch
 0037-i2c-start-unanswered.patch
 0038-aspeed-spi2-drive-unit.patch
+0039-aspeed-ast2600-secondary-start.patch
+0041-arm-sev-wakes-rr.patch
+0042-tcg-rr-synced-tlb-flush.patch
