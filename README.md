@@ -42,6 +42,7 @@ message says what it changes and why.
 | `0034` | `i2c-extern`: an I2C target that a program outside QEMU plays, over a socket |
 | `0035` | Aspeed I2C, old register mode: another master reads from the firmware, and the firmware refuses a byte |
 | `0036` | `i2c-extern-controller`: an I2C controller that a program outside QEMU plays, such as a host that sends IPMI over SMBus |
+| `0037` | A trace event, `i2c_start_unanswered`, for an I2C start that no device answers, with its bus and address |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 
