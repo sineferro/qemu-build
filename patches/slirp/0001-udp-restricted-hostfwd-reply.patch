@@ -1,0 +1,1049 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Mon, 21 Dec 2026 18:56:57 -0500
+Subject: [PATCH] udp: let a restricted guest answer a UDP forwarding rule
+
+In restricted mode udp_input() drops every datagram from the guest
+other than DHCP and TFTP before it looks for a socket, and udp6_input()
+drops all of them.  A host forwarding rule for UDP is therefore one-way:
+the host's datagram reaches the guest, the guest's answer never leaves.
+Restricted mode is documented not to affect explicitly set forwarding
+rules, and TCP forwarding already works with it.
+
+Look the socket up first.  In restricted mode, never create a socket,
+and let a datagram through only when it leaves from a forwarded port
+and goes to the host peer that last sent to that port, at the address
+and port the guest was shown.  sorecvfrom() records that peer as the
+guest sees it and as the host sees it, and sosendto() refuses to send
+anywhere else, so a translation such as the gateway DNS one cannot
+redirect the answer.
+
+Only the destination check keeps this narrow.  udp_input() overwrites
+the socket's foreign address with whatever destination the guest names,
+so moving the restricted check below the lookup alone would let the
+guest send from a forwarded port to any port of the host, or beyond.
+DHCPv6 and TFTP over IPv6 stay closed in restricted mode, as before.
+
+The guest's answer also overwrites the address by which the next sender is
+translated: after an answer to a peer elsewhere, one on the host's loopback
+would show as 127.0.0.1, which the guest cannot answer.  In restricted mode
+sorecvfrom() translates by the rule's own address instead.
+
+Only the latest host sender on a forwarded port can be answered, and
+with two UDP rules to one guest port, only one rule's peer can.  A rule
+bound to 0.0.0.0 makes any sender on the network, spoofed ones too, the
+peer the guest may answer, so bind UDP forwards to the loopback.
+
+The new test drives libslirp with and without restricted mode over IPv4
+and IPv6.  Restricted, an answer reaches the peer, while one from a
+port with no rule, one to another address or port and one to an
+earlier peer are dropped where they enter: no socket, no error to the
+guest, nothing on the host.  IPv6 DHCPv6 and TFTP do not answer.
+Unrestricted, all of these go through.  A last case puts the gateway at
+one of the host's own addresses, where the answer would be translated
+to the loopback, and checks that sosendto() refuses it.  Another
+has a remote peer answered and then a loopback one, which must still show
+behind the gateway.
+---
+ meson.build              |  10 +
+ src/socket.c             |  12 +
+ src/socket.h             |  10 +
+ src/udp.c                |  29 +-
+ src/udp.h                |   3 +
+ src/udp6.c               |  21 +-
+ test/restrictedudptest.c | 781 +++++++++++++++++++++++++++++++++++++++
+ 7 files changed, 856 insertions(+), 10 deletions(-)
+ create mode 100644 test/restrictedudptest.c
+
+diff --git a/meson.build b/meson.build
+index ba1c586..3b3859e 100644
+--- a/meson.build
++++ b/meson.build
+@@ -248,6 +248,16 @@ guestfwdtest = executable('guestfwdtest', 'test/guestfwdtest.c',
+ 
+ test('guestfwd', guestfwdtest)
+ 
++restrictedudptest = executable('restrictedudptest', 'test/restrictedudptest.c',
++  link_with: [lib],
++  c_args : cargs,
++  link_args : vflag,
++  include_directories: ['src'],
++  dependencies: libslirp_deps
++)
++
++test('restrictedudp', restrictedudptest)
++
+ if install_devel
+   install_headers(['src/libslirp.h'], subdir : 'slirp')
+ 
+diff --git a/src/socket.c b/src/socket.c
+index 27b8eca..ae180ee 100644
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -725,6 +725,10 @@ void sorecvfrom(struct socket *so)
+              * make it look like that's where it came from
+              */
+             saddr = addr;
++            if (so->slirp->restricted && (so->so_state & SS_HOSTFWD)) {
++                /* The last peer answered must not decide how this one looks. */
++                so->fhost = so->fwd_fhost;
++            }
+             sotranslate_in(so, &saddr);
+ 
+             /* Perform lazy guest IP address resolution if needed. */
+@@ -747,6 +751,8 @@ void sorecvfrom(struct socket *so)
+                     m_free(m);
+                     return;
+                 }
++                so->fwd_peer.ss = saddr;
++                so->fwd_peer_host.ss = addr;
+             }
+             daddr = so->lhost.ss;
+ 
+@@ -783,6 +789,12 @@ int sosendto(struct socket *so, struct mbuf *m)
+     if (sotranslate_out(so, &addr) < 0) {
+         return -1;
+     }
++    /* In restricted mode, translation must not lead past the forwarded peer. */
++    if (so->slirp->restricted &&
++        !sockaddr_equal(&addr, &so->fwd_peer_host.ss)) {
++        errno = EPERM;
++        return -1;
++    }
+ 
+     /* Don't care what port we get */
+     ret = sendto(so->s, m->m_data, m->m_len, 0, (struct sockaddr *)&addr,
+diff --git a/src/socket.h b/src/socket.h
+index c7c6834..b91b775 100644
+--- a/src/socket.h
++++ b/src/socket.h
+@@ -69,6 +69,16 @@ struct socket {
+ #define so_lport6 lhost.sin6.sin6_port
+ #define so_lfamily lhost.ss.ss_family
+ 
++    /*
++     * The host peer that last sent to a UDP forwarding socket, as the guest
++     * sees it and as the host sees it. In restricted mode the guest may
++     * answer this peer only.
++     */
++    union slirp_sockaddr fwd_peer;
++    union slirp_sockaddr fwd_peer_host;
++    /* fhost as it was when the rule was added; the guest's answers change it */
++    union slirp_sockaddr fwd_fhost;
++
+     uint8_t so_iptos; /* Type of service */
+     uint8_t so_emu; /* Is the socket emulated? */
+ 
+diff --git a/src/udp.c b/src/udp.c
+index f2558c4..5c07e36 100644
+--- a/src/udp.c
++++ b/src/udp.c
+@@ -163,15 +163,24 @@ void udp_input(register struct mbuf *m, int iphlen)
+         goto bad;
+     }
+ 
+-    if (slirp->restricted) {
+-        goto bad;
+-    }
+-
+     /*
+      * Locate pcb for datagram.
+      */
+     so = solookup(&slirp->udp_last_so, &slirp->udb, &lhost, NULL);
+ 
++    if (slirp->restricted) {
++        struct sockaddr_storage dst;
++        struct sockaddr_in *dst4 = (struct sockaddr_in *)&dst;
++
++        memset(&dst, 0, sizeof(dst));
++        dst4->sin_family = AF_INET;
++        dst4->sin_addr = ip->ip_dst;
++        dst4->sin_port = uh->uh_dport;
++        if (!udp_restricted_reply(so, &dst)) {
++            goto bad;
++        }
++    }
++
+     if (so == NULL) {
+         /*
+          * If there's no socket for this packet,
+@@ -367,6 +376,17 @@ static uint8_t udp_tos(struct socket *so)
+     return 0;
+ }
+ 
++/*
++ * Restricted mode leaves forwarding rules working: from a forwarded port, the
++ * guest may answer the host peer that last sent to it, and nothing else.
++ */
++bool udp_restricted_reply(const struct socket *so,
++                          const struct sockaddr_storage *dst)
++{
++    return so && (so->so_state & SS_HOSTFWD) &&
++           sockaddr_equal(&so->fwd_peer.ss, dst);
++}
++
+ struct socket *udpx_listen(Slirp *slirp,
+                            const struct sockaddr *haddr, socklen_t haddrlen,
+                            const struct sockaddr *laddr, socklen_t laddrlen,
+@@ -400,6 +420,7 @@ struct socket *udpx_listen(Slirp *slirp,
+     addrlen = sizeof(so->fhost);
+     getsockname(so->s, &so->fhost.sa, &addrlen);
+     sotranslate_accept(so);
++    so->fwd_fhost = so->fhost;
+ 
+     sockaddr_copy(&so->lhost.sa, sizeof(so->lhost), laddr, laddrlen);
+ 
+diff --git a/src/udp.h b/src/udp.h
+index 6604db5..6e25a67 100644
+--- a/src/udp.h
++++ b/src/udp.h
+@@ -93,6 +93,9 @@ struct socket *udpx_listen(Slirp *,
+                            const struct sockaddr *haddr, socklen_t haddrlen,
+                            const struct sockaddr *laddr, socklen_t laddrlen,
+                            int flags);
++/* Whether a restricted guest may send this datagram from socket so */
++bool udp_restricted_reply(const struct socket *so,
++                          const struct sockaddr_storage *dst);
+ /* Send UDP datagram to the guest */
+ int udp_output(struct socket *so, struct mbuf *m, const struct sockaddr_in *saddr,
+                const struct sockaddr_in *daddr, int iptos);
+diff --git a/src/udp6.c b/src/udp6.c
+index f38c9bd..949de79 100644
+--- a/src/udp6.c
++++ b/src/udp6.c
+@@ -24,10 +24,6 @@ void udp6_input(struct mbuf *m)
+     DEBUG_CALL("udp6_input");
+     DEBUG_ARG("m = %p", m);
+ 
+-    if (slirp->restricted) {
+-        goto bad;
+-    }
+-
+     ip = mtod(m, struct ip6 *);
+     m->m_len -= iphlen;
+     m->m_data += iphlen;
+@@ -68,7 +64,7 @@ void udp6_input(struct mbuf *m)
+     lhost.sin6_port = uh->uh_sport;
+ 
+     /* handle DHCPv6 */
+-    if (ntohs(uh->uh_dport) == DHCPV6_SERVER_PORT &&
++    if (!slirp->restricted && ntohs(uh->uh_dport) == DHCPV6_SERVER_PORT &&
+         (in6_equal(&ip->ip_dst, &slirp->vhost_addr6) ||
+          in6_dhcp_multicast(&ip->ip_dst))) {
+         m->m_data += iphlen;
+@@ -80,7 +76,7 @@ void udp6_input(struct mbuf *m)
+     }
+ 
+     /* handle TFTP */
+-    if (ntohs(uh->uh_dport) == TFTP_SERVER &&
++    if (!slirp->restricted && ntohs(uh->uh_dport) == TFTP_SERVER &&
+         !memcmp(ip->ip_dst.s6_addr, slirp->vhost_addr6.s6_addr, 16)) {
+         m->m_data += iphlen;
+         m->m_len -= iphlen;
+@@ -93,6 +89,19 @@ void udp6_input(struct mbuf *m)
+     so = solookup(&slirp->udp_last_so, &slirp->udb,
+                   (struct sockaddr_storage *)&lhost, NULL);
+ 
++    if (slirp->restricted) {
++        struct sockaddr_storage dst;
++        struct sockaddr_in6 *dst6 = (struct sockaddr_in6 *)&dst;
++
++        memset(&dst, 0, sizeof(dst));
++        dst6->sin6_family = AF_INET6;
++        dst6->sin6_addr = ip->ip_dst;
++        dst6->sin6_port = uh->uh_dport;
++        if (!udp_restricted_reply(so, &dst)) {
++            goto bad;
++        }
++    }
++
+     if (so == NULL) {
+         /* If there's no socket for this packet, create one. */
+         so = socreate(slirp, IPPROTO_UDP);
+diff --git a/test/restrictedudptest.c b/test/restrictedudptest.c
+new file mode 100644
+index 0000000..c780429
+--- /dev/null
++++ b/test/restrictedudptest.c
+@@ -0,0 +1,781 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++/*
++ * In restricted mode, a guest answers a UDP forwarding rule: its reply reaches
++ * the host peer that last sent to the forwarded port, and nothing else does.
++ * The same exchanges without restricted mode all go through.
++ */
++
++#include <errno.h>
++#include <poll.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <arpa/inet.h>
++#include <ifaddrs.h>
++#include <net/if.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++
++#include "libslirp.h"
++
++#define GUEST_PORT 7000
++#define OTHER_GUEST_PORT 7001
++#define TFTP_CLIENT_PORT 7002
++
++static const uint8_t guest_mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
++static const uint8_t host_mac[6] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
++
++static Slirp *slirp;
++
++/* Every frame slirp gave the guest */
++static unsigned frames;
++
++/* Whether the last frame was an ICMP or ICMPv6 destination unreachable */
++static bool unreachable;
++
++/* The last UDP datagram slirp gave the guest */
++static struct {
++    bool seen;
++    int af;
++    uint8_t src[16];
++    uint16_t sport;
++    uint16_t dport;
++    char payload[64];
++} to_guest;
++
++static void fail(const char *what)
++{
++    fprintf(stderr, "restrictedudptest: %s\n", what);
++    exit(1);
++}
++
++static void expect(bool ok, const char *what)
++{
++    if (!ok) {
++        fail(what);
++    }
++}
++
++static uint32_t sum16(const uint8_t *p, size_t len, uint32_t sum)
++{
++    size_t i;
++
++    for (i = 0; i + 1 < len; i += 2) {
++        sum += (p[i] << 8) | p[i + 1];
++    }
++    if (i < len) {
++        sum += p[i] << 8;
++    }
++    return sum;
++}
++
++static void put_cksum(uint8_t *at, uint32_t sum)
++{
++    while (sum >> 16) {
++        sum = (sum & 0xffff) + (sum >> 16);
++    }
++    sum = ~sum & 0xffff;
++    if (sum == 0) {
++        sum = 0xffff;
++    }
++    at[0] = sum >> 8;
++    at[1] = sum;
++}
++
++static void put16(uint8_t *at, uint16_t v)
++{
++    at[0] = v >> 8;
++    at[1] = v;
++}
++
++static size_t eth_header(uint8_t *f, uint16_t type)
++{
++    memcpy(f, host_mac, 6);
++    memcpy(f + 6, guest_mac, 6);
++    put16(f + 12, type);
++    return 14;
++}
++
++static void guest_arp_announce(const uint8_t *guest, const uint8_t *host)
++{
++    uint8_t f[42];
++    size_t o = eth_header(f, 0x0806);
++
++    put16(f + o, 1);
++    put16(f + o + 2, 0x0800);
++    f[o + 4] = 6;
++    f[o + 5] = 4;
++    put16(f + o + 6, 1);
++    memcpy(f + o + 8, guest_mac, 6);
++    memcpy(f + o + 14, guest, 4);
++    memset(f + o + 18, 0, 6);
++    memcpy(f + o + 24, host, 4);
++    slirp_input(slirp, f, sizeof(f));
++}
++
++static uint32_t pseudo6(const uint8_t *src, const uint8_t *dst, size_t len,
++                        uint8_t proto)
++{
++    uint32_t sum = sum16(src, 16, 0);
++
++    sum = sum16(dst, 16, sum);
++    sum += len;
++    return sum + proto;
++}
++
++static size_t ip6_header(uint8_t *f, const uint8_t *src, const uint8_t *dst,
++                         size_t len, uint8_t proto, uint8_t hops)
++{
++    size_t o = eth_header(f, 0x86dd);
++
++    memset(f + o, 0, 40);
++    f[o] = 0x60;
++    put16(f + o + 4, len);
++    f[o + 6] = proto;
++    f[o + 7] = hops;
++    memcpy(f + o + 8, src, 16);
++    memcpy(f + o + 24, dst, 16);
++    return o + 40;
++}
++
++/* An unsolicited neighbor advertisement, so slirp learns the guest's MAC */
++static void guest_na_announce(const uint8_t *guest, const uint8_t *host)
++{
++    uint8_t f[14 + 40 + 32];
++    size_t o = ip6_header(f, guest, host, 32, 58, 255);
++
++    memset(f + o, 0, 32);
++    f[o] = 136;
++    f[o + 4] = 0x20;
++    memcpy(f + o + 8, guest, 16);
++    f[o + 24] = 2;
++    f[o + 25] = 1;
++    memcpy(f + o + 26, guest_mac, 6);
++    put_cksum(f + o + 2, sum16(f + o, 32, pseudo6(guest, host, 32, 58)));
++    slirp_input(slirp, f, sizeof(f));
++}
++
++static void guest_udp(int af, const uint8_t *src, uint16_t sport,
++                      const uint8_t *dst, uint16_t dport, const void *payload,
++                      size_t n)
++{
++    uint8_t f[14 + 40 + 8 + 64];
++    size_t ulen = 8 + n, o;
++    uint8_t *u;
++
++    expect(n <= 64, "datagram from the guest too long");
++    if (af == AF_INET) {
++        o = eth_header(f, 0x0800);
++        memset(f + o, 0, 20);
++        f[o] = 0x45;
++        put16(f + o + 2, 20 + ulen);
++        f[o + 8] = 64;
++        f[o + 9] = 17;
++        memcpy(f + o + 12, src, 4);
++        memcpy(f + o + 16, dst, 4);
++        put_cksum(f + o + 10, sum16(f + o, 20, 0));
++        o += 20;
++    } else {
++        o = ip6_header(f, src, dst, ulen, 17, 64);
++    }
++    u = f + o;
++    put16(u, sport);
++    put16(u + 2, dport);
++    put16(u + 4, ulen);
++    put16(u + 6, 0);
++    memcpy(u + 8, payload, n);
++    if (af == AF_INET6) {
++        put_cksum(u + 6, sum16(u, ulen, pseudo6(src, dst, ulen, 17)));
++    }
++    slirp_input(slirp, f, o + ulen);
++}
++
++static slirp_ssize_t send_packet(const void *buf, size_t len, void *opaque)
++{
++    const uint8_t *f = buf;
++    const uint8_t *u;
++    size_t n;
++
++    frames++;
++    unreachable = false;
++    if (len >= 14 + 20 + 8 && f[12] == 0x08 && f[13] == 0x00 && f[23] == 1) {
++        unreachable = f[14 + (f[14] & 0xf) * 4] == 3;
++        return len;
++    } else if (len >= 14 + 40 + 8 && f[12] == 0x86 && f[13] == 0xdd &&
++               f[20] == 58) {
++        unreachable = f[14 + 40] == 1;
++        return len;
++    } else if (len >= 14 + 20 + 8 && f[12] == 0x08 && f[13] == 0x00 &&
++               f[23] == 17) {
++        to_guest.af = AF_INET;
++        memcpy(to_guest.src, f + 26, 4);
++        u = f + 14 + (f[14] & 0xf) * 4;
++    } else if (len >= 14 + 40 + 8 && f[12] == 0x86 && f[13] == 0xdd &&
++               f[20] == 17) {
++        to_guest.af = AF_INET6;
++        memcpy(to_guest.src, f + 22, 16);
++        u = f + 14 + 40;
++    } else {
++        return len;
++    }
++    n = ((u[4] << 8) | u[5]) - 8;
++    expect(n < sizeof(to_guest.payload), "datagram to the guest too long");
++    to_guest.sport = (u[0] << 8) | u[1];
++    to_guest.dport = (u[2] << 8) | u[3];
++    memcpy(to_guest.payload, u + 8, n);
++    to_guest.payload[n] = 0;
++    to_guest.seen = true;
++    return len;
++}
++
++static void guest_error(const char *msg, void *opaque)
++{
++}
++
++static int64_t clock_get_ns(void *opaque)
++{
++    struct timespec ts;
++
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
++static void *timer_new_opaque(SlirpTimerId id, void *cb_opaque, void *opaque)
++{
++    return malloc(1);
++}
++
++static void timer_free(void *timer, void *opaque)
++{
++    free(timer);
++}
++
++static void timer_mod(void *timer, int64_t expire_time, void *opaque)
++{
++}
++
++static void register_poll_socket(slirp_os_socket fd, void *opaque)
++{
++}
++
++static void unregister_poll_socket(slirp_os_socket fd, void *opaque)
++{
++}
++
++static void notify(void *opaque)
++{
++}
++
++static const SlirpCb callbacks = {
++    .send_packet = send_packet,
++    .guest_error = guest_error,
++    .clock_get_ns = clock_get_ns,
++    .timer_new_opaque = timer_new_opaque,
++    .timer_free = timer_free,
++    .timer_mod = timer_mod,
++    .register_poll_socket = register_poll_socket,
++    .unregister_poll_socket = unregister_poll_socket,
++    .notify = notify,
++};
++
++static struct pollfd fds[64];
++static int nfds;
++
++static int add_poll(slirp_os_socket fd, int events, void *opaque)
++{
++    expect(nfds < 64, "too many sockets to poll");
++    fds[nfds].fd = fd;
++    fds[nfds].events = (events & SLIRP_POLL_IN ? POLLIN : 0) |
++                       (events & SLIRP_POLL_OUT ? POLLOUT : 0) |
++                       (events & SLIRP_POLL_PRI ? POLLPRI : 0);
++    fds[nfds].revents = 0;
++    return nfds++;
++}
++
++static int get_revents(int idx, void *opaque)
++{
++    short r = fds[idx].revents;
++
++    return (r & POLLIN ? SLIRP_POLL_IN : 0) | (r & POLLOUT ? SLIRP_POLL_OUT : 0) |
++           (r & POLLPRI ? SLIRP_POLL_PRI : 0) | (r & POLLERR ? SLIRP_POLL_ERR : 0) |
++           (r & POLLHUP ? SLIRP_POLL_HUP : 0);
++}
++
++/* Let slirp forward what its sockets hold until the guest gets a datagram */
++static void wait_for_guest(void)
++{
++    int i;
++
++    to_guest.seen = false;
++    for (i = 0; i < 100 && !to_guest.seen; i++) {
++        uint32_t timeout = 50;
++        int err;
++
++        nfds = 0;
++        slirp_pollfds_fill_socket(slirp, &timeout, add_poll, NULL);
++        err = poll(fds, nfds, 50);
++        slirp_pollfds_poll(slirp, err < 0, get_revents, NULL);
++    }
++    expect(to_guest.seen, "no datagram reached the guest");
++}
++
++/* The UDP sockets slirp holds, forwarding rules included */
++static int udp_sockets(void)
++{
++    char *info = slirp_connection_info(slirp), *p;
++    int n = 0;
++
++    for (p = info; (p = strstr(p, "  UDP[")) != NULL; p++) {
++        n++;
++    }
++    free(info);
++    return n;
++}
++
++static socklen_t sockaddr_of(int af, struct sockaddr_storage *ss,
++                             const char *addr, uint16_t port)
++{
++    memset(ss, 0, sizeof(*ss));
++    if (af == AF_INET) {
++        struct sockaddr_in *sin = (struct sockaddr_in *)ss;
++
++        sin->sin_family = AF_INET;
++        inet_pton(AF_INET, addr, &sin->sin_addr);
++        sin->sin_port = htons(port);
++        return sizeof(*sin);
++    } else {
++        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ss;
++
++        sin6->sin6_family = AF_INET6;
++        inet_pton(AF_INET6, addr, &sin6->sin6_addr);
++        sin6->sin6_port = htons(port);
++        return sizeof(*sin6);
++    }
++}
++
++static const char *loopback(int af)
++{
++    return af == AF_INET ? "127.0.0.1" : "::1";
++}
++
++static uint16_t port_of(const struct sockaddr_storage *ss)
++{
++    if (ss->ss_family == AF_INET) {
++        return ntohs(((const struct sockaddr_in *)ss)->sin_port);
++    }
++    return ntohs(((const struct sockaddr_in6 *)ss)->sin6_port);
++}
++
++/* A UDP socket on the host bound to addr and *port (any port if 0), or -1 */
++static int host_socket_at(int af, const char *addr, uint16_t *port)
++{
++    struct sockaddr_storage ss;
++    socklen_t len = sockaddr_of(af, &ss, addr, *port);
++    int s = socket(af, SOCK_DGRAM, 0);
++
++    expect(s >= 0, "socket");
++    if (bind(s, (struct sockaddr *)&ss, len) != 0) {
++        close(s);
++        return -1;
++    }
++    expect(getsockname(s, (struct sockaddr *)&ss, &len) == 0, "getsockname");
++    *port = port_of(&ss);
++    return s;
++}
++
++/* A UDP socket on the host loopback; returns its port */
++static int host_socket(int af, uint16_t *port)
++{
++    int s;
++
++    *port = 0;
++    s = host_socket_at(af, loopback(af), port);
++    expect(s >= 0, "bind");
++    return s;
++}
++
++static uint16_t add_forward(int af, const char *guest)
++{
++    int tries;
++
++    for (tries = 0; tries < 20; tries++) {
++        struct sockaddr_storage h, g;
++        socklen_t hlen, glen;
++        uint16_t port;
++
++        /* Learn a free port, then give it to the forwarding rule. */
++        close(host_socket(af, &port));
++        hlen = sockaddr_of(af, &h, loopback(af), port);
++        glen = sockaddr_of(af, &g, guest, GUEST_PORT);
++        if (slirp_add_hostxfwd(slirp, (struct sockaddr *)&h, hlen,
++                               (struct sockaddr *)&g, glen,
++                               SLIRP_HOSTFWD_UDP) == 0) {
++            return port;
++        }
++    }
++    fail("no free port for the forwarding rule");
++    return 0;
++}
++
++static void host_send(int af, int s, uint16_t port, const char *payload)
++{
++    struct sockaddr_storage ss;
++    socklen_t len = sockaddr_of(af, &ss, loopback(af), port);
++
++    expect(sendto(s, payload, strlen(payload), 0, (struct sockaddr *)&ss, len) ==
++               (ssize_t)strlen(payload),
++           "sendto");
++}
++
++/*
++ * Whether a datagram waits on s. Over the loopback, slirp's sendto() has
++ * queued it before slirp_input() returns.
++ */
++static bool host_pending(int s)
++{
++    struct pollfd p = { .fd = s, .events = POLLIN };
++
++    return poll(&p, 1, 0) == 1;
++}
++
++/*
++ * The first datagram on s must be want. A datagram that slirp should have
++ * dropped, sent to s before it, would arrive first.
++ */
++static void host_expect(int s, const char *want)
++{
++    struct pollfd p = { .fd = s, .events = POLLIN };
++    char buf[64];
++    ssize_t n;
++
++    expect(poll(&p, 1, 5000) == 1, "the host peer got no reply");
++    n = recv(s, buf, sizeof(buf) - 1, 0);
++    expect(n >= 0, "recv");
++    buf[n] = 0;
++    if (strcmp(buf, want) != 0) {
++        fprintf(stderr, "restrictedudptest: host got \"%s\", want \"%s\"\n",
++                buf, want);
++        exit(1);
++    }
++}
++
++/* A host peer sends to the forwarded port; returns its port as the guest sees it */
++static uint16_t host_to_guest(int af, int s, uint16_t fwd, const char *payload)
++{
++    host_send(af, s, fwd, payload);
++    wait_for_guest();
++    expect(to_guest.af == af, "datagram to the guest has the wrong family");
++    expect(to_guest.dport == GUEST_PORT, "datagram to the guest has the wrong port");
++    expect(strcmp(to_guest.payload, payload) == 0,
++           "datagram to the guest has the wrong payload");
++    return to_guest.sport;
++}
++
++struct net {
++    int af;
++    bool restricted;
++    const char *guest_name;
++    uint8_t guest[16];
++    uint8_t host[16];
++    /* Another address that leads to the host loopback when sent to */
++    uint8_t other[16];
++    int a, b;
++};
++
++/*
++ * The guest sends payload to dst. Without restricted mode it reaches host
++ * socket to; in restricted mode it reaches it only if allowed, and otherwise
++ * is dropped where it enters: no socket, no error back to the guest, nothing
++ * on the host.
++ */
++static void guest_says(struct net *n, uint16_t sport, const uint8_t *dst,
++                       uint16_t dport, int to, bool allowed,
++                       const char *payload)
++{
++    unsigned f = frames;
++    int sockets = udp_sockets();
++
++    guest_udp(n->af, n->guest, sport, dst, dport, payload, strlen(payload));
++    if (!n->restricted || allowed) {
++        host_expect(to, payload);
++        return;
++    }
++    expect(frames == f, "a refused datagram drew an answer to the guest");
++    expect(udp_sockets() == sockets, "a refused datagram created a socket");
++    expect(!host_pending(n->a) && !host_pending(n->b),
++           "a refused datagram reached the host");
++}
++
++/* A service of slirp's own answers the guest, except in restricted mode */
++static void guest_asks(struct net *n, uint16_t sport, uint16_t dport,
++                       const void *payload, size_t len)
++{
++    unsigned f = frames;
++    int sockets = udp_sockets();
++
++    to_guest.seen = false;
++    guest_udp(n->af, n->guest, sport, n->host, dport, payload, len);
++    if (n->restricted) {
++        expect(frames == f, "a restricted guest's request was answered");
++        expect(udp_sockets() == sockets,
++               "a restricted guest's request created a socket");
++    } else {
++        expect(to_guest.seen && to_guest.dport == sport,
++               "slirp did not answer the guest's request");
++    }
++}
++
++static void test_exchanges(struct net *n)
++{
++    uint16_t fwd, pa, pb, ga, gb;
++
++    if (n->af == AF_INET) {
++        guest_arp_announce(n->guest, n->host);
++    } else {
++        guest_na_announce(n->guest, n->host);
++    }
++    fwd = add_forward(n->af, n->guest_name);
++    n->a = host_socket(n->af, &pa);
++    n->b = host_socket(n->af, &pb);
++
++    ga = host_to_guest(n->af, n->a, fwd, "a1");
++    expect(memcmp(to_guest.src, n->host, n->af == AF_INET ? 4 : 16) == 0,
++           "the guest does not see the host peer behind the gateway");
++
++    guest_says(n, OTHER_GUEST_PORT, n->host, ga, n->a, false, "no-rule");
++    guest_says(n, GUEST_PORT, n->other, ga, n->a, false, "other-address");
++    guest_says(n, GUEST_PORT, n->host, pb, n->b, false, "other-port");
++    guest_says(n, GUEST_PORT, n->host, ga, n->a, true, "reply-a1");
++
++    gb = host_to_guest(n->af, n->b, fwd, "b1");
++    guest_says(n, GUEST_PORT, n->host, ga, n->a, false, "earlier-peer");
++    guest_says(n, GUEST_PORT, n->host, gb, n->b, true, "reply-b1");
++
++    ga = host_to_guest(n->af, n->a, fwd, "a2");
++    guest_says(n, GUEST_PORT, n->host, ga, n->a, true, "reply-a2");
++
++    if (n->af == AF_INET6) {
++        static const uint8_t info_request[] = { 11, 0, 0, 1 };
++        static const uint8_t tftp_read[] = "\0\1f\0octet";
++
++        guest_asks(n, 546, 547, info_request, sizeof(info_request));
++        guest_asks(n, TFTP_CLIENT_PORT, 69, tftp_read, sizeof(tftp_read));
++    }
++
++    expect(!host_pending(n->a) && !host_pending(n->b),
++           "the host got a datagram it should not have");
++    close(n->a);
++    close(n->b);
++}
++
++/* Some hosts and containers have no IPv6, or none on the loopback */
++static bool has_loopback6(void)
++{
++    struct sockaddr_storage ss;
++    socklen_t len = sockaddr_of(AF_INET6, &ss, loopback(AF_INET6), 0);
++    int s = socket(AF_INET6, SOCK_DGRAM, 0);
++    bool ok = s >= 0 && bind(s, (struct sockaddr *)&ss, len) == 0;
++
++    if (s >= 0) {
++        close(s);
++    }
++    return ok;
++}
++
++static void run(bool restricted)
++{
++    SlirpConfig config = {
++        .version = SLIRP_CONFIG_VERSION_MAX,
++        .restricted = restricted,
++        .in_enabled = true,
++        .vnetwork.s_addr = htonl(0x0a000200),
++        .vnetmask.s_addr = htonl(0xffffff00),
++        .vhost.s_addr = htonl(0x0a000202),
++        .vdhcp_start.s_addr = htonl(0x0a00020f),
++        .vnameserver.s_addr = htonl(0x0a000203),
++        .in6_enabled = true,
++        .vprefix_len = 64,
++    };
++    struct net v4 = {
++        .af = AF_INET,
++        .restricted = restricted,
++        .guest_name = "10.0.2.15",
++        .guest = { 10, 0, 2, 15 },
++        .host = { 10, 0, 2, 2 },
++        .other = { 255, 255, 255, 255 },
++    };
++    struct net v6 = {
++        .af = AF_INET6,
++        .restricted = restricted,
++        .guest_name = "fec0::15",
++    };
++
++    inet_pton(AF_INET6, "fec0::", &config.vprefix_addr6);
++    inet_pton(AF_INET6, "fec0::2", &config.vhost6);
++    inet_pton(AF_INET6, "fec0::3", &config.vnameserver6);
++    inet_pton(AF_INET6, "fec0::15", v6.guest);
++    inet_pton(AF_INET6, "fec0::2", v6.host);
++    inet_pton(AF_INET6, "fec0::99", v6.other);
++
++    slirp = slirp_new(&config, &callbacks, NULL);
++    test_exchanges(&v4);
++    if (has_loopback6()) {
++        test_exchanges(&v6);
++    } else {
++        fprintf(stderr, "restrictedudptest: no IPv6 loopback, IPv6 not tested\n");
++    }
++    slirp_cleanup(slirp);
++}
++
++/* A local IPv4 address other than a loopback one, or false */
++static bool local_address(struct in_addr *addr)
++{
++    struct ifaddrs *ifs, *i;
++    bool found = false;
++
++    if (getifaddrs(&ifs) != 0) {
++        return false;
++    }
++    for (i = ifs; i && !found; i = i->ifa_next) {
++        if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET &&
++            (i->ifa_flags & IFF_UP) && !(i->ifa_flags & IFF_LOOPBACK)) {
++            *addr = ((struct sockaddr_in *)i->ifa_addr)->sin_addr;
++            found = true;
++        }
++    }
++    freeifaddrs(ifs);
++    return found;
++}
++
++/*
++ * With the gateway at one of the host's own addresses, a peer there is shown
++ * to the guest unchanged, and an answer to it is translated to the host
++ * loopback, where another socket listens on the same port. Restricted mode
++ * must refuse to send it there.
++ */
++static void test_translated_reply(void)
++{
++    SlirpConfig config = {
++        .version = SLIRP_CONFIG_VERSION_MAX,
++        .restricted = true,
++        .in_enabled = true,
++        .vnetwork.s_addr = htonl(0x0a000200),
++        .vnetmask.s_addr = htonl(0xffffff00),
++        .vdhcp_start.s_addr = htonl(0x0a00020f),
++        .vnameserver.s_addr = htonl(0x0a000203),
++    };
++    const uint8_t guest[4] = { 10, 0, 2, 15 }, nameserver[4] = { 10, 0, 2, 3 };
++    char gateway_name[INET_ADDRSTRLEN];
++    uint16_t fwd, port = 0;
++    int peer = -1, spy = -1, tries;
++    unsigned f;
++
++    if (!local_address(&config.vhost)) {
++        fprintf(stderr, "restrictedudptest: no local address other than the "
++                        "loopback, translated answer not tested\n");
++        return;
++    }
++    inet_ntop(AF_INET, &config.vhost, gateway_name, sizeof(gateway_name));
++    for (tries = 0; tries < 20 && spy < 0; tries++) {
++        if (peer >= 0) {
++            close(peer);
++        }
++        port = 0;
++        peer = host_socket_at(AF_INET, gateway_name, &port);
++        expect(peer >= 0, "bind to the local address");
++        spy = host_socket_at(AF_INET, "127.0.0.1", &port);
++    }
++    expect(spy >= 0, "no port free at both the local address and the loopback");
++
++    slirp = slirp_new(&config, &callbacks, NULL);
++    /* slirp learns the guest's MAC only from a request inside its network */
++    guest_arp_announce(guest, nameserver);
++    fwd = add_forward(AF_INET, "10.0.2.15");
++    expect(host_to_guest(AF_INET, peer, fwd, "p1") == port,
++           "the guest sees the peer at another port");
++    expect(memcmp(to_guest.src, &config.vhost, 4) == 0,
++           "the guest does not see the peer at the gateway address");
++
++    f = frames;
++    guest_udp(AF_INET, guest, GUEST_PORT, to_guest.src, port, "translated", 10);
++    expect(frames == f + 1 && unreachable,
++           "the guest was not told its answer could not be sent");
++    expect(!host_pending(spy), "a translated answer reached another host socket");
++    expect(!host_pending(peer), "a translated answer reached the peer");
++
++    slirp_cleanup(slirp);
++    close(peer);
++    close(spy);
++}
++
++/*
++ * With a rule on every address, the guest's answer to a peer elsewhere must
++ * not change how it sees the next peer on the loopback: still behind the
++ * gateway, where it can answer it.
++ */
++static void test_loopback_after_remote(void)
++{
++    SlirpConfig config = {
++        .version = SLIRP_CONFIG_VERSION_MAX,
++        .restricted = true,
++        .in_enabled = true,
++        .vnetwork.s_addr = htonl(0x0a000200),
++        .vnetmask.s_addr = htonl(0xffffff00),
++        .vhost.s_addr = htonl(0x0a000202),
++        .vdhcp_start.s_addr = htonl(0x0a00020f),
++        .vnameserver.s_addr = htonl(0x0a000203),
++    };
++    const uint8_t guest[4] = { 10, 0, 2, 15 }, gateway[4] = { 10, 0, 2, 2 };
++    struct in_addr local, any = { .s_addr = htonl(INADDR_ANY) }, guest_addr;
++    char name[INET_ADDRSTRLEN];
++    uint16_t fwd = 0, remote_port = 0, near_port = 0, seen;
++    int remote, near, tries, added = -1;
++
++    if (!local_address(&local)) {
++        fprintf(stderr, "restrictedudptest: no local address other than the "
++                        "loopback, loopback after remote not tested\n");
++        return;
++    }
++    inet_ntop(AF_INET, &local, name, sizeof(name));
++    remote = host_socket_at(AF_INET, name, &remote_port);
++    near = host_socket_at(AF_INET, "127.0.0.1", &near_port);
++    expect(remote >= 0 && near >= 0, "bind the peers");
++
++    slirp = slirp_new(&config, &callbacks, NULL);
++    guest_arp_announce(guest, gateway);
++    memcpy(&guest_addr, guest, 4);
++    for (tries = 0; tries < 20 && added != 0; tries++) {
++        close(host_socket(AF_INET, &fwd));
++        added = slirp_add_hostfwd(slirp, 1, any, fwd, guest_addr, GUEST_PORT);
++    }
++    expect(added == 0, "no free port for the forwarding rule");
++
++    /* From the peer's own address, so slirp sees it as a remote one */
++    seen = host_to_guest(AF_INET, remote, fwd, "remote");
++    expect(memcmp(to_guest.src, &local, 4) == 0,
++           "the guest does not see the remote peer's own address");
++    guest_udp(AF_INET, guest, GUEST_PORT, to_guest.src, seen, "to-remote", 9);
++    host_expect(remote, "to-remote");
++
++    seen = host_to_guest(AF_INET, near, fwd, "near");
++    expect(memcmp(to_guest.src, gateway, 4) == 0,
++           "after a remote peer, a loopback one is not behind the gateway");
++    guest_udp(AF_INET, guest, GUEST_PORT, to_guest.src, seen, "to-near", 7);
++    host_expect(near, "to-near");
++
++    slirp_cleanup(slirp);
++    close(remote);
++    close(near);
++}
++
++int main(int argc, char *argv[])
++{
++    run(true);
++    run(false);
++    test_translated_reply();
++    test_loopback_after_remote();
++    return 0;
++}

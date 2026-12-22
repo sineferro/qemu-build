@@ -678,6 +678,12 @@ qtest() { # target binary test
 	(cd "$BLD" && TMPDIR=$QT QTEST_QEMU_BINARY="./qemu-system-$2" "./tests/qtest/$3")
 }
 
+slirp_test() { # test
+	ninja -C "$BLD" "subprojects/slirp/$1" >>"$SMOKE_LOG" 2>&1 || return 1
+	# They take seconds; a hang must not use up a CI job.
+	timeout 120 "$BLD/subprojects/slirp/$1"
+}
+
 do_smoke() {
 	[ -f "$OUT/BUILD-RECORD" ] || die "not installed; run ./build.sh install"
 	ST=$ROOT/tmp/smoke-$TAG
@@ -747,6 +753,8 @@ do_smoke() {
 		check "qtest x86_64 xio3130-test" qtest x86_64 x86_64 xio3130-test
 		check "qtest aarch64 smbios-ep-test" qtest aarch64 aarch64 smbios-ep-test
 		check "qtest aarch64 smbios-ipmi-test" qtest aarch64 aarch64 smbios-ipmi-test
+		check "libslirp restrictedudptest" slirp_test restrictedudptest
+		check "libslirp hostfwdeoftest" slirp_test hostfwdeoftest
 	} | tee "$OUT/SMOKE"
 	rm -rf "$ST" "$QT"
 	! grep -q '^FAIL' "$OUT/SMOKE" || die "smoke test failed, see logs/smoke-$TAG.log"

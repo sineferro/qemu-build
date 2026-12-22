@@ -1,0 +1,763 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Tue, 22 Dec 2026 06:31:03 -0500
+Subject: [PATCH] tcp: settle a connection whose unix-socket peer has closed
+
+A connection whose unix-socket peer has closed spins at full CPU once
+the guest sends to it.  When the peer closes, soread() reads the end of
+the stream, shuts the read side and starts closing towards the guest.
+Data the guest sends next cannot be written to the gone peer and waits
+in so_rcv, so the socket is polled for writing.
+
+poll() always reports a hang-up, and a unix socket whose peer closed
+reports one at once, where a TCP socket only sees the peer's FIN, which
+was not asked for.  slirp_pollfds_poll() takes the hang-up as readable
+and calls soread(), which finds the end again, shuts the read side
+again, restarts the linger timer and returns -1, so the write that
+would fail with EPIPE never runs.  The loop spins on every such
+connection, for good, since the timer never expires.
+
+When the peer closed does not matter: before the guest answered a
+forwarding rule's SYN, or after data flowed.  soread() serves
+every TCP socket, so a guest forward to a unix socket (slirp_add_unix())
+spins the same way as a unix forwarding rule.
+
+When the end of the stream comes back after it was already read, the peer
+is gone and the guest's data is lost.  Drop the connection with a reset,
+where the skipped sowrite() would have closed it quietly, but only once the
+guest has acknowledged all that the peer sent and its end: a reset before
+that would lose data that was on its way.  Until then discard what the guest
+sends and do not poll the socket.
+
+A peer that only shut its writing side sends no hang-up and still gets
+the guest's data.
+
+The new test drives a unix and a loopback TCP forwarding rule, the TCP
+one a control for the full closes.  A client that closes before the
+guest answers, or after data flowed, must be dropped without slirp
+polling its socket over and over.  A client that half-closes and stops
+reading, while the guest sends until data waits in so_rcv, keeps its
+connection and gets every byte once it reads.
+A client that sends 50000 bytes and closes, while the guest sends data and
+maybe its FIN before it has them all, must have every byte delivered and
+its end, and the guest is reset only then.
+---
+ meson.build           |  10 +
+ src/socket.c          |  34 ++-
+ src/socket.h          |   1 +
+ src/tcp_input.c       |   6 +
+ test/hostfwdeoftest.c | 601 ++++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 651 insertions(+), 1 deletion(-)
+ create mode 100644 test/hostfwdeoftest.c
+
+diff --git a/meson.build b/meson.build
+index 3b3859e..7de8974 100644
+--- a/meson.build
++++ b/meson.build
+@@ -258,6 +258,16 @@ restrictedudptest = executable('restrictedudptest', 'test/restrictedudptest.c',
+ 
+ test('restrictedudp', restrictedudptest)
+ 
++hostfwdeoftest = executable('hostfwdeoftest', 'test/hostfwdeoftest.c',
++  link_with: [lib],
++  c_args : cargs,
++  link_args : vflag,
++  include_directories: ['src'],
++  dependencies: libslirp_deps
++)
++
++test('hostfwdeof', hostfwdeoftest)
++
+ if install_devel
+   install_headers(['src/libslirp.h'], subdir : 'slirp')
+ 
+diff --git a/src/socket.c b/src/socket.c
+index ae180ee..0dc3479 100644
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -208,7 +208,26 @@ int soread(struct socket *so)
+             if (nn == 0) {
+                 int shutdown_wr = so->so_state & SS_FCANTSENDMORE;
+ 
+-                if (!shutdown_wr && getpeername(so->s, paddr, &alen) < 0) {
++                if (so->so_state & SS_FCANTRCVMORE) {
++                    /*
++                     * The end of the stream was already read, so the socket
++                     * was polled for writing only and is back here on a
++                     * hang-up: the peer is gone for good, as when a unix
++                     * socket peer closes.  Reading again would only find the
++                     * end again and skip the write that fails.  The guest's
++                     * data is lost, so drop with a reset, but not before the
++                     * guest has all that the peer sent: until then discard
++                     * what the guest sends and poll the socket no more.
++                     */
++                    if (so->so_snd.sb_cc) {
++                        so->so_state |= SS_FCANTSENDMORE;
++                        so->so_rcv.sb_rptr = so->so_rcv.sb_wptr;
++                        so->so_rcv.sb_cc = 0;
++                        tcp_output(sototcpcb(so));
++                        return -1;
++                    }
++                    err = EPIPE;
++                } else if (!shutdown_wr && getpeername(so->s, paddr, &alen) < 0) {
+                     err = errno;
+                 } else {
+                     if (getsockopt(so->s, SOL_SOCKET, SO_ERROR, &err, &elen) < 0) {
+@@ -979,8 +998,21 @@ static void sofcantsendmore(struct socket *so)
+     }
+ }
+ 
++/*
++ * The peer is gone and the guest does not have all of its data yet.  Only
++ * soread() sets both bits: closing one side after the other sets SS_NOFDREF.
++ */
++bool sopeergone(const struct socket *so)
++{
++    return (so->so_state & SS_FCANTRCVMORE) &&
++           (so->so_state & SS_FCANTSENDMORE);
++}
++
+ void sofwdrain(struct socket *so)
+ {
++    if (sopeergone(so)) {
++        return;
++    }
+     if (so->so_rcv.sb_cc)
+         so->so_state |= SS_FWDRAIN;
+     else
+diff --git a/src/socket.h b/src/socket.h
+index b91b775..7929fc1 100644
+--- a/src/socket.h
++++ b/src/socket.h
+@@ -227,6 +227,7 @@ void soisfconnected(register struct socket *);
+  * Set CANTSENDMORE once all data has been write()n
+  */
+ void sofwdrain(struct socket *);
++bool sopeergone(const struct socket *);
+ struct iovec; /* For win32 */
+ /* Prepare iov for storing into the sb */
+ size_t sopreprbuf(struct socket *so, struct iovec *iov, int *np);
+diff --git a/src/tcp_input.c b/src/tcp_input.c
+index 2c1557a..866ae7b 100644
+--- a/src/tcp_input.c
++++ b/src/tcp_input.c
+@@ -1123,6 +1123,12 @@ findso:
+         if (SEQ_LT(tp->snd_nxt, tp->snd_una))
+             tp->snd_nxt = tp->snd_una;
+ 
++        /* The guest has all that the gone peer sent: tell it its data is lost */
++        if (ourfinisacked && sopeergone(so)) {
++            tcp_drop(tp, EPIPE);
++            goto drop;
++        }
++
+         switch (tp->t_state) {
+         /*
+          * In FIN_WAIT_1 STATE in addition to the processing
+diff --git a/test/hostfwdeoftest.c b/test/hostfwdeoftest.c
+new file mode 100644
+index 0000000..f292ed3
+--- /dev/null
++++ b/test/hostfwdeoftest.c
+@@ -0,0 +1,601 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++/*
++ * A host client of a TCP forwarding rule closes its end, and the guest then
++ * sends to it. Data that cannot be written waits in so_rcv and the socket is
++ * polled for writing; slirp must settle the connection, not poll the dead
++ * socket over and over. Each case runs over a unix socket rule, where the
++ * closed peer reports a hang-up, and over a loopback TCP rule, which reports
++ * none and is a control for the full closes:
++ *
++ *  - early: the client sends and closes before the guest answers the SYN;
++ *  - late: the connection is set up and data flows, then the client closes;
++ *  - half: the client sends, half-closes and stops reading, and the guest
++ *    sends until data waits in so_rcv. Nothing is dropped, and once the
++ *    client reads, it gets every byte.
++ *
++ * An argument names one case to run; with none, all run.
++ */
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++
++#include "libslirp.h"
++
++#define GUEST_PORT 7000
++#define GUEST_ISS 1000u
++
++#define TH_FIN 0x01
++#define TH_SYN 0x02
++#define TH_RST 0x04
++#define TH_PSH 0x08
++#define TH_ACK 0x10
++
++static const uint8_t guest_mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
++static const uint8_t host_mac[6] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
++static const uint8_t guest_ip[4] = { 10, 0, 2, 15 };
++static const uint8_t host_ip[4] = { 10, 0, 2, 2 };
++
++static Slirp *slirp;
++static char dir[] = "/tmp/hostfwdeoftest.XXXXXX", path[64];
++
++/* What slirp last sent the guest over TCP, and what the guest has received */
++static struct {
++    bool syn;
++    bool rst;
++    bool fin;
++    uint16_t port;
++    uint32_t rcv_nxt;
++    char data[65536];
++    size_t len;
++} conn;
++
++static void remove_dir(void)
++{
++    if (path[0]) {
++        unlink(path);
++        rmdir(dir);
++        path[0] = '\0';
++    }
++}
++
++static void fail(const char *what)
++{
++    fprintf(stderr, "hostfwdeoftest: %s\n", what);
++    exit(1);
++}
++
++static void expect(bool ok, const char *what)
++{
++    if (!ok) {
++        fail(what);
++    }
++}
++
++static uint32_t sum16(const uint8_t *p, size_t len, uint32_t sum)
++{
++    size_t i;
++
++    for (i = 0; i + 1 < len; i += 2) {
++        sum += (p[i] << 8) | p[i + 1];
++    }
++    if (i < len) {
++        sum += p[i] << 8;
++    }
++    return sum;
++}
++
++static void put_cksum(uint8_t *at, uint32_t sum)
++{
++    while (sum >> 16) {
++        sum = (sum & 0xffff) + (sum >> 16);
++    }
++    sum = ~sum & 0xffff;
++    at[0] = sum >> 8;
++    at[1] = sum;
++}
++
++static void put16(uint8_t *at, uint16_t v)
++{
++    at[0] = v >> 8;
++    at[1] = v;
++}
++
++static void put32(uint8_t *at, uint32_t v)
++{
++    put16(at, v >> 16);
++    put16(at + 2, v);
++}
++
++static uint32_t get32(const uint8_t *at)
++{
++    return ((uint32_t)at[0] << 24) | (at[1] << 16) | (at[2] << 8) | at[3];
++}
++
++static size_t eth_header(uint8_t *f, uint16_t type)
++{
++    memcpy(f, host_mac, 6);
++    memcpy(f + 6, guest_mac, 6);
++    put16(f + 12, type);
++    return 14;
++}
++
++static void guest_arp_announce(void)
++{
++    uint8_t f[42];
++    size_t o = eth_header(f, 0x0806);
++
++    put16(f + o, 1);
++    put16(f + o + 2, 0x0800);
++    f[o + 4] = 6;
++    f[o + 5] = 4;
++    put16(f + o + 6, 1);
++    memcpy(f + o + 8, guest_mac, 6);
++    memcpy(f + o + 14, guest_ip, 4);
++    memset(f + o + 18, 0, 6);
++    memcpy(f + o + 24, host_ip, 4);
++    slirp_input(slirp, f, sizeof(f));
++}
++
++static void guest_tcp(uint8_t flags, uint32_t seq, const char *payload)
++{
++    uint8_t f[14 + 20 + 20 + 64];
++    size_t n = payload ? strlen(payload) : 0, tlen = 20 + n;
++    size_t o = eth_header(f, 0x0800);
++    uint8_t *t;
++    uint32_t sum;
++
++    memset(f + o, 0, 20);
++    f[o] = 0x45;
++    put16(f + o + 2, 20 + tlen);
++    f[o + 8] = 64;
++    f[o + 9] = 6;
++    memcpy(f + o + 12, guest_ip, 4);
++    memcpy(f + o + 16, host_ip, 4);
++    put_cksum(f + o + 10, sum16(f + o, 20, 0));
++    t = f + o + 20;
++    memset(t, 0, 20);
++    put16(t, GUEST_PORT);
++    put16(t + 2, conn.port);
++    put32(t + 4, seq);
++    put32(t + 8, conn.rcv_nxt);
++    t[12] = 5 << 4;
++    t[13] = flags;
++    put16(t + 14, 65535);
++    memcpy(t + 20, payload, n);
++    sum = sum16(guest_ip, 4, sum16(host_ip, 4, 0)) + 6 + tlen;
++    put_cksum(t + 16, sum16(t, tlen, sum));
++    slirp_input(slirp, f, o + 20 + tlen);
++}
++
++static slirp_ssize_t send_packet(const void *buf, size_t len, void *opaque)
++{
++    const uint8_t *f = buf, *t;
++    size_t hl, n;
++
++    if (len < 14 + 20 + 20 || f[12] != 0x08 || f[13] != 0x00 || f[23] != 6) {
++        return len;
++    }
++    hl = (f[14] & 0xf) * 4;
++    t = f + 14 + hl;
++    n = ((f[16] << 8) | f[17]) - hl - (t[12] >> 4) * 4;
++    conn.port = (t[0] << 8) | t[1];
++    conn.rst |= t[13] & TH_RST;
++    if (t[13] & TH_SYN) {
++        conn.syn = true;
++        conn.rcv_nxt = get32(t + 4) + 1;
++    }
++    if (n && get32(t + 4) == conn.rcv_nxt) {
++        expect(conn.len + n <= sizeof(conn.data), "too much data to the guest");
++        memcpy(conn.data + conn.len, t + (t[12] >> 4) * 4, n);
++        conn.len += n;
++        conn.rcv_nxt += n;
++    }
++    if ((t[13] & TH_FIN) && get32(t + 4) + n == conn.rcv_nxt &&
++        !conn.fin) {
++        conn.fin = true;
++        conn.rcv_nxt++;
++    }
++    return len;
++}
++
++static void guest_error(const char *msg, void *opaque)
++{
++}
++
++static int64_t clock_get_ns(void *opaque)
++{
++    struct timespec ts;
++
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
++static void *timer_new_opaque(SlirpTimerId id, void *cb_opaque, void *opaque)
++{
++    return malloc(1);
++}
++
++static void timer_free(void *timer, void *opaque)
++{
++    free(timer);
++}
++
++static void timer_mod(void *timer, int64_t expire_time, void *opaque)
++{
++}
++
++static void register_poll_socket(slirp_os_socket fd, void *opaque)
++{
++}
++
++static void unregister_poll_socket(slirp_os_socket fd, void *opaque)
++{
++}
++
++static void notify(void *opaque)
++{
++}
++
++static const SlirpCb callbacks = {
++    .send_packet = send_packet,
++    .guest_error = guest_error,
++    .clock_get_ns = clock_get_ns,
++    .timer_new_opaque = timer_new_opaque,
++    .timer_free = timer_free,
++    .timer_mod = timer_mod,
++    .register_poll_socket = register_poll_socket,
++    .unregister_poll_socket = unregister_poll_socket,
++    .notify = notify,
++};
++
++static struct pollfd fds[64];
++static int nfds;
++
++static int add_poll(slirp_os_socket fd, int events, void *opaque)
++{
++    expect(nfds < 64, "too many sockets to poll");
++    fds[nfds].fd = fd;
++    fds[nfds].events = (events & SLIRP_POLL_IN ? POLLIN : 0) |
++                       (events & SLIRP_POLL_OUT ? POLLOUT : 0) |
++                       (events & SLIRP_POLL_PRI ? POLLPRI : 0);
++    fds[nfds].revents = 0;
++    return nfds++;
++}
++
++static int get_revents(int idx, void *opaque)
++{
++    short r = fds[idx].revents;
++
++    return (r & POLLIN ? SLIRP_POLL_IN : 0) | (r & POLLOUT ? SLIRP_POLL_OUT : 0) |
++           (r & POLLPRI ? SLIRP_POLL_PRI : 0) | (r & POLLERR ? SLIRP_POLL_ERR : 0) |
++           (r & POLLHUP ? SLIRP_POLL_HUP : 0);
++}
++
++/* One round of slirp's main loop; returns how many of its sockets were ready */
++static int pump(int timeout_ms)
++{
++    uint32_t timeout = timeout_ms;
++    int ready;
++
++    nfds = 0;
++    slirp_pollfds_fill_socket(slirp, &timeout, add_poll, NULL);
++    ready = poll(fds, nfds, timeout_ms);
++    slirp_pollfds_poll(slirp, ready < 0, get_revents, NULL);
++    return ready;
++}
++
++static void pump_until(bool *cond, const char *what)
++{
++    int i;
++
++    for (i = 0; i < 100 && !*cond; i++) {
++        pump(20);
++    }
++    expect(*cond, what);
++}
++
++/*
++ * TCP connections slirp holds, forwarding rules left out, and the bytes the
++ * last one holds for the host (its RecvQ)
++ */
++static int tcp_connections(int *recvq)
++{
++    char *info = slirp_connection_info(slirp), *p;
++    int n = 0;
++
++    for (p = info; (p = strstr(p, "  TCP[")) != NULL; p++) {
++        if (strncmp(p, "  TCP[HOST_FORWARD]", 19) != 0) {
++            n++;
++            if (recvq) {
++                expect(sscanf(p, "%*s %*d %*s %*d %*s %*d %d", recvq) == 1,
++                       "unreadable connection info");
++            }
++        }
++    }
++    free(info);
++    return n;
++}
++
++static int add_forward(bool unix_rule, const char *path, struct sockaddr_storage *h,
++                       socklen_t *hlen)
++{
++    struct sockaddr_in g = { .sin_family = AF_INET, .sin_port = htons(GUEST_PORT) };
++    int tries;
++
++    memcpy(&g.sin_addr, guest_ip, 4);
++    for (tries = 0; tries < 20; tries++) {
++        memset(h, 0, sizeof(*h));
++        if (unix_rule) {
++            struct sockaddr_un *sun = (struct sockaddr_un *)h;
++
++            sun->sun_family = AF_UNIX;
++            snprintf(sun->sun_path, sizeof(sun->sun_path), "%s", path);
++            *hlen = sizeof(*sun);
++        } else {
++            struct sockaddr_in *sin = (struct sockaddr_in *)h;
++            socklen_t len = sizeof(*sin);
++            int s = socket(AF_INET, SOCK_STREAM, 0);
++
++            /* Learn a free port, then give it to the forwarding rule. */
++            sin->sin_family = AF_INET;
++            sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++            expect(s >= 0 && bind(s, (struct sockaddr *)sin, len) == 0 &&
++                       getsockname(s, (struct sockaddr *)sin, &len) == 0,
++                   "no free port");
++            close(s);
++            *hlen = sizeof(*sin);
++        }
++        if (slirp_add_hostxfwd(slirp, (struct sockaddr *)h, *hlen,
++                               (struct sockaddr *)&g, sizeof(g), 0) == 0) {
++            return 0;
++        }
++    }
++    fail("no forwarding rule");
++    return -1;
++}
++
++enum close_case { EARLY, LATE, HALF, PENDING, PENDING_FIN };
++
++/* What the client sends before it closes in the pending cases */
++#define PENDING_LEN 50000u
++
++/* The byte at offset i of what the guest sends in the half case */
++static char pattern(size_t i)
++{
++    return 'a' + (i / 60) % 26;
++}
++
++/*
++ * The guest sends 60-byte segments to a client that half-closed and does not
++ * read, until data waits in so_rcv, then the client reads it all.
++ */
++static void half_close_queue(int client)
++{
++    size_t sent = 0, got = 0, i;
++    int queued = 0;
++    int64_t deadline;
++    char seg[61], buf[65536];
++    ssize_t n;
++
++    while (queued == 0) {
++        expect(sent < (64u << 20), "the guest's data never waited in so_rcv");
++        for (i = 0; i < 60; i++) {
++            seg[i] = pattern(sent + i);
++        }
++        seg[60] = '\0';
++        guest_tcp(TH_ACK | TH_PSH, GUEST_ISS + 1 + sent, seg);
++        sent += 60;
++        expect(tcp_connections(&queued) == 1, "the connection was dropped");
++    }
++
++    for (i = 0; i < 50; i++) {
++        pump(10);
++    }
++    expect(tcp_connections(NULL) == 1,
++           "the connection to a half-closed client was dropped");
++    expect(!conn.rst, "the guest was reset by a half-closed client");
++
++    deadline = clock_get_ns(NULL) + 30 * 1000000000LL;
++    while (got < sent) {
++        struct pollfd p = { .fd = client, .events = POLLIN };
++
++        expect(clock_get_ns(NULL) < deadline,
++               "a half-closed client did not get all of the guest's data");
++        pump(0);
++        if (poll(&p, 1, 10) <= 0) {
++            continue;
++        }
++        n = read(client, buf, sizeof(buf));
++        expect(n > 0, "a half-closed client's read ended early");
++        for (i = 0; i < (size_t)n; i++) {
++            expect(buf[i] == pattern(got + i),
++                   "a half-closed client got other data than the guest sent");
++        }
++        got += n;
++    }
++    expect(!conn.rst, "the guest was reset by a half-closed client");
++}
++
++/*
++ * The client sent PENDING_LEN bytes and closed, and the guest has only some of
++ * them when it sends data of its own, which can go nowhere. It must still get
++ * all of the client's bytes and their end, and only then a reset.
++ */
++static void pending_data(bool guest_closes)
++{
++    uint32_t seq = GUEST_ISS + 1;
++    int i, busy = 0;
++
++    for (i = 0; i < 5; i++) {
++        pump(5);
++    }
++    expect(conn.len < PENDING_LEN, "no data of the client's is pending");
++    guest_tcp(TH_ACK | TH_PSH, seq, "first");
++    seq += 5;
++    pump(5);
++    guest_tcp(TH_ACK | TH_PSH, seq, "second");
++    seq += 6;
++    if (guest_closes) {
++        guest_tcp(TH_ACK | TH_FIN, seq, NULL);
++        seq++;
++    }
++    for (i = 0; i < 1000 && !conn.fin && !conn.rst; i++) {
++        if (pump(1) > 0) {
++            busy++;
++        }
++        guest_tcp(TH_ACK, seq, NULL);
++    }
++    expect(conn.len == PENDING_LEN, "the guest lost data the client had sent");
++    for (i = 0; i < (int)PENDING_LEN; i++) {
++        expect(conn.data[i] == pattern(i),
++               "the guest got other data than the client sent");
++    }
++    expect(conn.fin, "the client's end did not reach the guest");
++    expect(busy < 20, "slirp keeps polling a socket whose client is gone");
++    guest_tcp(TH_ACK, seq, NULL);
++    expect(conn.rst, "the guest was not told its data was lost");
++    expect(tcp_connections(NULL) == 0,
++           "the connection to a gone unix client was not closed");
++}
++
++/*
++ * The client's socket buffer may hold less than it sends (8 KB on macOS), so
++ * slirp has to read while the client writes.
++ */
++static void client_sends(int client, const char *data, size_t len)
++{
++    size_t sent = 0;
++    int i;
++
++    expect(fcntl(client, F_SETFL, O_NONBLOCK) == 0, "client fcntl");
++    for (i = 0; i < 1000 && sent < len; i++) {
++        ssize_t n = write(client, data + sent, len - sent);
++
++        expect(n > 0 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)),
++               "client write");
++        if (n > 0) {
++            sent += n;
++        }
++        pump(5);
++    }
++    expect(sent == len, "slirp did not read all that the client sent");
++}
++
++static void run(bool unix_rule, enum close_case c)
++{
++    SlirpConfig config = {
++        .version = SLIRP_CONFIG_VERSION_MAX,
++        .in_enabled = true,
++        .vnetwork.s_addr = htonl(0x0a000200),
++        .vnetmask.s_addr = htonl(0xffffff00),
++        .vhost.s_addr = htonl(0x0a000202),
++        .vdhcp_start.s_addr = htonl(0x0a00020f),
++        .vnameserver.s_addr = htonl(0x0a000203),
++    };
++    struct sockaddr_storage h;
++    socklen_t hlen;
++    int client, i, busy;
++
++    memset(&conn, 0, sizeof(conn));
++    strcpy(dir + strlen(dir) - 6, "XXXXXX");
++    expect(mkdtemp(dir) != NULL, "mkdtemp");
++    snprintf(path, sizeof(path), "%s/fwd.sock", dir);
++    slirp = slirp_new(&config, &callbacks, NULL);
++    guest_arp_announce();
++    add_forward(unix_rule, path, &h, &hlen);
++
++    client = socket(h.ss_family, SOCK_STREAM, 0);
++    expect(client >= 0 && connect(client, (struct sockaddr *)&h, hlen) == 0,
++           "connect to the forwarding rule");
++    pump_until(&conn.syn, "no SYN reached the guest");
++
++    if (c == LATE) {
++        guest_tcp(TH_SYN | TH_ACK, GUEST_ISS, NULL);
++        expect(write(client, "hello", 5) == 5, "client write");
++        for (i = 0; i < 100 && conn.len < 5; i++) {
++            pump(20);
++        }
++        expect(conn.len == 5, "the client's data did not reach the guest");
++        close(client);
++    } else if (c == PENDING || c == PENDING_FIN) {
++        static char sent[PENDING_LEN];
++
++        for (i = 0; i < (int)PENDING_LEN; i++) {
++            sent[i] = pattern(i);
++        }
++        guest_tcp(TH_SYN | TH_ACK, GUEST_ISS, NULL);
++        client_sends(client, sent, PENDING_LEN);
++        close(client);
++        pending_data(c == PENDING_FIN);
++        slirp_cleanup(slirp);
++        remove_dir();
++        return;
++    } else {
++        /* The client gives up before the guest answers. */
++        expect(write(client, "hello", 5) == 5, "client write");
++        if (c == HALF) {
++            expect(shutdown(client, SHUT_WR) == 0, "client shutdown");
++        } else {
++            close(client);
++        }
++        guest_tcp(TH_SYN | TH_ACK, GUEST_ISS, NULL);
++    }
++    pump_until(&conn.fin, "the client's data and end did not reach the guest");
++    expect(conn.len == 5 && memcmp(conn.data, "hello", 5) == 0,
++           "the guest got other data than the client sent");
++
++    if (c == HALF) {
++        half_close_queue(client);
++        close(client);
++    } else {
++        guest_tcp(TH_ACK | TH_PSH, GUEST_ISS + 1, "world");
++        busy = 0;
++        for (i = 0; i < 50; i++) {
++            if (pump(10) > 0) {
++                busy++;
++            }
++        }
++        expect(busy < 5, "slirp keeps polling a socket whose client is gone");
++        if (unix_rule) {
++            expect(tcp_connections(NULL) == 0,
++                   "the connection to a gone unix client was not closed");
++            expect(conn.rst, "the guest was not told the client is gone");
++        }
++    }
++
++    slirp_cleanup(slirp);
++    remove_dir();
++}
++
++int main(int argc, char *argv[])
++{
++    static const char *const names[] = { "early", "late", "half", "pending",
++                                        "pending-fin" };
++    int c;
++
++    /* As in QEMU: a write to a gone peer fails with EPIPE, not a signal. */
++    signal(SIGPIPE, SIG_IGN);
++    atexit(remove_dir);
++    for (c = EARLY; c <= PENDING_FIN; c++) {
++        if (argc < 2 || strcmp(argv[1], names[c]) == 0) {
++            run(true, c);
++            /* A TCP client's kernel resets the connection itself. */
++            if (c <= HALF) {
++                run(false, c);
++            }
++        }
++    }
++    return 0;
++}

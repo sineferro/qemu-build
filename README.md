@@ -42,6 +42,8 @@ message says what it changes and why.
 | `0034` | `i2c-extern`: an I2C target that a program outside QEMU plays, over a socket |
 | `0035` | Aspeed I2C, old register mode: another master reads from the firmware, and the firmware refuses a byte |
 | `0036` | `i2c-extern-controller`: an I2C controller that a program outside QEMU plays, such as a host that sends IPMI over SMBus |
+| `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
+| `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 
 ## How the patches were written
 
@@ -302,6 +304,12 @@ revision to download) with one that names the pinned commit, and applies
 meson took libslirp from there and its version string carries the `-qemu-build` suffix,
 and `smoke` fails if any binary loads a shared libslirp.
 
+With `-netdev user,restrict=on`, `slirp/0001` lets the guest answer a UDP forwarding rule,
+but only the host peer that last sent to the forwarded port: an earlier sender cannot be
+answered, and with two UDP rules to the same guest port only one rule's peer can be. A rule
+bound to `0.0.0.0` makes any sender on the network, spoofed ones included, the peer the guest
+may answer, so bind UDP forwards to the loopback (`hostfwd=udp:127.0.0.1:...`).
+
 Left off: TPM (nothing relies on it yet; it has no dependency, so it can be added
 with `--enable-tpm`), VNC, GTK and SDL (headless), vhost-user, io_uring and Linux AIO,
 zstd, gnutls (QEMU itself does no TLS; HTTPS boot is in the firmware), capstone,
@@ -366,7 +374,9 @@ details go to `logs/smoke-<tag>.log`. It checks:
   complex interrupt patch), `aspeed-emmc-test` (arm, added by the SDHCI and eMMC patches),
   `aspeed-ftgmac100-test` (arm, added by the FTGMAC100 patch), `aspeed-i2c-extern-test` (arm,
   added by the I2C target patch) and `aspeed-i2c-extern-controller-test` (arm, added by the I2C
-  controller patch).
+  controller patch);
+- libslirp's `restrictedudptest` and `hostfwdeoftest`, added by the libslirp patches
+  `slirp/0001` and `slirp/0002`. They drive libslirp through its API, with no QEMU.
 
 ### Functional tests
 
