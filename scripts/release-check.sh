@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Runs an unpacked release on the system it is on, which needs nothing but its C library.
+# Runs an unpacked release on the system it is on, which needs nothing but its C library (on macOS,
+# nothing but the system).
 # Usage: sh release-check.sh <unpacked release directory>
 # Needs a POSIX shell and diff (a bare Rocky Linux 9 image lacks diff: install diffutils).
 # The checks below are called through check(), which shellcheck cannot follow.
@@ -12,6 +13,25 @@ R=$(cd "$R" && pwd -P)
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 fail=0
+OS=$(uname -s)
+
+# macOS has no timeout(1), and the Mac this runs on may have no coreutils: the command is killed
+# after the given seconds. Its standard input is passed on through fd 3, as a background job's is not.
+if ! command -v timeout >/dev/null 2>&1; then
+	timeout() { # seconds command...
+		s=$1
+		shift
+		exec 3<&0
+		"$@" <&3 3<&- &
+		tp=$!
+		(sleep "$s" && kill -9 "$tp") </dev/null >/dev/null 2>&1 &
+		tw=$!
+		tr=0
+		wait "$tp" || tr=$?
+		kill "$tw" 2>/dev/null || true
+		return "$tr"
+	}
+fi
 
 check() { # description, then command
 	d=$1
@@ -46,11 +66,20 @@ qemu-system-x86_64'
 # QEMU builds it on x86_64 only.
 [ "$(uname -m)" != x86_64 ] || BIN="$BIN qemu-vmsr-helper"
 LIBEXEC='qemu-bridge-helper'
+# The bridge, persistent reservation and MSR helpers are Linux's.
+if [ "$OS" = Darwin ]; then
+	BIN='qemu-edid qemu-img qemu-io qemu-nbd qemu-storage-daemon qemu-system-aarch64 qemu-system-arm qemu-system-x86_64'
+	LIBEXEC=
+fi
 
 has_exactly() { # directory, names
 	ls -A "$R/$1" >"$W/have"
 	printf '%s\n' "$2" | tr ' ' '\n' | sort >"$W/want"
 	sort "$W/have" | diff "$W/want" -
+}
+
+none_in() { # directory
+	[ ! -e "$R/$1" ] || [ -z "$(ls -A "$R/$1")" ]
 }
 
 # qemu-edid has no --version, and qemu-vmsr-helper checks for an Intel CPU, then for RAPL (which a virtual
@@ -71,9 +100,16 @@ compresses() {
 		"$R/bin/qemu-img" check "$W/a.qcow2"
 }
 
-echo "libc: $(getconf GNU_LIBC_VERSION)"
+case $OS in
+Darwin) echo "macos: $(sw_vers -productVersion) $(uname -m)" ;;
+*) echo "libc: $(getconf GNU_LIBC_VERSION)" ;;
+esac
 check "bin holds the binaries the build installs" has_exactly bin "$BIN"
-check "libexec holds the binaries the build installs" has_exactly libexec "$LIBEXEC"
+if [ -n "$LIBEXEC" ]; then
+	check "libexec holds the binaries the build installs" has_exactly libexec "$LIBEXEC"
+else
+	check "libexec holds nothing" none_in libexec
+fi
 for b in $BIN; do
 	check "$b starts" starts "$R/bin/$b"
 done
@@ -81,9 +117,19 @@ for b in $LIBEXEC; do
 	check "$b starts" starts "$R/libexec/$b"
 done
 check "arm ast2600-evb runs (QMP status)" qmp_runs qemu-system-arm -M ast2600-evb
-check "arm ast2600-evb runs sandboxed, with user networking and usb-redir" qmp_runs qemu-system-arm -M ast2600-evb \
-	-sandbox on -nic user -chardev null,id=ur0 -device usb-redir,chardev=ur0,bus=usb-bus.0
+# seccomp, behind -sandbox, is Linux's.
+if [ "$OS" = Darwin ]; then
+	check "arm ast2600-evb runs with user networking and usb-redir" qmp_runs qemu-system-arm -M ast2600-evb \
+		-nic user -chardev null,id=ur0 -device usb-redir,chardev=ur0,bus=usb-bus.0
+else
+	check "arm ast2600-evb runs sandboxed, with user networking and usb-redir" qmp_runs qemu-system-arm -M ast2600-evb \
+		-sandbox on -nic user -chardev null,id=ur0 -device usb-redir,chardev=ur0,bus=usb-bus.0
+fi
 check "aarch64 virt runs" qmp_runs qemu-system-aarch64 -M virt -cpu max
 check "x86_64 finds its firmware in the unpacked tree" finds_firmware
 check "qemu-img writes and checks a compressed qcow2" compresses
+# Apple silicon runs no unsigned code: the signature must survive packing and unpacking.
+if [ "$OS" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
+	for b in $BIN; do check "$b carries a valid code signature" codesign -v "$R/bin/$b"; done
+fi
 exit "$fail"

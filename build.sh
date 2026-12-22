@@ -18,8 +18,35 @@ export PATH
 
 die() { echo "build.sh: $*" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
-# The release is named for the system it runs on.
-PLATFORM=linux-$(uname -m)
+# macOS builds with Apple's toolchain and, for what build.sh needs of GNU, Homebrew's coreutils, gnu-tar and
+# gpatch. The release is named for the system it runs on.
+OS=$(uname -s)
+case $OS in
+Linux)
+	PLATFORM=linux-$(uname -m)
+	GTAR="tar"
+	PATCH="patch"
+	TIMEOUT="timeout"
+	SYM=
+	BUILD_DEPS=$STATIC_DEPS
+	;;
+Darwin)
+	PLATFORM=macos-$(uname -m)
+	GTAR=gtar
+	PATCH=gpatch
+	TIMEOUT=gtimeout
+	# Mach-O prefixes C symbols with an underscore.
+	SYM=_
+	# seccomp is Linux's.
+	BUILD_DEPS=
+	for d in $STATIC_DEPS; do [ "$d" = libseccomp ] || BUILD_DEPS="$BUILD_DEPS $d"; done
+	MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN
+	export MACOSX_DEPLOYMENT_TARGET
+	sha256sum() { shasum -a 256 "$@"; }
+	timeout() { "$TIMEOUT" "$@"; }
+	;;
+*) die "unsupported system: $OS" ;;
+esac
 
 check_sha() {
 	[ -f "$1" ] || die "missing file: $1"
@@ -98,16 +125,20 @@ configure_flags() {
 		"--prefix=$OUT" \
 		"--target-list=$TARGETS" \
 		--disable-download \
-		--without-default-features \
-		--enable-kvm \
+		--without-default-features
+	# KVM, seccomp and vhost are Linux's. On macOS the build is headless and runs on TCG.
+	case $OS in
+	Linux) echo --enable-kvm ;;
+	Darwin) printf '%s\n' --disable-cocoa --disable-coreaudio ;;
+	esac
+	printf '%s\n' \
 		--enable-tcg \
 		--enable-slirp \
 		-Dforce_fallback_for=slirp \
 		-Dslirp:default_library=static \
-		"-Dslirp:version_suffix=$SLIRP_SUFFIX" \
-		--enable-seccomp \
-		--enable-vhost-kernel \
-		--enable-vhost-net \
+		"-Dslirp:version_suffix=$SLIRP_SUFFIX"
+	[ "$OS" != Linux ] || printf '%s\n' --enable-seccomp --enable-vhost-kernel --enable-vhost-net
+	printf '%s\n' \
 		--enable-fdt=internal \
 		--enable-pixman \
 		--enable-tools \
@@ -168,6 +199,10 @@ do_fetch() {
 		fetch_file "$(dep "$d" URL)" "$(dep_tarball "$d")"
 		verify_or_remove "$(dep_tarball "$d")" "$(dep "$d" SHA256)"
 	done
+	# Fetched everywhere, so that the one source archive covers the macOS releases too.
+	mkdir -p "$(dirname "$(dep_tarball proxyintl)")"
+	fetch_file "$PROXYINTL_URL" "$(dep_tarball proxyintl)"
+	verify_or_remove "$(dep_tarball proxyintl)" "$PROXYINTL_SHA256"
 	if [ ! -d "$DDL/.git" ]; then
 		rm -rf "$DDL"
 		mkdir -p "$DDL"
@@ -219,7 +254,7 @@ apply_series() { # series file, tree, log
 	for p in $(series "$1"); do
 		pd=$(dirname "$1")
 		echo "== $pd/$p $(sha "$pd/$p")" >>"$3"
-		if ! patch -p1 -N --fuzz=0 --batch --no-backup-if-mismatch -d "$2" -i "$ROOT/$pd/$p" >>"$3" 2>&1; then
+		if ! "$PATCH" -p1 -N --fuzz=0 --batch --no-backup-if-mismatch -d "$2" -i "$ROOT/$pd/$p" >>"$3" 2>&1; then
 			rm -rf "$SRC"
 			die "patch $pd/$p does not apply cleanly (see logs/patch-$TAG.log); source tree removed"
 		fi
@@ -271,12 +306,13 @@ do_prepare() {
 # prefix, here and in configure, so no library is taken from the host but the C library.
 do_deps() {
 	[ -x "$MESON" ] && [ -x tools/bin/ninja ] || die "no meson or ninja; run ./build.sh tools"
-	for d in $STATIC_DEPS; do check_sha "$(dep_tarball "$d")" "$(dep "$d" SHA256)"; done
+	for d in $BUILD_DEPS; do check_sha "$(dep_tarball "$d")" "$(dep "$d" SHA256)"; done
+	[ "$OS" != Darwin ] || check_sha "$(dep_tarball proxyintl)" "$PROXYINTL_SHA256"
 	DW=$ROOT/deps/$TAG-src
 	rm -rf "$DP" "$DW"
 	mkdir -p "$DW"
 	trap 'rm -rf "$DP" "$DW"' EXIT
-	for d in $STATIC_DEPS; do
+	for d in $BUILD_DEPS; do
 		mkdir "$DW/$d"
 		tar -xf "$(dep_tarball "$d")" -C "$DW/$d" --strip-components=1
 		(
@@ -316,7 +352,19 @@ build_libffi() { autotools_dep --disable-docs --disable-multi-os-directory; }
 build_pcre2() { autotools_dep; }
 
 build_glib() {
-	meson_dep -Dauto_features=disabled -Dtests=false -Dxattr=false && cp COPYING "$DP/LICENSE.glib"
+	[ "$OS" != Darwin ] || glib_libintl || return 1
+	meson_dep -Dauto_features=disabled -Dtests=false -Dxattr=false && cp COPYING "$DP/LICENSE.glib" &&
+		{ [ "$OS" != Darwin ] || cp "subprojects/proxy-libintl-$PROXYINTL_VERSION/COPYING" "$DP/LICENSE.proxy-libintl"; }
+}
+
+# macOS's C library has no gettext, so glib falls back to its proxy-libintl wrap, a stub that it
+# links in. The wrap pins the same sha256 as the manifest; meson takes the tarball from the
+# package cache, checks it against the wrap and downloads nothing.
+glib_libintl() {
+	grep -qx "source_hash = $PROXYINTL_SHA256" subprojects/proxy-libintl.wrap &&
+		grep -qx "directory = proxy-libintl-$PROXYINTL_VERSION" subprojects/proxy-libintl.wrap &&
+		mkdir -p subprojects/packagecache &&
+		cp "$(dep_tarball proxyintl)" "subprojects/packagecache/$(basename "$PROXYINTL_URL")"
 }
 
 build_pixman() {
@@ -355,8 +403,10 @@ do_configure() {
 		"$LOGS/configure-$TAG.log" || die "configure did not take libslirp from subprojects/slirp"
 	grep -q "^#define SLIRP_VERSION_STRING \"$LIBSLIRP_VERSION$SLIRP_SUFFIX\"\$" \
 		"$BLD/subprojects/slirp/libslirp-version.h" || die "configure did not set libslirp's version suffix"
+	seccomp="libseccomp $LIBSECCOMP_VERSION"
+	[ "$OS" = Linux ] || seccomp=
 	for p in "glib-2.0 $GLIB_VERSION" "pixman-1 $PIXMAN_VERSION" "zlib $ZLIB_VERSION" \
-		"libseccomp $LIBSECCOMP_VERSION" "libusbredirparser-0.5 $USBREDIR_VERSION"; do
+		${seccomp:+"$seccomp"} "libusbredirparser-0.5 $USBREDIR_VERSION"; do
 		grep -q "^Run-time dependency ${p% *} found: YES ${p#* }\$" "$LOGS/configure-$TAG.log" ||
 			die "configure did not find ${p% *} ${p#* } in deps/$TAG"
 	done
@@ -404,12 +454,18 @@ write_record() {
 	echo "ninja: $NINJA_VERSION from $NINJA_URL sha256 $(sha "$NDL/ninja-$NINJA_VERSION.tar.gz")"
 	echo "dtc: $DTC_URL commit $DTC_COMMIT"
 	echo "libslirp: $LIBSLIRP_VERSION from $LIBSLIRP_URL sha256 $(sha "$STAR"), commit $LIBSLIRP_COMMIT, linked statically, version string $LIBSLIRP_VERSION$SLIRP_SUFFIX"
-	for d in $STATIC_DEPS; do
+	for d in $BUILD_DEPS; do
 		case $d in libffi | pcre2) how="built for glib, not linked" ;; *) how="linked statically" ;; esac
 		echo "$d: $(dep "$d" VERSION) from $(dep "$d" URL) sha256 $(sha "$(dep_tarball "$d")"), $how"
 	done
 	echo "host: $(uname -srm)"
-	echo "libc: $(getconf GNU_LIBC_VERSION)"
+	case $OS in
+	Linux) echo "libc: $(getconf GNU_LIBC_VERSION)" ;;
+	Darwin)
+		echo "proxy-libintl: $PROXYINTL_VERSION from $PROXYINTL_URL sha256 $(sha "$(dep_tarball proxyintl)"), built by glib, linked statically"
+		echo "macos: $(sw_vers -productVersion), sdk $(xcrun --show-sdk-version), deployment target $MACOSX_DEPLOYMENT_TARGET"
+		;;
+	esac
 	echo "cc: $(cc --version | head -n 1)"
 	echo "python: $(python3 --version)"
 	echo "configure: $TREE/configure $(tr '\n' ' ' <"$BLD/configure-flags")"
@@ -481,14 +537,67 @@ only_libc() {
 # Static linking takes only the objects a binary uses: QEMU uses neither GClosure's libffi marshaller nor GRegex.
 no_ffi_pcre2() {
 	for b in "$OUT"/bin/* "$OUT"/libexec/*; do
+		# QEMU installs nothing in libexec on macOS; release-check.sh holds the exact lists.
+		[ "$OS" = Linux ] || [ "$b" != "$OUT/libexec/*" ] || continue
 		[ -f "$b" ] || { echo "no binary at $b" && return 1; }
 		nm "$b" >"$ST/nm" || return 1
-		grep -q ' T main$' "$ST/nm" || { echo "$(basename "$b") has no symbol table" && return 1; }
-		! grep -q -e ' ffi_' -e ' pcre2_' "$ST/nm" || { echo "$(basename "$b") links libffi or pcre2" && return 1; }
+		grep -q " T ${SYM}main$" "$ST/nm" || { echo "$(basename "$b") has no symbol table" && return 1; }
+		! grep -q -e " ${SYM}ffi_" -e " ${SYM}pcre2_" "$ST/nm" || { echo "$(basename "$b") links libffi or pcre2" && return 1; }
 	done
 }
 
 vsort() { sort -t. -k1,1n -k2,2n -k3,3n; }
+
+# The macOS checks cover bin and libexec like the Linux ones, but libexec is empty there.
+# A macOS release carries every library but the system's: libSystem, the few dylibs QEMU, glib and
+# libslirp take from it (resolv, iconv, objc, util) and Apple's frameworks. The static zlib, libffi and
+# everything from Homebrew or elsewhere must not appear.
+only_system_libs() {
+	for b in "$OUT"/bin/* "$OUT"/libexec/*; do
+		[ "$b" != "$OUT/libexec/*" ] || continue
+		[ -f "$b" ] || { echo "no binary at $b" && return 1; }
+		otool -L "$b" >"$ST/otool" || return 1
+		awk 'NR > 1 { print $1 }' "$ST/otool" >"$ST/libs"
+		[ -s "$ST/libs" ] || { echo "otool lists no library for $(basename "$b")" && return 1; }
+		while read -r l; do
+			case $l in
+			/usr/lib/libSystem.B.dylib | /usr/lib/libresolv.9.dylib | /usr/lib/libiconv.2.dylib | \
+				/usr/lib/libobjc.A.dylib | /usr/lib/libutil.dylib) ;;
+			/System/Library/Frameworks/*.framework/*) ;;
+			*) echo "$(basename "$b") needs $l" && return 1 ;;
+			esac
+		done <"$ST/libs"
+	done
+}
+
+macos_min() {
+	for b in "$OUT"/bin/* "$OUT"/libexec/*; do
+		[ "$b" != "$OUT/libexec/*" ] || continue
+		[ -f "$b" ] || { echo "no binary at $b" && return 1; }
+		otool -l "$b" >"$ST/loads" || return 1
+		m=$(awk '$1 == "cmd" { f = $2 == "LC_BUILD_VERSION" } f && $1 == "minos" { print $2; exit }' "$ST/loads")
+		echo "$(basename "$b") needs macOS ${m:-(none)}"
+		[ -n "$m" ] && [ "$(printf '%s\n' "$m" "$MACOS_MIN" | vsort | tail -n 1)" = "$MACOS_MIN" ] || return 1
+	done
+}
+
+# minos above shows only the target asked for: ld links an object or a library built for a newer macOS with
+# no more than a warning, which ld64 and ld-prime word differently but both as "built for newer".
+no_newer_objects() {
+	for l in "$LOGS/build-$TAG.log" "$LOGS"/deps-*-"$TAG.log"; do
+		[ -f "$l" ] || { echo "no log at $l" && return 1; }
+		! grep -i 'warning.*built for newer' "$l" || { echo "in $(basename "$l")" && return 1; }
+	done
+}
+
+# Apple silicon runs no unsigned code; the linker signs ad hoc, and QEMU's install must not break it.
+signed() {
+	for b in "$OUT"/bin/* "$OUT"/libexec/*; do
+		[ "$b" != "$OUT/libexec/*" ] || continue
+		[ -f "$b" ] || { echo "no binary at $b" && return 1; }
+		codesign -v "$b" || { echo "$(basename "$b") has no valid signature" && return 1; }
+	done
+}
 
 # A GLIBC_ name that is no release, such as GLIBC_ABI_DT_RELR or GLIBC_PRIVATE, needs more than a version.
 libc_max() {
@@ -520,7 +629,7 @@ version_is() { "$1" --version | head -n 1 | grep -q "version $QEMU_VERSION"; }
 arm_runs() {
 	qmp_script | timeout 60 "$OUT/bin/qemu-system-arm" -M ast2600-evb -display none -serial null \
 		-monitor none -qmp stdio >"$ST/arm-qmp.out" 2>&1
-	grep -o '"status": "running"\|R15=[0-9a-f]*' "$ST/arm-qmp.out" | head -n 2
+	grep -oE '"status": "running"|R15=[0-9a-f]*' "$ST/arm-qmp.out" | head -n 2
 	grep -q '"status": "running"' "$ST/arm-qmp.out" && grep -q 'R15=' "$ST/arm-qmp.out"
 }
 
@@ -588,15 +697,25 @@ do_smoke() {
 		"$OUT/bin/qemu-system-aarch64" -M help >"$ST/a64-mach" 2>&1
 		"$OUT/bin/qemu-system-arm" -device help >"$ST/arm-dev" 2>&1
 		"$OUT/bin/qemu-system-arm" -M help >"$ST/arm-mach" 2>&1
-		check "no binary loads a shared libslirp" no_shared_slirp
-		check "no binary needs a shared library but the C library's" only_libc
-		check "no binary needs a C library symbol newer than GLIBC_$GLIBC_MAX" libc_max
+		# The vfio-user client builds on QEMU's VFIO PCI code, which is Linux's.
+		vfio_user='"vfio-user-pci"'
+		[ "$OS" = Linux ] || vfio_user=
+		if [ "$OS" = Linux ]; then
+			check "no binary loads a shared libslirp" no_shared_slirp
+			check "no binary needs a shared library but the C library's" only_libc
+			check "no binary needs a C library symbol newer than GLIBC_$GLIBC_MAX" libc_max
+		else
+			check "no binary links a library but the system's" only_system_libs
+			check "no binary needs a macOS newer than $MACOS_MIN" macos_min
+			check "ld linked nothing built for a macOS newer than $MACOS_MIN" no_newer_objects
+			[ "$(uname -m)" != arm64 ] || check "every binary carries a valid code signature" signed
+		fi
 		check "no binary links libffi or pcre2" no_ffi_pcre2
-		check "x86_64 devices" has_lines "$ST/x86-dev" '"vfio-user-pci"' '"isa-ipmi-kcs"' '"ipmi-bmc-extern"' \
+		check "x86_64 devices" has_lines "$ST/x86-dev" ${vfio_user:+"$vfio_user"} '"isa-ipmi-kcs"' '"ipmi-bmc-extern"' \
 			'"pxb-pcie"' '"usb-net"' '"igb"' '"virtio-net-pci"' '"qemu-xhci"' '"pcie-root-port"' '"x3130-upstream"' \
 			'"usb-redir"'
 		check "x86_64 machines" has_lines "$ST/x86-mach" '^q35 '
-		check "aarch64 devices" has_lines "$ST/a64-dev" '"vfio-user-pci"' '"usb-net"' '"pcie-root-port"' \
+		check "aarch64 devices" has_lines "$ST/a64-dev" ${vfio_user:+"$vfio_user"} '"usb-net"' '"pcie-root-port"' \
 			'"pci-ipmi-kcs"' '"ipmi-bmc-extern"' '"ipmi-bmc-sim"' \
 			'"usb-redir"'
 		check "aarch64 virt realizes pci-ipmi-kcs with ipmi-bmc-extern" a64_ipmi
@@ -649,7 +768,7 @@ do_functional() {
 	for t in $FUNCTIONAL_TESTS; do
 		if (cd "$FT" && env QEMU_TEST_QEMU_BINARY="$OUT/bin/qemu-system-${t%%/*}" MESON_BUILD_ROOT="$FT" \
 			QEMU_TEST_CACHE_DIR="$ROOT/dl/functional" PYTHONPATH="$TREE/python:$TREE/tests/functional" \
-			timeout -s KILL 1800 "$BLD/pyvenv/bin/python3" "$TREE/tests/functional/$t") >"$FT/out" 2>&1; then
+			"$TIMEOUT" -s KILL 1800 "$BLD/pyvenv/bin/python3" "$TREE/tests/functional/$t") >"$FT/out" 2>&1; then
 			if grep -q '^ok .*# SKIP' "$FT/out"; then r=skip; else r=ok; fi
 		else
 			r=FAIL
@@ -681,7 +800,7 @@ git_w() { git -C "$RW" -c user.name=qemu-build -c user.email=qemu-build@localhos
 # roms/ holds firmware sources (about half the tree); patches do not touch it.
 import_tree() { # tarball message
 	git_w rm -rq --ignore-unmatch .
-	tar -xJf "$1" -C "$RW" --strip-components=1 --anchored --no-wildcards-match-slash --exclude='*/roms'
+	"$GTAR" -xJf "$1" -C "$RW" --strip-components=1 --anchored --no-wildcards-match-slash --exclude='*/roms'
 	git_w add -A -f .
 	git_w commit -q -m "$2"
 }
@@ -772,7 +891,7 @@ do_package() {
 	git archive --prefix="$name-source/" HEAD | tar -x -C "$PT"
 	mkdir "$PT/$name-source/dl"
 	cp -R "$QDL" "$NDL" "$DDL" "$SDL" "$PT/$name-source/dl/"
-	for d in $STATIC_DEPS; do cp -R "$(dirname "$(dep_tarball "$d")")" "$PT/$name-source/dl/"; done
+	for d in $STATIC_DEPS proxyintl; do cp -R "$(dirname "$(dep_tarball "$d")")" "$PT/$name-source/dl/"; done
 	pack "$PT/$name-source" "$name-source"
 	(cd dist && sha256sum -- *.tar.xz >SHA256SUMS)
 	# The binaries must find their firmware wherever the archive is unpacked.
@@ -789,7 +908,7 @@ do_package() {
 pack() { # directory name [tar option...]
 	dir=$1 base=$2
 	shift 2
-	tar -c --sort=name --owner=0 --group=0 --numeric-owner "$@" \
+	"$GTAR" -c --sort=name --owner=0 --group=0 --numeric-owner "$@" \
 		-C "$(dirname "$dir")" --transform="flags=r;s,^$(basename "$dir"),$base," "$(basename "$dir")" |
 		xz -T "$JOBS" >"dist/$base.tar.xz"
 }

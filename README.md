@@ -2,7 +2,7 @@
 
 A pinned, verified build of QEMU for emulating servers and their management controllers
 (BMCs), with a patch queue on top. It builds the x86_64, aarch64 and arm system emulators on
-Linux. This is not a QEMU project, and QEMU's maintainers do not support it.
+Linux and macOS. This is not a QEMU project, and QEMU's maintainers do not support it.
 
 It is made for [tyto](https://github.com/sineferro/tyto), a BMC simulator, which will run its
 virtual hosts and emulated controllers on it. It needs nothing from tyto and works on its own.
@@ -11,6 +11,12 @@ Every input is pinned by hash or commit, the QEMU tarball's signature is checked
 build itself uses no network. Each build records what went into it. The binaries carry their
 libraries, built from pinned releases, and need nothing from the system they run on but its C
 library: a release runs on any x86_64 or aarch64 Linux with glibc 2.34 or newer.
+
+| Platform | Release archive | Runs on |
+|---|---|---|
+| Linux x86_64 | `-linux-x86_64` | glibc 2.34 or newer |
+| Linux aarch64 | `-linux-aarch64` | glibc 2.34 or newer |
+| macOS arm64 (Apple silicon) | `-macos-arm64` | macOS 13.0 or newer; unsigned, see "macOS" |
 
 ## What the patches add
 
@@ -65,7 +71,7 @@ Everything fetched or built lives in gitignored directories here:
 
 | Directory | Holds |
 |---|---|
-| `dl/` | Verified downloads: the QEMU tarball and signature, the ninja source, the dtc checkout, the libslirp tarball, the static libraries' tarballs |
+| `dl/` | Verified downloads: the QEMU tarball and signature, the ninja source, the dtc checkout, the libslirp tarball, the static libraries' tarballs, proxy-libintl's |
 | `tools/` | ninja, bootstrapped from the pinned source, and `tools/meson`, a venv with the meson wheel QEMU bundles |
 | `deps/<tag>/` | The static libraries, built and installed for this tag |
 | `src/<tag>/` | The unpacked, patched source tree |
@@ -81,6 +87,7 @@ of the sha256 over the lines `<patch name> <patch sha256>` (in series order), th
 `slirp/<patch name> <patch sha256>` for the libslirp series, then
 `devices/<file> <sha256>` for each device set, then `libslirp <tarball sha256>`, then
 `<library> <tarball sha256>` for each static library. `./build.sh tag` prints the current tag.
+It is the same on every system, so the Linux and macOS archives of one commit share it.
 
 ## Build
 
@@ -139,6 +146,59 @@ timestamp model adds nothing here, because ninja already handles incremental
 compilation. The Makefile has no dependencies between targets. Each step starts from a clean
 directory, so a stale tree cannot be mistaken for a verified one.
 
+### macOS
+
+The same steps build a macOS release, on Apple silicon (`uname -m` names the archive, so an Intel
+Mac builds `-macos-x86_64`, which CI does not build or test). The host needs Xcode's command line
+tools, python3 (3.11 or newer; 3.9 and 3.10, such as the command line tools' own, also need `tomli`
+from pip), and from Homebrew:
+
+```
+brew install pkgconf coreutils gnu-tar gpatch gnupg xz
+```
+
+`build.sh` uses `gtimeout`, `gtar` (for `package` and `worktree`) and `gpatch` from them, and
+`shasum -a 256` for sha256. As on Linux, meson and ninja come from the QEMU tarball and the
+pinned source, and every library but the system's is built from source.
+
+On an Intel Mac, Homebrew lives in `/usr/local`, where the compiler and the linker look by default,
+so a static `.a` of a library from there can be linked in without a word, and `otool`, which lists
+only dynamic libraries, cannot see it. Build on Apple silicon, whose Homebrew is in
+`/opt/homebrew`, or keep Homebrew's `/usr/local` out of those paths.
+
+What differs on macOS:
+
+- KVM, seccomp and vhost are Linux interfaces, so `--enable-kvm`, `--enable-seccomp`,
+  `--enable-vhost-kernel` and `--enable-vhost-net` are left out, libseccomp is not built, and
+  `-sandbox` is not available. The build is headless (`--disable-cocoa --disable-coreaudio`) and
+  runs on TCG. HVF is not enabled, so no binary carries the hypervisor entitlement.
+  QEMU's VFIO code is Linux's too, so the macOS binaries have no `vfio-user-pci`.
+- macOS's C library has no gettext, so glib links in proxy-libintl, the libintl stub its own
+  build falls back to (`PROXYINTL_*` in `manifest`, checked against glib's wrap).
+- `MACOS_MIN` (13.0) is the deployment target of everything built. QEMU guards the newer macOS
+  interfaces it uses, all of them in HVF, which is off, and glib needs 10.13, so nothing in the
+  build asks for more. The floor is not proven yet: `smoke` checks that the binaries ask for no
+  more than 13.0, and releases are run only on the CI runner's macOS, not on 13.0 itself.
+- `smoke` swaps the ELF checks for `otool`: each binary may link only `libSystem` and the
+  system's `libresolv`, `libiconv`, `libobjc` and `libutil` from `/usr/lib`, and Apple's
+  frameworks under `/System/Library/Frameworks`; no binary may need a macOS newer than
+  `MACOS_MIN` (`minos` of `LC_BUILD_VERSION`); and on arm64 every binary must carry a valid code
+  signature (`codesign -v`). It also fails if the build's or the libraries' logs hold ld's warning
+  that an object or library was built for a newer macOS, which ld links with no more than that.
+- Even headless, the binaries link Apple's AppKit and Foundation, among other frameworks: the
+  static glib needs them. The list of allowed `/usr/lib` libraries is a first guess, and a system
+  library it leaves out, such as `/usr/lib/libc++.1.dylib`, fails `smoke`; the first CI run may
+  show one to add.
+
+The binaries are signed ad hoc by the linker, which Apple silicon requires, and nothing else:
+they are not signed with a Developer ID and not notarized, which needs an Apple Developer
+account. A browser marks a download with the quarantine attribute, and tar passes it on to the
+files it unpacks, so Gatekeeper refuses the binaries until it is removed from the unpacked tree:
+
+```
+xattr -dr com.apple.quarantine qemu-build-<tag>-macos-arm64
+```
+
 ### What fetch verifies
 
 All network access of a build happens in `fetch`; only the optional functional tests download
@@ -161,6 +221,9 @@ meson cannot pull a wrap or a PyPI package behind the pins.
   when it was pinned. `prepare` also checks the version in its `meson.build`.
 - The static libraries: each release tarball's sha256 must equal `<LIBRARY>_SHA256`. Each
   was checked against the digest or signature its project publishes when it was pinned.
+- proxy-libintl (macOS only, fetched everywhere for the source archive): the sha256 must equal
+  `PROXYINTL_SHA256`, which glib's `subprojects/proxy-libintl.wrap` pins too; meson checks the
+  tarball against the wrap again when glib uses it.
 
 ### Configure flags
 
@@ -205,10 +268,11 @@ at its pinned version. QEMU's `--static` is not used, as it links the C library 
 | glib | 2.90.3 | LGPL-2.1-or-later | yes |
 | pixman | 0.46.4 | MIT | yes |
 | zlib | 1.3.2 | Zlib | yes |
-| libseccomp | 2.6.2 | LGPL-2.1-only | yes |
+| libseccomp | 2.6.2 | LGPL-2.1-only | yes, on Linux; not built on macOS |
 | usbredir (libusbredirparser) | 0.15.0 | LGPL-2.1-or-later | yes |
 | libffi | 3.8.3 | MIT | no: glib needs it to build |
 | pcre2 | 10.50 | BSD-3-Clause, with an exception for binaries | no: glib needs it to build |
+| proxy-libintl | 0.5 | LGPL-2.0-or-later | on macOS only: glib's libintl |
 
 glib is built with every optional feature off. usbredir's host library and test client need
 libusb, and QEMU uses only the parser, so `deps` drops them from its build. Static linking takes
@@ -408,7 +472,15 @@ Never share `src/` or `build/`: two builds of one tag would corrupt each other.
   container (glibc 2.34), then `smoke`, `functional` and `package`. A push to `main` keeps the
   archives for 7 days.
 - `build-aarch64`: the same build on a GitHub arm64 runner, in the same container image.
-- `release-smoke`: each packed release, on a runner of its architecture, unpacked and run by `scripts/release-check.sh` on
+- `build-macos`: the same build on a GitHub macOS arm64 runner, with the Homebrew packages above,
+  then `smoke` and `package`. It has not run yet: the first CI run will show what macOS still needs.
+- `release-smoke-macos`: the packed macOS release on a fresh runner, quarantined as a download is,
+  unpacked, the attribute removed as above, and run by `scripts/release-check.sh` against the macOS
+  list of binaries (no Linux helpers, an empty `libexec`); it skips the sandboxed run and checks
+  each binary's signature. The runner has Homebrew packages of its own, so it is `smoke`'s `otool`
+  check that shows a release needs none of them.
+- `release-smoke`: each packed Linux release, on a runner of its architecture, unpacked and run by
+  `scripts/release-check.sh` on
   Ubuntu 22.04 and Debian 13, with nothing added to their images: the release holds the binaries
   the build installs, each starts, `ast2600-evb` and `virt` run (one sandboxed, with user
   networking and `usb-redir`), and `qemu-img` writes a compressed image. Those images carry their
@@ -417,7 +489,7 @@ Never share `src/` or `build/`: two builds of one tag would corrupt each other.
   The script needs a POSIX shell and `diff`, which those images have; the bare Rocky Linux 9
   image has no `diff` until `diffutils` is installed.
 - `release`: on a pushed tag `<qemu version>-sineferro-<n>`, the same builds, then a draft release with
-  the Linux and source archives, their checksums and a build provenance attestation.
+  the Linux, macOS and source archives, their checksums and a build provenance attestation.
 
 None of it needs `/dev/kvm`: the firmware check falls back to TCG without it.
 
@@ -453,10 +525,10 @@ LGPL-2.1 and BSD. Other components carry their own licences:
 
 - dtc: GPL-2.0 or BSD-2-Clause;
 - libslirp: BSD-3-Clause, with some files under MIT; `LICENSE.libslirp` holds the notices;
-- glib, usbredir's parser (LGPL-2.1-or-later), libseccomp (LGPL-2.1-only), pixman (MIT) and
-  zlib (Zlib), linked statically; `LICENSE.<library>` holds each licence. The LGPL lets a
-  GPL-2.0 program link them statically when the recipient can relink it with a changed
-  library: the source archive below is the complete corresponding source of the whole, every
+- glib, usbredir's parser (LGPL-2.1-or-later), libseccomp (LGPL-2.1-only, Linux),
+  proxy-libintl (LGPL-2.0-or-later, macOS), pixman (MIT) and zlib (Zlib), linked statically;
+  `LICENSE.<library>` holds each licence. The LGPL lets a GPL-2.0 program link them statically
+  when the recipient can relink it with a changed library: the source archive below is the complete corresponding source of the whole, every
   library's tarball included, and rebuilds the binaries;
 - the bundled edk2 firmware: BSD-2-Clause-Patent plus the licences in
   `share/qemu/edk2-licenses.txt`;
@@ -469,13 +541,14 @@ Before you pass any binary from `out/` to somebody else, provide the complete co
 source with it, under GPL-2.0 section 3. `make package` writes both, and they belong together
 (section 3(a)):
 
-- `qemu-build-<tag>-linux-x86_64.tar.xz` (or `-linux-aarch64`): the installed tree, with `LICENSE`, `LICENSE.libslirp`,
-  `LICENSE.<library>`, `BUILD-RECORD` and `SMOKE`.
+- `qemu-build-<tag>-linux-x86_64.tar.xz` (or `-linux-aarch64`, `-macos-arm64`): the installed tree,
+  with `LICENSE`, `LICENSE.libslirp`, `LICENSE.<library>`, `BUILD-RECORD` and `SMOKE`.
   It runs from wherever it is unpacked. It leaves out `share/qemu/firmware/`, whose
   descriptors name absolute paths.
 - `qemu-build-<tag>-source.tar.xz`: this repository at the commit that was built, with the
   QEMU tarball and its signature, the dtc source, the libslirp tarball, the static libraries'
-  tarballs and the ninja source in `dl/`. Its `./build.sh all` rebuilds the binaries with no
+  tarballs, the proxy-libintl tarball and the ninja source in `dl/`. It is the same for every
+  system's archive of a commit. Its `./build.sh all` rebuilds the binaries with no
   network, on a host set up as in "Build".
 - `SHA256SUMS`.
 

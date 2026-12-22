@@ -60,6 +60,17 @@ USBREDIR_VERSION=0.15.0
 USBREDIR_URL=https://www.spice-space.org/download/usbredir/usbredir-0.15.0.tar.xz
 USBREDIR_SHA256=6dc2a380277688a068191245dac2ab7063a552999d8ac3ad8e841c10ff050961
 
+# macOS only: its C library has no gettext, so glib builds and links in this libintl stub, its own
+# fallback. glib's subprojects/proxy-libintl.wrap pins the same sha256, so the glib tarball's hash
+# already covers it and it stays out of the tag. Fetched on every system for the source archive.
+PROXYINTL_VERSION=0.5
+PROXYINTL_URL=https://github.com/mesonbuild/wrapdb/releases/download/proxy-libintl_0.5-1/proxy-libintl-0.5.tar.gz
+PROXYINTL_SHA256=f7a1cbd7579baaf575c66f9d99fb6295e9b0684a28b095967cfda17857595303
+
 # The newest C library symbol version a binary may need: a release runs on glibc 2.34 and
 # later, so it is built on a glibc 2.34 system (README.md, "Build").
 GLIBC_MAX=2.34
+
+# The oldest macOS a macOS release runs on: binaries are built with this deployment target, and
+# smoke fails on one that needs a newer macOS (README.md, "macOS").
+MACOS_MIN=13.0
