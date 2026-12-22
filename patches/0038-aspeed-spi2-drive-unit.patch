@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Mon, 21 Dec 2026 21:46:34 -0500
+Subject: [PATCH] hw/arm/aspeed: give the second SPI controller's flash a unit
+ of its own
+
+The flash chips of an ASPEED machine take their -drive if=mtd units in
+order: the FMC's chips 0 to num_cs - 1, then the first SPI controller's
+chip num_cs. The second SPI controller's chip takes unit num_cs2, which
+is meant as its number of chips. On gb200nvl-bmc, the one machine with a
+chip there, num_cs is 2 and num_cs2 is 1, so that chip takes unit 1, the
+FMC's second chip's. With two or more mtd drives the machine aborts at
+startup, since the drive is already in use, so its second boot chip
+cannot have an image of its own, nor can the SPI controllers' chips.
+
+Give the second SPI controller's chips the units after the first's,
+num_cs + 1 on, and take num_cs2 as their number. The FMC and the first
+SPI controller keep their units on every machine, and the units of
+gb200nvl-bmc are now 0 and 1 for the FMC, 2 for the first SPI controller
+and 3 for the second.
+
+A new qtest starts gb200nvl-bmc with four images, each marked at offset
+0, and reads each chip through its flash window.
+---
+ hw/arm/aspeed.c                       |  3 +-
+ tests/qtest/aspeed-flash-drive-test.c | 81 +++++++++++++++++++++++++++
+ tests/qtest/meson.build               |  1 +
+ 3 files changed, 84 insertions(+), 1 deletion(-)
+ create mode 100644 tests/qtest/aspeed-flash-drive-test.c
+
+diff --git a/hw/arm/aspeed.c b/hw/arm/aspeed.c
+index 9244ce2..a54dc39 100644
+--- a/hw/arm/aspeed.c
++++ b/hw/arm/aspeed.c
+@@ -196,7 +196,8 @@ static void aspeed_machine_init(MachineState *machine)
+                               bmc->spi_model ? bmc->spi_model : amc->spi_model,
+                               1, amc->num_cs);
+         aspeed_board_init_flashes(&bmc->soc->spi[1],
+-                                  amc->spi2_model, 1, amc->num_cs2);
++                                  amc->spi2_model, amc->num_cs2,
++                                  amc->num_cs + 1);
+     }
+ 
+     if (machine->kernel_filename && sc->num_cpus > 1) {
+diff --git a/tests/qtest/aspeed-flash-drive-test.c b/tests/qtest/aspeed-flash-drive-test.c
+new file mode 100644
+index 0000000..9c6806e
+--- /dev/null
++++ b/tests/qtest/aspeed-flash-drive-test.c
+@@ -0,0 +1,81 @@
++/*
++ * QTest testcase for the -drive if=mtd units of the ASPEED flash chips
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Each chip of the machine gets an image of its own, marked at offset 0,
++ * and is read back through its controller's flash window in read mode,
++ * the mode the controllers reset to.
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++
++#define FLASH_SIZE (64 * 1024 * 1024)
++
++typedef struct Chip {
++    const char *name;
++    uint64_t window;
++} Chip;
++
++/* In -drive if=mtd unit order */
++static const Chip gb200nvl_chips[] = {
++    { "fmc cs0", 0x20000000 },
++    { "fmc cs1", 0x28000000 },
++    { "spi1 cs0", 0x30000000 },
++    { "spi2 cs0", 0x50000000 },
++};
++
++static void test_gb200nvl_drives(void)
++{
++    size_t n = ARRAY_SIZE(gb200nvl_chips);
++    char *path[ARRAY_SIZE(gb200nvl_chips)];
++    g_autoptr(GString) args = g_string_new("-machine gb200nvl-bmc");
++    QTestState *s;
++    size_t i;
++
++    for (i = 0; i < n; i++) {
++        uint8_t mark[16];
++        int fd;
++
++        fd = g_file_open_tmp("qtest.flash-drive.XXXXXX", &path[i], NULL);
++        g_assert(fd >= 0);
++        g_assert(ftruncate(fd, FLASH_SIZE) == 0);
++        memset(mark, 0xa0 + i, sizeof(mark));
++        g_assert(pwrite(fd, mark, sizeof(mark), 0) == sizeof(mark));
++        close(fd);
++        g_string_append_printf(args,
++                               " -drive file=%s,format=raw,if=mtd,unit=%zu",
++                               path[i], i);
++    }
++
++    s = qtest_init(args->str);
++
++    for (i = 0; i < n; i++) {
++        uint8_t got[16];
++        size_t j;
++
++        qtest_memread(s, gb200nvl_chips[i].window, got, sizeof(got));
++        for (j = 0; j < sizeof(got); j++) {
++            if (got[j] != 0xa0 + i) {
++                g_test_message("%s reads 0x%02x, not image %zu's 0x%02zx",
++                               gb200nvl_chips[i].name, got[j], i, 0xa0 + i);
++                g_test_fail();
++                break;
++            }
++        }
++    }
++
++    qtest_quit(s);
++    for (i = 0; i < n; i++) {
++        unlink(path[i]);
++        g_free(path[i]);
++    }
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/ast2600/flash-drive/gb200nvl", test_gb200nvl_drives);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index c53da59..373b070 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -227,6 +227,7 @@ qtests_npcm8xx = \
+ qtests_aspeed = \
+   ['aspeed_gpio-test',
+    'aspeed-emmc-test',
++   'aspeed-flash-drive-test',
+    'aspeed-ftgmac100-test',
+    'aspeed-i2c-extern-test',
+    'aspeed-i2c-extern-controller-test',

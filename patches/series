@@ -37,3 +37,4 @@
 0035-aspeed-i2c-target-transmit.patch
 0036-i2c-extern-controller.patch
 0037-i2c-start-unanswered.patch
+0038-aspeed-spi2-drive-unit.patch
