@@ -43,6 +43,7 @@ message says what it changes and why.
 | `0035` | Aspeed I2C, old register mode: another master reads from the firmware, and the firmware refuses a byte |
 | `0036` | `i2c-extern-controller`: an I2C controller that a program outside QEMU plays, such as a host that sends IPMI over SMBus |
 | `0037` | A trace event, `i2c_start_unanswered`, for an I2C start that no device answers, with its bus and address |
+| `0038` | A fix to the ASPEED machines' `-drive if=mtd` units: the second SPI controller's flash (on `gb200nvl-bmc`) takes a unit of its own, after the first SPI controller's, instead of the FMC's second chip's |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 
@@ -374,8 +375,8 @@ details go to `logs/smoke-<tag>.log`. It checks:
   added by the virtual hub patch), `aspeed-pcie-intx-test` (arm, added by the PCIe root
   complex interrupt patch), `aspeed-emmc-test` (arm, added by the SDHCI and eMMC patches),
   `aspeed-ftgmac100-test` (arm, added by the FTGMAC100 patch), `aspeed-i2c-extern-test` (arm,
-  added by the I2C target patch) and `aspeed-i2c-extern-controller-test` (arm, added by the I2C
-  controller patch);
+  added by the I2C target patch), `aspeed-i2c-extern-controller-test` (arm, added by the I2C
+  controller patch) and `aspeed-flash-drive-test` (arm, added by the flash drive unit patch);
 - libslirp's `restrictedudptest` and `hostfwdeoftest`, added by the libslirp patches
   `slirp/0001` and `slirp/0002`. They drive libslirp through its API, with no QEMU.
 
