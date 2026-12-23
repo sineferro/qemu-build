@@ -16,7 +16,9 @@ library: a release runs on any x86_64 or aarch64 Linux with glibc 2.34 or newer.
 |---|---|---|
 | Linux x86_64 | `-linux-x86_64` | glibc 2.34 or newer |
 | Linux aarch64 | `-linux-aarch64` | glibc 2.34 or newer |
-| macOS arm64 (Apple silicon) | `-macos-arm64` | macOS 13.0 or newer; unsigned, see "macOS" |
+
+There is no macOS release. `build.sh` has support for building one on Apple silicon, not yet tested in CI:
+see "macOS".
 
 ## What the patches add
 
@@ -157,7 +159,10 @@ directory, so a stale tree cannot be mistaken for a verified one.
 
 ### macOS
 
-The same steps build a macOS release, on Apple silicon (`uname -m` names the archive, so an Intel
+No macOS archive is published, and CI has not yet built one: its macOS jobs are run by hand, and no
+runner has been free for them.
+
+The same steps are meant to build a macOS release, on Apple silicon (`uname -m` names the archive, so an Intel
 Mac builds `-macos-x86_64`, which CI does not build or test). The host needs Xcode's command line
 tools, python3 (3.11 or newer; 3.9 and 3.10, such as the command line tools' own, also need `tomli`
 from pip), and from Homebrew:
@@ -187,7 +192,7 @@ What differs on macOS:
 - `MACOS_MIN` (13.0) is the deployment target of everything built. QEMU guards the newer macOS
   interfaces it uses, all of them in HVF, which is off, and glib needs 10.13, so nothing in the
   build asks for more. The floor is not proven yet: `smoke` checks that the binaries ask for no
-  more than 13.0, and releases are run only on the CI runner's macOS, not on 13.0 itself.
+  more than 13.0, and the CI job would run a release only on its runner's macOS, not on 13.0 itself.
 - `smoke` swaps the ELF checks for `otool`: each binary may link only `libSystem` and the
   system's `libresolv`, `libiconv`, `libobjc` and `libutil` from `/usr/lib`, and Apple's
   frameworks under `/System/Library/Frameworks`; no binary may need a macOS newer than
@@ -490,9 +495,11 @@ Never share `src/` or `build/`: two builds of one tag would corrupt each other.
   container (glibc 2.34), then `smoke`, `functional` and `package`. A push to `main` keeps the
   archives for 7 days.
 - `build-aarch64`: the same build on a GitHub arm64 runner, in the same container image.
-- `build-macos`: the same build on a GitHub macOS arm64 runner, with the Homebrew packages above,
-  then `smoke` and `package`. It has not run yet: the first CI run will show what macOS still needs.
-- `release-smoke-macos`: the packed macOS release on a fresh runner, quarantined as a download is,
+- `build-macos`, in the `macos` workflow: the same build on a GitHub macOS arm64 runner, with the
+  Homebrew packages above, then `smoke` and `package`. The workflow is run by hand only, and no pull
+  request or release waits for it, because GitHub often has no such runner free. It has not run yet:
+  the first run will show what macOS still needs.
+- `release-smoke-macos`, in the same workflow: the packed macOS release on a fresh runner, quarantined as a download is,
   unpacked, the attribute removed as above, and run by `scripts/release-check.sh` against the macOS
   list of binaries (no Linux helpers, an empty `libexec`); it skips the sandboxed run and checks
   each binary's signature. The runner has Homebrew packages of its own, so it is `smoke`'s `otool`
@@ -507,7 +514,7 @@ Never share `src/` or `build/`: two builds of one tag would corrupt each other.
   The script needs a POSIX shell and `diff`, which those images have; the bare Rocky Linux 9
   image has no `diff` until `diffutils` is installed.
 - `release`: on a pushed tag `<qemu version>-sineferro-<n>`, the same builds, then a draft release with
-  the Linux, macOS and source archives, their checksums and a build provenance attestation.
+  the Linux and source archives, their checksums and a build provenance attestation.
 
 None of it needs `/dev/kvm`: the firmware check falls back to TCG without it.
 

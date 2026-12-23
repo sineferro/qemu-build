@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: macos
+# The macOS build, by hand only: GitHub often has no macOS arm64 runner free and cancels a job that waits too long,
+# which would fail every pull request's build and stop a release.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build-macos:
+    # Apple's toolchain, with the GNU tools build.sh needs from Homebrew. Only arm64 is built; an Intel
+    # runner would be one more matrix entry.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: build dependencies
+        run: brew install pkgconf coreutils gnu-tar gpatch gnupg xz
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dl
+          key: dl-build-macos-${{ hashFiles('manifest', 'keys/**') }}
+      - name: build and smoke test
+        run: make all JOBS="$(sysctl -n hw.ncpu)"
+      - name: package
+        run: make package JOBS="$(sysctl -n hw.ncpu)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs-macos-${{ matrix.arch }}
+          path: logs
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/*-macos-${{ matrix.arch }}.tar.xz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+  release-smoke-macos:
+    # The packed release on a fresh runner, run as a download is: quarantined, unpacked, then the attribute
+    # removed. The runner has Homebrew packages of its own, so it is smoke's otool check, not this job, that
+    # shows a release needs none.
+    needs: build-macos
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: release
+      # A browser quarantines what it downloads, and tar passes the attribute on to what it unpacks, so
+      # Gatekeeper refuses the binaries until it is removed.
+      - name: unpack
+        run: |
+          a=$(echo release/*-macos-*.tar.xz)
+          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$a"
+          mkdir unpacked
+          tar -xJf "$a" -C unpacked
+          xattr -p com.apple.quarantine unpacked/*/bin/qemu-img
+          xattr -dr com.apple.quarantine unpacked
+      - name: run the release
+        run: sh scripts/release-check.sh "$(echo "$PWD"/unpacked/*)"
