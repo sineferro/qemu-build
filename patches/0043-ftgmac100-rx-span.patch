@@ -1,0 +1,555 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Tue, 22 Dec 2026 14:19:36 -0500
+Subject: [PATCH] hw/net/ftgmac100: receive a frame over several RX buffers
+
+A frame longer than RBSR never reaches the driver. After the first
+buffer, the receive loop asks ftgmac100_can_receive(), which looks at
+the descriptor the frame started in, not the one it is about to use.
+That descriptor is now marked ready, so the frame is cut off with
+"Unexpected packet": the driver finds a descriptor with FRS and no LRS,
+and no RPKT_BUF interrupt. A driver that sets RBSR below the largest
+frame loses every large frame.
+
+Drop that check: the loop already stops on a descriptor that is still
+the driver's. With frames now reaching a second buffer, two more faults
+of that path show:
+
+- When the FCS straddles two buffers, the length of the last one
+  underflows and the model copies far past the frame. The buffers now
+  get the frame's data and then the FCS, each split where it falls.
+
+- When the free descriptors run out partway, the frame is cut short and
+  the descriptors already written stay with the driver, FRS set and no
+  LRS. Drivers that take a frame in several buffers read on from the
+  first descriptor without looking at RXPKT_RDY, into descriptors they
+  own. The model now checks first that the ring has a free descriptor
+  for each buffer. If not, it drops the whole frame with NO_RXBUF,
+  writes no descriptor and keeps its place in the ring. That walk also
+  stops at the ring's head the second time round, so a misconfigured
+  ring is not counted twice.
+
+The first descriptor is written after the others, so that a driver
+polling RXPKT_RDY on another vCPU never finds the first buffer ready
+before the rest of the frame.
+
+The broadcast, multicast and frame-too-long status was set on the last
+descriptor only. Older Linux ftgmac100 drivers, which take a frame in
+several buffers, read the status from the first descriptor, so it is
+now set on both. A frame in one buffer sees no change.
+
+With VLAN tag removal, the first buffer got the frame without its tag but
+a length that still counted it, which would leave four stale bytes in the
+middle of a frame over several buffers. The tag now leaves the frame
+before the split, so the lengths count what was written. This shortens
+the length reported for a tagged frame in one buffer by four too, where
+the stale bytes sat before the FCS.
+
+The new test receives frames over three descriptors with RBSR at 512,
+waits for the first descriptor, and checks each descriptor's flags and
+length, the frame and its FCS as reassembled, and RPKT_BUF. It also
+checks both ways of running out: a descriptor still held by the driver,
+and a ring shorter than the frame.
+
+Another case receives a tagged frame with tag removal, over two buffers
+and in one, and checks the lengths, the tag and the data.
+---
+ hw/net/ftgmac100.c                  | 130 +++++++++++----
+ tests/qtest/aspeed-ftgmac100-test.c | 239 ++++++++++++++++++++++++++--
+ 2 files changed, 322 insertions(+), 47 deletions(-)
+
+diff --git a/hw/net/ftgmac100.c b/hw/net/ftgmac100.c
+index 7625188..0f8f329 100644
+--- a/hw/net/ftgmac100.c
++++ b/hw/net/ftgmac100.c
+@@ -1027,18 +1027,65 @@ static int ftgmac100_filter(FTGMAC100State *s, const uint8_t *buf, size_t len)
+     return 1;
+ }
+ 
++/*
++ * A frame is written only when the ring holds a free descriptor for each of
++ * its buffers, so that a driver never finds part of a frame. A misconfigured
++ * ring may never lead back to rx_descriptor, so the walk also ends when it
++ * reaches the ring's head a second time, before counting a descriptor twice.
++ */
++static bool ftgmac100_rx_fits(FTGMAC100State *s, size_t size)
++{
++    uint64_t addr = s->rx_descriptor;
++    bool seen_head = false;
++    FTGMAC100Desc bd;
++
++    if (!s->rbsr) {
++        return false;
++    }
++    for (;;) {
++        if (addr == s->rx_ring) {
++            if (seen_head) {
++                return false;
++            }
++            seen_head = true;
++        }
++        if (ftgmac100_read_bd(&bd, addr) ||
++            (bd.des0 & FTGMAC100_RXDES0_RXPKT_RDY)) {
++            return false;
++        }
++        if (size <= s->rbsr) {
++            return true;
++        }
++        size -= s->rbsr;
++        if (bd.des0 & s->rxdes0_edorr) {
++            addr = s->rx_ring;
++        } else {
++            addr += FTGMAC100_DBLAC_RXDES_SIZE(s->dblac);
++        }
++        if (addr == s->rx_descriptor) {
++            return false;
++        }
++    }
++}
++
+ static ssize_t ftgmac100_receive(NetClientState *nc, const uint8_t *buf,
+                                  size_t len)
+ {
+     FTGMAC100State *s = FTGMAC100(qemu_get_nic_opaque(nc));
+     FTGMAC100Desc bd;
++    FTGMAC100Desc first_bd = {};
+     uint32_t flags = 0;
+     uint64_t addr;
++    uint64_t first_addr;
+     uint32_t crc;
+     uint64_t buf_addr = 0;
+     uint8_t *crc_ptr;
+     uint32_t buf_len;
++    uint32_t data_len;
+     size_t size = len;
++    size_t data_left;
++    uint32_t vlan = 0;
++    g_autofree uint8_t *untagged = NULL;
+     uint32_t first = FTGMAC100_RXDES0_FRS;
+     uint16_t proto = be16_to_cpu(PKT_GET_ETH_HDR(buf)->h_proto);
+     int max_frame_size = ftgmac100_max_frame_size(s, proto);
+@@ -1076,14 +1123,30 @@ static ssize_t ftgmac100_receive(NetClientState *nc, const uint8_t *buf,
+         break;
+     }
+ 
+-    s->isr |= FTGMAC100_INT_RPKT_FIFO;
+-    addr = s->rx_descriptor;
+-    while (size > 0) {
+-        if (!ftgmac100_can_receive(nc)) {
+-            qemu_log_mask(LOG_GUEST_ERROR, "%s: Unexpected packet\n", __func__);
+-            return -1;
++    if (proto == ETH_P_VLAN && len >= 18) {
++        vlan = lduw_be_p(buf + 14) | FTGMAC100_RXDES1_VLANTAG_AVAIL;
++        if (s->maccr & FTGMAC100_MACCR_RM_VLAN) {
++            /* Before the split, so that each length is what is written */
++            untagged = g_malloc(len - 4);
++            memcpy(untagged, buf, 12);
++            memcpy(untagged + 12, buf + 16, len - 16);
++            buf = untagged;
++            size -= 4;
+         }
++    }
++    data_left = size - 4;
+ 
++    s->isr |= FTGMAC100_INT_RPKT_FIFO;
++    if (!ftgmac100_rx_fits(s, size)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: no free descriptors for frame\n",
++                      __func__);
++        s->isr |= FTGMAC100_INT_NO_RXBUF;
++        ftgmac100_update_irq(s);
++        return len;
++    }
++    first_addr = s->rx_descriptor;
++    addr = first_addr;
++    while (size > 0) {
+         if (ftgmac100_read_bd(&bd, addr) ||
+             (bd.des0 & FTGMAC100_RXDES0_RXPKT_RDY)) {
+             /* No descriptors available.  Bail out.  */
+@@ -1098,49 +1161,44 @@ static ssize_t ftgmac100_receive(NetClientState *nc, const uint8_t *buf,
+         bd.des0 |= buf_len & 0x3fff;
+         size -= buf_len;
+ 
+-        /* The last 4 bytes are the CRC.  */
+-        if (size < 4) {
+-            buf_len += size - 4;
+-        }
++        /* The last 4 bytes are the CRC, which may span two buffers.  */
++        data_len = MIN(buf_len, data_left);
+ 
+         buf_addr = bd.des3;
+         if (s->dma64) {
+             buf_addr = deposit64(buf_addr, 32, 32,
+                                  FTGMAC100_RXDES2_RXBUF_BADR_HI(bd.des2));
+         }
+-        if (first && proto == ETH_P_VLAN && buf_len >= 18) {
+-            bd.des1 = lduw_be_p(buf + 14) | FTGMAC100_RXDES1_VLANTAG_AVAIL;
+-
+-            if (s->maccr & FTGMAC100_MACCR_RM_VLAN) {
+-                dma_memory_write(&address_space_memory, buf_addr, buf, 12,
+-                                 MEMTXATTRS_UNSPECIFIED);
+-                dma_memory_write(&address_space_memory, buf_addr + 12,
+-                                 buf + 16, buf_len - 16,
+-                                 MEMTXATTRS_UNSPECIFIED);
+-            } else {
+-                dma_memory_write(&address_space_memory, buf_addr, buf,
+-                                 buf_len, MEMTXATTRS_UNSPECIFIED);
+-            }
+-        } else {
+-            bd.des1 = 0;
+-            dma_memory_write(&address_space_memory, buf_addr, buf, buf_len,
++        bd.des1 = first ? vlan : 0;
++        dma_memory_write(&address_space_memory, buf_addr, buf, data_len,
++                         MEMTXATTRS_UNSPECIFIED);
++        buf += data_len;
++        data_left -= data_len;
++        if (data_len < buf_len) {
++            dma_memory_write(&address_space_memory, buf_addr + data_len,
++                             crc_ptr, buf_len - data_len,
+                              MEMTXATTRS_UNSPECIFIED);
+-        }
+-        buf += buf_len;
+-        if (size < 4) {
+-            dma_memory_write(&address_space_memory, buf_addr + buf_len,
+-                             crc_ptr, 4 - size, MEMTXATTRS_UNSPECIFIED);
+-            crc_ptr += 4 - size;
++            crc_ptr += buf_len - data_len;
+         }
+ 
++        /* Drivers that take frames in several buffers read the status here */
++        if (first) {
++            bd.des0 |= flags;
++        }
+         bd.des0 |= first | FTGMAC100_RXDES0_RXPKT_RDY;
+-        first = 0;
+         if (size == 0) {
+             /* Last buffer in frame.  */
+             bd.des0 |= flags | FTGMAC100_RXDES0_LRS;
+             s->isr |= FTGMAC100_INT_RPKT_BUF;
+         }
+-        if (ftgmac100_write_bd(&bd, addr)) {
++        if (first) {
++            /*
++             * The first descriptor goes to the driver last: a driver polling
++             * on another vCPU must not find it ready before the rest.
++             */
++            first_bd = bd;
++            first = 0;
++        } else if (ftgmac100_write_bd(&bd, addr)) {
+             s->isr |= FTGMAC100_INT_AHB_ERR;
+             break;
+         }
+@@ -1150,6 +1208,10 @@ static ssize_t ftgmac100_receive(NetClientState *nc, const uint8_t *buf,
+             addr += FTGMAC100_DBLAC_RXDES_SIZE(s->dblac);
+         }
+     }
++    if (!first && ftgmac100_write_bd(&first_bd, first_addr)) {
++        s->isr |= FTGMAC100_INT_AHB_ERR;
++        addr = first_addr;
++    }
+     s->rx_descriptor = addr;
+ 
+     ftgmac100_update_irq(s);
+diff --git a/tests/qtest/aspeed-ftgmac100-test.c b/tests/qtest/aspeed-ftgmac100-test.c
+index 987bf8b..235f76d 100644
+--- a/tests/qtest/aspeed-ftgmac100-test.c
++++ b/tests/qtest/aspeed-ftgmac100-test.c
+@@ -10,12 +10,16 @@
+ 
+ #define MAC0_BASE       0x1e660000
+ 
++#define ISR             0x00
++#define ISR_RPKT_BUF    (1u << 0)
++#define ISR_NO_RXBUF    (1u << 2)
+ #define RXPD            0x1c
+ #define RXR_BADR        0x24
+ #define RBSR            0x4c
+ #define MACCR           0x50
+ #define MACCR_RXDMA_EN  (1u << 1)
+ #define MACCR_RXMAC_EN  (1u << 3)
++#define MACCR_RM_VLAN   (1u << 4)
+ #define MACCR_FULLDUP   (1u << 8)
+ #define MACCR_BROADPKT  (1u << 17)
+ #define MACCR_SW_RST    (1u << 31)
+@@ -39,7 +43,10 @@
+ #define RXDES0_LRS      (1u << 28)
+ #define RXDES0_BCAST    (1u << 17)
+ #define RXDES0_FRAME    (RXDES0_RDY | RXDES0_FRS | RXDES0_LRS)
++#define RXDES1_VLAN     (1u << 24)
+ #define FCS_LEN         4
++#define VLAN_LEN        4
++#define VLAN_TCI        0x6123
+ 
+ #define RX_RING         0x80000000
+ #define RX_BUF          0x80001000
+@@ -103,14 +110,26 @@ static void test_mdio_system_reset(void)
+     qtest_quit(qts);
+ }
+ 
+-static void rx_send(int fd, const uint8_t *dst, uint32_t len)
++static uint8_t *rx_frame(const uint8_t *dst, uint32_t len)
+ {
+-    g_autofree uint8_t *frame = g_malloc0(len);
+-    uint32_t hdr = cpu_to_be32(len);
++    uint8_t *frame = g_malloc(len);
++    uint32_t i;
+ 
++    for (i = 0; i < len; i++) {
++        frame[i] = i * 7 + 1;
++    }
+     memcpy(frame, dst, 6);
+     frame[6] = 0x02;
+     frame[12] = 0x08;
++    frame[13] = 0x00;
++    return frame;
++}
++
++static void rx_send(int fd, const uint8_t *dst, uint32_t len)
++{
++    g_autofree uint8_t *frame = rx_frame(dst, len);
++    uint32_t hdr = cpu_to_be32(len);
++
+     g_assert_cmpint(send(fd, &hdr, sizeof(hdr), 0), ==, sizeof(hdr));
+     g_assert_cmpint(send(fd, frame, len, 0), ==, len);
+ }
+@@ -131,6 +150,22 @@ static uint32_t rx_wait(QTestState *qts, int slot)
+     g_assert_not_reached();
+ }
+ 
++static void rx_setup(QTestState *qts, int ring_len, uint32_t rbsr)
++{
++    int slot;
++
++    for (slot = 0; slot < ring_len; slot++) {
++        qtest_writel(qts, RX_RING + slot * 16,
++                     slot == ring_len - 1 ? RXDES0_EDORR : 0);
++        qtest_writel(qts, RX_RING + slot * 16 + 12,
++                     RX_BUF + slot * RX_BUF_SIZE);
++    }
++    mac_write(qts, RXR_BADR, RX_RING);
++    mac_write(qts, RBSR, rbsr);
++    mac_write(qts, MACCR, MACCR_RXDMA_EN | MACCR_RXMAC_EN | MACCR_FULLDUP |
++                          MACCR_BROADPKT);
++}
++
+ /*
+  * A frame's length and status replace those of the frame the descriptor
+  * held before, when the driver hands it back clearing only RXPKT_RDY
+@@ -144,16 +179,7 @@ static void test_rx_status(void)
+     qts = qtest_initf("-machine ast2500-evb"
+                       " -nic socket,fd=%d,mac=52:54:00:12:34:56", sv[1]);
+     close(sv[1]);
+-
+-    for (slot = 0; slot < 2; slot++) {
+-        qtest_writel(qts, RX_RING + slot * 16, slot ? RXDES0_EDORR : 0);
+-        qtest_writel(qts, RX_RING + slot * 16 + 12,
+-                     RX_BUF + slot * RX_BUF_SIZE);
+-    }
+-    mac_write(qts, RXR_BADR, RX_RING);
+-    mac_write(qts, RBSR, RX_BUF_SIZE);
+-    mac_write(qts, MACCR, MACCR_RXDMA_EN | MACCR_RXMAC_EN | MACCR_FULLDUP |
+-                          MACCR_BROADPKT);
++    rx_setup(qts, 2, RX_BUF_SIZE);
+ 
+     rx_send(sv[0], bcast_mac, 1514);
+     g_assert_cmphex(rx_wait(qts, 0), ==,
+@@ -179,6 +205,191 @@ static void test_rx_status(void)
+     close(sv[0]);
+ }
+ 
++/* The FCS the model appends: the frame's CRC-32, most significant byte first */
++static void rx_fcs(const uint8_t *frame, uint32_t len, uint8_t *fcs)
++{
++    uint32_t crc = 0;
++    uint32_t i;
++    int bit;
++
++    for (i = 0; i < len; i++) {
++        crc ^= frame[i];
++        for (bit = 0; bit < 8; bit++) {
++            crc = (crc >> 1) ^ (crc & 1 ? 0xedb88320 : 0);
++        }
++    }
++    stl_be_p(fcs, ~crc);
++}
++
++/* The frame and its FCS, read back from the buffers of n slots from slot 0 */
++static void rx_check_data(QTestState *qts, int n, const uint8_t *dst,
++                          uint32_t len)
++{
++    g_autofree uint8_t *want = g_malloc(len + FCS_LEN);
++    g_autofree uint8_t *got = g_malloc(len + FCS_LEN);
++    g_autofree uint8_t *frame = rx_frame(dst, len);
++    uint32_t off = 0, vdbc;
++    int slot;
++
++    memcpy(want, frame, len);
++    rx_fcs(frame, len, want + len);
++    for (slot = 0; slot < n; slot++) {
++        vdbc = qtest_readl(qts, RX_RING + slot * 16) & 0x3fff;
++        g_assert_cmpuint(off + vdbc, <=, len + FCS_LEN);
++        qtest_memread(qts, RX_BUF + slot * RX_BUF_SIZE, got + off, vdbc);
++        off += vdbc;
++    }
++    g_assert_cmpuint(off, ==, len + FCS_LEN);
++    g_assert_cmpmem(got, len + FCS_LEN, want, len + FCS_LEN);
++}
++
++static void rx_wait_isr(QTestState *qts, uint32_t bit)
++{
++    int i;
++
++    for (i = 0; i < 5000; i++) {
++        mac_write(qts, RXPD, 1);
++        if (mac_read(qts, ISR) & bit) {
++            return;
++        }
++        g_usleep(1000);
++    }
++    g_assert_not_reached();
++}
++
++/* Hands the first n descriptors of the ring back to the MAC */
++static void rx_give_back(QTestState *qts, int n, int ring_len)
++{
++    int slot;
++
++    for (slot = 0; slot < n; slot++) {
++        qtest_writel(qts, RX_RING + slot * 16,
++                     slot == ring_len - 1 ? RXDES0_EDORR : 0);
++    }
++    mac_write(qts, ISR, ~0u);
++}
++
++/*
++ * A frame longer than RBSR fills as many descriptors as it needs: FRS on the
++ * first, LRS on the last, each with its own length and the FCS split where
++ * it falls. The frame's status sits on its first descriptor, where drivers
++ * that take a frame in several buffers read it, and on its last. A frame the
++ * free descriptors cannot hold is dropped whole with NO_RXBUF.
++ */
++static void test_rx_span(void)
++{
++    QTestState *qts;
++    int sv[2];
++
++    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv), ==, 0);
++    qts = qtest_initf("-machine ast2500-evb"
++                      " -nic socket,fd=%d,mac=52:54:00:12:34:56", sv[1]);
++    close(sv[1]);
++    rx_setup(qts, 3, 0x200);
++
++    rx_send(sv[0], bcast_mac, 1196);
++    rx_wait(qts, 0);
++    g_assert_cmphex(qtest_readl(qts, RX_RING + 32), ==,
++                    RXDES0_RDY | RXDES0_LRS | RXDES0_EDORR | RXDES0_BCAST |
++                    (1196 + FCS_LEN - 0x400));
++    g_assert_cmphex(qtest_readl(qts, RX_RING + 16), ==, RXDES0_RDY | 0x200);
++    g_assert_cmphex(qtest_readl(qts, RX_RING), ==,
++                    RXDES0_RDY | RXDES0_FRS | RXDES0_BCAST | 0x200);
++    g_assert_cmphex(mac_read(qts, ISR) & ISR_RPKT_BUF, ==, ISR_RPKT_BUF);
++    rx_check_data(qts, 3, bcast_mac, 1196);
++
++    /* The third descriptor is still the driver's */
++    rx_give_back(qts, 2, 3);
++    rx_send(sv[0], nic_mac, 1196);
++    rx_wait_isr(qts, ISR_NO_RXBUF);
++    g_assert_cmphex(mac_read(qts, ISR) & ISR_RPKT_BUF, ==, 0);
++    g_assert_cmphex(qtest_readl(qts, RX_RING), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, RX_RING + 16), ==, 0);
++
++    /* The whole ring is free but shorter than the frame */
++    rx_give_back(qts, 3, 3);
++    mac_write(qts, RBSR, 0x100);
++    rx_send(sv[0], nic_mac, 1196);
++    rx_wait_isr(qts, ISR_NO_RXBUF);
++    g_assert_cmphex(mac_read(qts, ISR) & ISR_RPKT_BUF, ==, 0);
++    g_assert_cmphex(qtest_readl(qts, RX_RING), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, RX_RING + 16), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, RX_RING + 32), ==, RXDES0_EDORR);
++
++    /* The next frame starts at the first descriptor, its FCS split 2 + 2 */
++    mac_write(qts, ISR, ~0u);
++    mac_write(qts, RBSR, 0x200);
++    rx_send(sv[0], nic_mac, 1022);
++    rx_wait(qts, 0);
++    g_assert_cmphex(qtest_readl(qts, RX_RING + 32), ==,
++                    RXDES0_RDY | RXDES0_LRS | RXDES0_EDORR | 2);
++    g_assert_cmphex(qtest_readl(qts, RX_RING + 16), ==, RXDES0_RDY | 0x200);
++    g_assert_cmphex(qtest_readl(qts, RX_RING), ==,
++                    RXDES0_RDY | RXDES0_FRS | 0x200);
++    g_assert_cmphex(mac_read(qts, ISR) & ISR_RPKT_BUF, ==, ISR_RPKT_BUF);
++    rx_check_data(qts, 3, nic_mac, 1022);
++
++    qtest_quit(qts);
++    close(sv[0]);
++}
++
++/*
++ * With VLAN tag removal, the tag leaves a tagged frame before the frame is
++ * split into buffers: the lengths count no tag, and nothing is missing where
++ * one buffer ends and the next begins. The FCS stays that of the frame sent.
++ */
++static void test_rx_vlan(void)
++{
++    const uint32_t len = 1000, stripped = len - VLAN_LEN;
++    const uint32_t rbsr[] = { 0x200, RX_BUF_SIZE };
++    g_autofree uint8_t *frame = rx_frame(nic_mac, len);
++    g_autofree uint8_t *want = g_malloc(stripped + FCS_LEN);
++    g_autofree uint8_t *got = g_malloc(stripped + FCS_LEN);
++    uint32_t hdr = cpu_to_be32(len);
++    QTestState *qts;
++    int sv[2], i;
++
++    stw_be_p(frame + 12, 0x8100);
++    stw_be_p(frame + 14, VLAN_TCI);
++    memcpy(want, frame, 12);
++    memcpy(want + 12, frame + 12 + VLAN_LEN, len - 12 - VLAN_LEN);
++    rx_fcs(frame, len, want + stripped);
++
++    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv), ==, 0);
++    qts = qtest_initf("-machine ast2500-evb"
++                      " -nic socket,fd=%d,mac=52:54:00:12:34:56", sv[1]);
++    close(sv[1]);
++
++    for (i = 0; i < ARRAY_SIZE(rbsr); i++) {
++        uint32_t left = stripped + FCS_LEN, off = 0;
++        int slot;
++
++        rx_setup(qts, 3, rbsr[i]);
++        mac_write(qts, MACCR, mac_read(qts, MACCR) | MACCR_RM_VLAN);
++        g_assert_cmpint(send(sv[0], &hdr, sizeof(hdr), 0), ==, sizeof(hdr));
++        g_assert_cmpint(send(sv[0], frame, len, 0), ==, len);
++        rx_wait(qts, 0);
++        g_assert_cmphex(qtest_readl(qts, RX_RING + 4), ==,
++                        RXDES1_VLAN | VLAN_TCI);
++        for (slot = 0; left; slot++) {
++            uint32_t n = MIN(left, rbsr[i]);
++
++            g_assert_cmphex(qtest_readl(qts, RX_RING + slot * 16), ==,
++                            RXDES0_RDY | n | (slot == 0 ? RXDES0_FRS : 0) |
++                            (left == n ? RXDES0_LRS : 0));
++            qtest_memread(qts, RX_BUF + slot * RX_BUF_SIZE, got + off, n);
++            off += n;
++            left -= n;
++        }
++        g_assert_cmpmem(got, off, want, stripped + FCS_LEN);
++        /* Start the ring over for the next size */
++        mac_write(qts, MACCR, 0);
++    }
++
++    qtest_quit(qts);
++    close(sv[0]);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -186,6 +397,8 @@ int main(int argc, char **argv)
+     qtest_add_func("/ftgmac100/mdio/soft-reset", test_mdio_soft_reset);
+     qtest_add_func("/ftgmac100/mdio/system-reset", test_mdio_system_reset);
+     qtest_add_func("/ftgmac100/rx/status", test_rx_status);
++    qtest_add_func("/ftgmac100/rx/span", test_rx_span);
++    qtest_add_func("/ftgmac100/rx/vlan", test_rx_vlan);
+ 
+     return g_test_run();
+ }
