@@ -39,5 +39,7 @@
 0037-i2c-start-unanswered.patch
 0038-aspeed-spi2-drive-unit.patch
 0039-aspeed-ast2600-secondary-start.patch
+0040-ftgmac100-rx-status.patch
 0041-arm-sev-wakes-rr.patch
 0042-tcg-rr-synced-tlb-flush.patch
+0043-ftgmac100-rx-span.patch
