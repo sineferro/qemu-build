@@ -2,3 +2,4 @@
 # inside subprojects/slirp. Blank lines and lines starting with # are ignored.
 0001-udp-restricted-hostfwd-reply.patch
 0002-tcp-hostfwd-peer-hangup.patch
+0003-tcp-hostfwd-full-hangup.patch

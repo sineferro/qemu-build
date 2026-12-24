@@ -53,6 +53,7 @@ message says what it changes and why.
 | `0043` | A fix to the FTGMAC100 network controller: a frame larger than the receive buffer size spans several descriptors instead of being cut off after the first, and a frame the free descriptors cannot hold is dropped whole with a no-buffer interrupt. VLAN tag removal happens before the split, so each length counts what was written |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
+| `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
 
 ## How the patches were written
 
@@ -389,7 +390,8 @@ details go to `logs/smoke-<tag>.log`. It checks:
   controller patch), `aspeed-flash-drive-test` (arm, added by the flash drive unit patch) and
   `aspeed-secondary-start-test` (arm, added by the AST2600 start, `SEV` and TLB flush patches);
 - libslirp's `restrictedudptest` and `hostfwdeoftest`, added by the libslirp patches
-  `slirp/0001` and `slirp/0002`. They drive libslirp through its API, with no QEMU.
+  `slirp/0001` and `slirp/0002`; `slirp/0003` adds two cases to the second. They drive libslirp
+  through its API, with no QEMU.
 
 ### Functional tests
 
