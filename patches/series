@@ -50,3 +50,6 @@
 0048-vfio-user-dma-logging.patch
 0049-vfio-user-mig-data.patch
 0050-vfio-user-migration.patch
+0051-vfio-user-failed-add.patch
+0052-pcie-sriov-load.patch
+0053-vfio-user-sriov.patch

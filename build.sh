@@ -675,7 +675,7 @@ ovmf_http_boot() {
 
 qtest() { # target binary test
 	ninja -C "$BLD" "tests/qtest/$3" >>"$SMOKE_LOG" 2>&1 || return 1
-	(cd "$BLD" && TMPDIR=$QT QTEST_QEMU_BINARY="./qemu-system-$2" "./tests/qtest/$3")
+	(cd "$BLD" && TMPDIR=$QT QTEST_QEMU_BINARY="./qemu-system-$2" QTEST_QEMU_IMG=./qemu-img "./tests/qtest/$3")
 }
 
 slirp_test() { # test
@@ -750,6 +750,8 @@ do_smoke() {
 		check "qtest arm aspeed-secondary-start-test" qtest arm arm aspeed-secondary-start-test
 		check "qtest x86_64 ipmi-kcs-test" qtest x86_64 x86_64 ipmi-kcs-test
 		check "qtest x86_64 pcie-placeholder-test" qtest x86_64 x86_64 pcie-placeholder-test
+		check "qtest x86_64 pcie-sriov-test" qtest x86_64 x86_64 pcie-sriov-test
+		[ "$OS" != Linux ] || check "qtest x86_64 vfio-user-test" qtest x86_64 x86_64 vfio-user-test
 		check "qtest x86_64 smbios-ep-test" qtest x86_64 x86_64 smbios-ep-test
 		check "qtest x86_64 smbios-ipmi-test" qtest x86_64 x86_64 smbios-ipmi-test
 		check "qtest x86_64 xio3130-test" qtest x86_64 x86_64 xio3130-test

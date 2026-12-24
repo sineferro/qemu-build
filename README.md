@@ -51,13 +51,18 @@ message says what it changes and why.
 | `0041` | A fix to Arm `SEV` with one TCG thread (`-accel tcg,thread=single`, or record and replay): when the event wakes another core from `WFE`, the sending core's time slice ends so the woken core runs sooner (next, with two cores), as it resumes at once on hardware, instead of up to 100 ms later |
 | `0042` | A fix to TLB flushes that must reach every core, such as Arm's broadcast TLB invalidations, with one TCG thread: every core's TLB is flushed at once instead of the sending core giving up its time slice for each flush, which can slow a Linux boot to a crawl, as, for example, in Linux's `stop_machine()` while one core changes kernel page permissions and the other waits |
 | `0043` | A fix to the FTGMAC100 network controller: a frame larger than the receive buffer size spans several descriptors instead of being cut off after the first, and a frame the free descriptors cannot hold is dropped whole with a no-buffer interrupt. VLAN tag removal happens before the split, so each length counts what was written |
+| `0044`, `0051` | Fixes to the `vfio-user-pci` client, for devices that a server outside QEMU plays: plugging out a device with MSI-X, and a `device_add` that fails, no longer crash QEMU |
+| `0045` to `0050` | From the QEMU list, not merged there: a machine with a `vfio-user-pci` device can be migrated or saved to a file, if the device's server supports it (`enable-migration=on`) |
+| `0052` | A fix to SR-IOV: a virtual function that the user created (`sriov-pf=`) keeps its state when a saved machine is loaded, instead of being reset by its physical function's load |
+| `0053` | SR-IOV on `vfio-user-pci`: each virtual function is a device with a server of its own, and names its physical function with `sriov-pf=` |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 | `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
 
 ## How the patches were written
 
-Apart from the backports, the patches were written with agent assistance. An AI agent did much
+Apart from the backports and `0044` to `0050`, which are other authors' patches from the QEMU list
+(see "Backports"), the patches were written with agent assistance. An AI agent did much
 of the research, discovery and pathfinding. It also wrote first versions of the code,
 starting with the qtests, and those were not written again from a clean sheet.
 So the code here derives from its output, however much has changed since. That was a choice
@@ -378,6 +383,8 @@ details go to `logs/smoke-<tag>.log`. It checks:
 - QEMU's own qtests `aspeed_gpio-test` and `aspeed_lpc-test` (arm; the latter is added
   by the KCS patch), `ipmi-kcs-test` (x86_64), `pcie-placeholder-test` (x86_64, added by the
   PCIe placeholder patch), `xio3130-test` (x86_64, added by the switch-port link patch),
+  `pcie-sriov-test` (x86_64, added by the SR-IOV load patch), `vfio-user-test` (x86_64 on Linux,
+  added by the vfio-user patches, with a small server of its own),
   `smbios-ep-test` (x86_64 and aarch64, added by the SMBIOS entry-point version patch),
   `smbios-ipmi-test` (x86_64 and aarch64, added by the SMBIOS IPMI record patch),
   `usb-net-test` (arm, added by the high-speed usb-net patch), `aspeed-udc-test`,
@@ -594,3 +601,16 @@ upstream.
 Take it out of `patches/series` before `rebase` to 11.2.x; the follow-up upstream commit 5bc52da8047b edits the
 same lines, so it will conflict rather than drop out. `0005` (a test-only placement property on the placeholder and
 its qtest case) stays as a regression guard.
+
+`0044` to `0050` are patches from the qemu-devel list that no release has yet. They are
+as their authors posted them, and each names its mail:
+
+- `0044` is "vfio-user: Do not delete the subregion" by Akihiko Odaki, of October 2025.
+- `0045` to `0050` are patches 3 to 8 of "[PATCH v2 0/8] vfio-user: live migration support" by Hugo Komatsu,
+  of September 2026. Patches 1 and 2 change QEMU's documentation only, which is not built here, and are left
+  out; they describe the messages that a server has to answer. The messages may still change before QEMU
+  takes them, so a server written for this build may need a change later.
+
+On 11.2.0 two hunks of the series need placing by hand, and that release refuses to migrate a vfio-user device
+at all, which the series has to lift. Drop these patches when a release has them. `0051` to `0053` are not from
+the list.
