@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hugo Komatsu <hugo.komatsu@nutanix.com>
+Date: Fri, 11 Sep 2026 14:19:34 +0000
+Subject: [PATCH] vfio-user: enable live migration for pci devices
+
+Enroll vfio-user PCI devices in QEMU's migration machinery. Export the
+kernel vfio-pci config save/load helpers (vfio_pci_save_config and
+vfio_pci_load_config) and reuse them for vfio-user instead of
+duplicating the logic. Call vfio_migration_realize() from
+vfio_user_pci_realize() so the device registers its save/load handlers.
+
+Expose the enable-migration on/off/auto property, mirroring kernel
+vfio-pci, so migration can be explicitly opted into. Peer-to-Peer (P2P)
+migration states are not supported by the libvfio-user server, so P2P
+migration support is not included.
+
+Device state pre-copy is not supported over vfio-user yet. Strip the
+PRE_COPY bit from the advertised migration flags so the generic
+migration code never enters the pre-copy path, forcing a plain
+stop-and-copy migration.
+
+Co-authored-by: Rafael Castillo <rafael@trfs.me>
+Signed-off-by: Hugo Komatsu <hugo.komatsu@nutanix.com>
+Reviewed-by: John Levon <john.levon@nutanix.com>
+
+[ Posted to qemu-devel, not merged:
+  https://lore.kernel.org/qemu-devel/20260911140710.2348139-9-hugo.komatsu@nutanix.com/
+  The code applies to 11.1.3 as it was posted. ]
+---
+ hw/vfio-user/device.c | 11 +++++++++++
+ hw/vfio-user/pci.c    | 13 ++++++++++---
+ hw/vfio/pci.c         | 27 +++++++++++++++++----------
+ hw/vfio/pci.h         |  3 +++
+ 4 files changed, 41 insertions(+), 13 deletions(-)
+
+diff --git a/hw/vfio-user/device.c b/hw/vfio-user/device.c
+index 6b767e9..a0c23e1 100644
+--- a/hw/vfio-user/device.c
++++ b/hw/vfio-user/device.c
+@@ -197,6 +197,17 @@ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
+ 
+     memcpy(feature, &msgp->argsz, feature->argsz);
+ 
++    /*
++     * Pre-copy is not supported over vfio-user yet. Strip the PRE_COPY bit
++     * from the advertised migration flags so the generic migration code never
++     * enters the pre-copy path, forcing a plain stop-and-copy migration.
++     */
++    if (feat == VFIO_DEVICE_FEATURE_MIGRATION) {
++        struct vfio_device_feature_migration *mig =
++            (struct vfio_device_feature_migration *)feature->data;
++        mig->flags &= ~VFIO_MIGRATION_PRE_COPY;
++    }
++
+     trace_vfio_user_device_io_device_feature(msgp->argsz, msgp->flags);
+ 
+     return 0;
+diff --git a/hw/vfio-user/pci.c b/hw/vfio-user/pci.c
+index feb34de..92fe2af 100644
+--- a/hw/vfio-user/pci.c
++++ b/hw/vfio-user/pci.c
+@@ -13,6 +13,7 @@
+ 
+ #include "hw/core/qdev-properties.h"
+ #include "hw/vfio/pci.h"
++#include "hw/vfio/vfio-migration-internal.h"
+ #include "hw/vfio-user/device.h"
+ #include "hw/vfio-user/proxy.h"
+ 
+@@ -233,9 +234,8 @@ static VFIODeviceOps vfio_user_pci_ops = {
+     .vfio_compute_needs_reset = vfio_user_compute_needs_reset,
+     .vfio_eoi = vfio_pci_intx_eoi,
+     .vfio_get_object = vfio_user_pci_get_object,
+-    /* No live migration support yet. */
+-    .vfio_save_config = NULL,
+-    .vfio_load_config = NULL,
++    .vfio_save_config = vfio_pci_save_config,
++    .vfio_load_config = vfio_pci_load_config,
+ };
+ 
+ static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
+@@ -337,6 +337,11 @@ static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
+         goto out_teardown;
+     }
+ 
++    if (!vfio_migration_realize(vbasedev, errp)) {
++        vfio_pci_interrupt_teardown(vdev);
++        goto out_teardown;
++    }
++
+     vfio_pci_register_err_notifier(vdev);
+     vfio_pci_register_req_notifier(vdev);
+ 
+@@ -420,6 +425,8 @@ static const Property vfio_user_pci_properties[] = {
+     DEFINE_PROP_BOOL("x-send-queued", VFIOUserPCIDevice, send_queued, false),
+     DEFINE_PROP_UINT32("x-msg-timeout", VFIOUserPCIDevice, wait_time, 5000),
+     DEFINE_PROP_BOOL("x-no-posted-writes", VFIOUserPCIDevice, no_post, false),
++    DEFINE_PROP_ON_OFF_AUTO("enable-migration", VFIOPCIDevice,
++                            vbasedev.enable_migration, ON_OFF_AUTO_AUTO),
+ };
+ 
+ static void vfio_user_pci_set_socket(Object *obj, Visitor *v, const char *name,
+diff --git a/hw/vfio/pci.c b/hw/vfio/pci.c
+index 73b4a93..838bdeb 100644
+--- a/hw/vfio/pci.c
++++ b/hw/vfio/pci.c
+@@ -2996,7 +2996,7 @@ static const VMStateDescription vmstate_vfio_pci_config = {
+     }
+ };
+ 
+-static int vfio_pci_save_config(VFIODevice *vbasedev, QEMUFile *f, Error **errp)
++int vfio_pci_save_config(VFIODevice *vbasedev, QEMUFile *f, Error **errp)
+ {
+     VFIOPCIDevice *vdev = container_of(vbasedev, VFIOPCIDevice, vbasedev);
+ 
+@@ -3004,7 +3004,7 @@ static int vfio_pci_save_config(VFIODevice *vbasedev, QEMUFile *f, Error **errp)
+                               errp);
+ }
+ 
+-static int vfio_pci_load_config(VFIODevice *vbasedev, QEMUFile *f)
++int vfio_pci_load_config(VFIODevice *vbasedev, QEMUFile *f)
+ {
+     VFIOPCIDevice *vdev = container_of(vbasedev, VFIOPCIDevice, vbasedev);
+     PCIDevice *pdev = PCI_DEVICE(vdev);
+@@ -3570,6 +3570,20 @@ bool vfio_pci_interrupt_setup(VFIOPCIDevice *vdev, Error **errp)
+     return true;
+ }
+ 
++void vfio_pci_interrupt_teardown(VFIOPCIDevice *vdev)
++{
++    pci_device_set_intx_routing_notifier(PCI_DEVICE(vdev), NULL);
++    if (vdev->irqchip_change_notifier.notify) {
++        kvm_irqchip_remove_change_notifier(&vdev->irqchip_change_notifier);
++        vdev->irqchip_change_notifier.notify = NULL;
++    }
++    vfio_disable_interrupts(vdev);
++    if (vdev->intx.mmap_timer) {
++        timer_free(vdev->intx.mmap_timer);
++        vdev->intx.mmap_timer = NULL;
++    }
++}
++
+ static void vfio_pci_realize(PCIDevice *pdev, Error **errp)
+ {
+     ERRP_GUARD();
+@@ -3745,14 +3759,7 @@ static void vfio_exitfn(PCIDevice *pdev)
+     vfio_display_exit(vdev);
+     vfio_unregister_req_notifier(vdev);
+     vfio_unregister_err_notifier(vdev);
+-    pci_device_set_intx_routing_notifier(pdev, NULL);
+-    if (vdev->irqchip_change_notifier.notify) {
+-        kvm_irqchip_remove_change_notifier(&vdev->irqchip_change_notifier);
+-    }
+-    vfio_disable_interrupts(vdev);
+-    if (vdev->intx.mmap_timer) {
+-        timer_free(vdev->intx.mmap_timer);
+-    }
++    vfio_pci_interrupt_teardown(vdev);
+     vfio_pci_teardown_msi(vdev);
+     vfio_pci_disable_rp_atomics(vdev);
+     vfio_pci_bars_exit(vdev);
+diff --git a/hw/vfio/pci.h b/hw/vfio/pci.h
+index c9ab949..9298e0e 100644
+--- a/hw/vfio/pci.h
++++ b/hw/vfio/pci.h
+@@ -221,6 +221,8 @@ bool vfio_pci_intx_enable(VFIOPCIDevice *vdev, Error **errp);
+ void vfio_pci_intx_set_handler(VFIOPCIDevice *vdev, bool enable);
+ void vfio_pci_msix_set_notifiers(VFIOPCIDevice *vdev);
+ void vfio_pci_msi_set_handler(VFIOPCIDevice *vdev, int nr, bool enable);
++int vfio_pci_save_config(VFIODevice *vbasedev, QEMUFile *f, Error **errp);
++int vfio_pci_load_config(VFIODevice *vbasedev, QEMUFile *f);
+ 
+ uint32_t vfio_pci_read_config(PCIDevice *pdev, uint32_t addr, int len);
+ void vfio_pci_write_config(PCIDevice *pdev,
+@@ -284,6 +286,7 @@ bool vfio_pci_add_capabilities(VFIOPCIDevice *vdev, Error **errp);
+ void vfio_pci_config_register_vga(VFIOPCIDevice *vdev);
+ bool vfio_pci_config_setup(VFIOPCIDevice *vdev, Error **errp);
+ bool vfio_pci_interrupt_setup(VFIOPCIDevice *vdev, Error **errp);
++void vfio_pci_interrupt_teardown(VFIOPCIDevice *vdev);
+ void vfio_pci_intx_eoi(VFIODevice *vbasedev);
+ void vfio_pci_put_device(VFIOPCIDevice *vdev);
+ bool vfio_pci_populate_device(VFIOPCIDevice *vdev, Error **errp);

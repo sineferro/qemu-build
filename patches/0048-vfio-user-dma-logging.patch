@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hugo Komatsu <hugo.komatsu@nutanix.com>
+Date: Fri, 11 Sep 2026 14:19:31 +0000
+Subject: [PATCH] vfio-user: enable DMA logging for dirty page tracking
+
+Forward the DMA logging features to the server so QEMU can perform
+device dirty page tracking. START/STOP and the feature probe map onto
+the existing device_feature message path.
+
+REPORT needs bespoke handling: the kernel struct
+vfio_device_feature_dma_logging_report carries the dirty bitmap by
+pointer, whereas over vfio-user the bitmap travels inline after the
+report header. Translate to the wire layout, size argsz to include
+the bitmap, and copy the returned bitmap back into the caller buffer.
+
+The server only tracks dirty pages for ranges it has DMA-mapped. A
+range it cannot translate (e.g. firmware/MMIO regions never mapped to
+the device) cannot have been dirtied by device DMA, so such a report
+is treated as clean rather than failing the migration.
+
+Signed-off-by: Hugo Komatsu <hugo.komatsu@nutanix.com>
+Reviewed-by: John Levon <john.levon@nutanix.com>
+
+[ Posted to qemu-devel, not merged:
+  https://lore.kernel.org/qemu-devel/20260911140710.2348139-7-hugo.komatsu@nutanix.com/
+  The code applies to 11.1.3 as it was posted. ]
+---
+ hw/vfio-user/device.c     | 77 +++++++++++++++++++++++++++++++++++++++
+ hw/vfio-user/trace-events |  1 +
+ 2 files changed, 78 insertions(+)
+
+diff --git a/hw/vfio-user/device.c b/hw/vfio-user/device.c
+index 1a01e74..078fd8f 100644
+--- a/hw/vfio-user/device.c
++++ b/hw/vfio-user/device.c
+@@ -74,6 +74,66 @@ void vfio_user_device_reset(VFIOUserProxy *proxy)
+     }
+ }
+ 
++/*
++ * Fetches a dirty page bitmap from the server for the specified DMA logging
++ * range. Over vfio-user, the bitmap is appended directly to the wire message
++ * instead of being passed by pointer.
++ */
++static int vfio_user_dma_logging_report(VFIODevice *vbasedev,
++                                        struct vfio_device_feature *feature)
++{
++    VFIOUserProxy *proxy = vbasedev->proxy;
++    struct vfio_device_feature_dma_logging_report *report =
++        (struct vfio_device_feature_dma_logging_report *)feature->data;
++    uint32_t report_hdr_size =
++        offsetof(struct vfio_device_feature_dma_logging_report, bitmap);
++    void *bitmap = (void *)(uintptr_t)report->bitmap;
++    uint64_t nr_pages, bitmap_size;
++    uint32_t wire_argsz, msg_size;
++    g_autofree VFIOUserDeviceFeature *msgp = NULL;
++    Error *local_err = NULL;
++
++    if (report->page_size == 0) {
++        return -EINVAL;
++    }
++
++    nr_pages = DIV_ROUND_UP(report->length, report->page_size);
++    bitmap_size = ROUND_UP(nr_pages, 64) / 8;
++
++    wire_argsz = sizeof(struct vfio_device_feature) + report_hdr_size +
++                 bitmap_size;
++    msg_size = sizeof(VFIOUserHdr) + wire_argsz;
++
++    if (msg_size > proxy->max_xfer_size) {
++        error_report("%s: DMA logging report size exceeds max_xfer_size",
++                     vbasedev->name);
++        return -EINVAL;
++    }
++
++    msgp = g_malloc0(msg_size);
++    vfio_user_request_msg(&msgp->hdr, VFIO_USER_DEVICE_FEATURE, msg_size, 0);
++    msgp->argsz = wire_argsz;
++    msgp->flags = feature->flags;
++    memcpy(msgp->data, report, report_hdr_size);
++
++    if (!vfio_user_send_wait(proxy, &msgp->hdr, NULL, msg_size, &local_err)) {
++        error_prepend(&local_err, "%s: ", __func__);
++        error_report_err(local_err);
++        return -EFAULT;
++    }
++
++    if (msgp->hdr.flags & VFIO_USER_ERROR) {
++        error_report("%s: server returned error %d", __func__,
++                     msgp->hdr.error_reply);
++        return -msgp->hdr.error_reply;
++    }
++
++    memcpy(bitmap, msgp->data + report_hdr_size, bitmap_size);
++
++    trace_vfio_user_dma_logging_report(feature->flags, bitmap_size);
++    return 0;
++}
++
+ static int
+ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
+                                    struct vfio_device_feature *feature)
+@@ -81,12 +141,29 @@ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
+     g_autofree VFIOUserDeviceFeature *msgp = NULL;
+     VFIOUserProxy *proxy = vbasedev->proxy;
+     Error *local_err = NULL;
++    uint16_t feat = feature->flags & VFIO_DEVICE_FEATURE_MASK;
+     int size;
+ 
++    /*
++     * DMA (dirty-page) logging report needs bespoke handling. The kernel
++     * struct vfio_device_feature_dma_logging_report carries the dirty bitmap
++     * by pointer, but over vfio-user the bitmap travels inline after the
++     * report header. Translate to the wire layout, size argsz to include the
++     * bitmap, send, and copy the returned bitmap back into the caller buffer.
++     *
++     * START/STOP (and the PROBE) fall through to the generic path below: the
++     * server only reads page_size (same offset in both layouts) and ignores
++     * the ranges.
++     */
++    if (feat == VFIO_DEVICE_FEATURE_DMA_LOGGING_REPORT) {
++        return vfio_user_dma_logging_report(vbasedev, feature);
++    }
++
+     if (__builtin_add_overflow(feature->argsz, sizeof(VFIOUserHdr), &size)) {
+         error_printf("vfio_user_device_io_device_feature argsz too large\n");
+         return -E2BIG;
+     }
++
+     if (size > proxy->max_xfer_size) {
+         error_printf("vfio_user_device_io_device_feature argsz too large\n");
+         return -E2BIG;
+diff --git a/hw/vfio-user/trace-events b/hw/vfio-user/trace-events
+index 503e1c8..3534199 100644
+--- a/hw/vfio-user/trace-events
++++ b/hw/vfio-user/trace-events
+@@ -8,6 +8,7 @@ vfio_user_dma_unmap(uint64_t iova, uint64_t size, uint32_t flags,  bool async_op
+ 
+ # device.c
+ vfio_user_device_io_device_feature(uint32_t argsz, uint32_t flags) " argsz 0x%x flags 0x%x"
++vfio_user_dma_logging_report(uint32_t flags, uint64_t bitmap_size) " flags 0x%"PRIx32" bitmap_size 0x%"PRIx64
+ vfio_user_get_info(uint32_t nregions, uint32_t nirqs) " #regions %d #irqs %d"
+ vfio_user_get_irq_info(uint32_t index, uint32_t flags, uint32_t count) " index %d flags 0x%x count %d"
+ vfio_user_set_irqs(uint32_t index, uint32_t start, uint32_t count, uint32_t flags) " index %d start %d count %d flags 0x%x"

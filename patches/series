@@ -43,3 +43,10 @@
 0041-arm-sev-wakes-rr.patch
 0042-tcg-rr-synced-tlb-flush.patch
 0043-ftgmac100-rx-span.patch
+0044-vfio-user-unplug.patch
+0045-vfio-device-feature-io-ops.patch
+0046-vfio-device-reset-io-ops.patch
+0047-vfio-migration-io-ops.patch
+0048-vfio-user-dma-logging.patch
+0049-vfio-user-mig-data.patch
+0050-vfio-user-migration.patch

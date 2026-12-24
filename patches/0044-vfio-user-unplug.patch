@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Akihiko Odaki <odaki@rsg.ci.i.u-tokyo.ac.jp>
+Date: Fri, 10 Oct 2025 18:34:38 +0900
+Subject: [PATCH] vfio-user: Do not delete the subregion
+
+Removing the PBA memory region from its container in
+vfio_user_msix_teardown() is semantically incorrect as the reference to
+the region is already deleted when the function is called.
+
+The operation is unnecessary in the first place since the PCI code
+removes all BARs during unrealization, so stop removing the PBA memory
+region in vfio_user_msix_teardown().
+
+Signed-off-by: Akihiko Odaki <odaki@rsg.ci.i.u-tokyo.ac.jp>
+
+[ Posted to qemu-devel, not merged:
+  https://lore.kernel.org/qemu-devel/20251010-vfio-v1-1-d7a6056539b7@rsg.ci.i.u-tokyo.ac.jp/
+  The code applies to 11.1.3 as it was posted.  On 11.1.3 device_del of
+  a vfio-user-pci device with MSI-X aborts QEMU without it. ]
+---
+ hw/vfio-user/pci.c | 6 ------
+ 1 file changed, 6 deletions(-)
+
+diff --git a/hw/vfio-user/pci.c b/hw/vfio-user/pci.c
+index e7573d4..feb34de 100644
+--- a/hw/vfio-user/pci.c
++++ b/hw/vfio-user/pci.c
+@@ -74,12 +74,6 @@ static void vfio_user_msix_setup(VFIOPCIDevice *vdev)
+ 
+ static void vfio_user_msix_teardown(VFIOPCIDevice *vdev)
+ {
+-    MemoryRegion *mr, *sub;
+-
+-    mr = vdev->bars[vdev->msix->pba_bar].mr;
+-    sub = vdev->msix->pba_region;
+-    memory_region_del_subregion(mr, sub);
+-
+     g_free(vdev->msix->pba_region);
+     vdev->msix->pba_region = NULL;
+ }
