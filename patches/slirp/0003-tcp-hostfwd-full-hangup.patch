@@ -1,0 +1,375 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Wed, 23 Dec 2026 23:01:53 -0500
+Subject: [PATCH] tcp: do not abort when a client hangs up while so_snd is full
+
+A socket is polled for reading only while so_snd is less than half full.
+Past that it is polled for writing alone, when the guest's data waits in
+so_rcv.  poll() reports a hang-up all the same, and slirp_pollfds_poll()
+takes one as a reason to call soread().  With so_snd full, soread() has no
+room to read into, and its assertion aborts the process: a client of a
+forwarding rule that goes away in the middle of a large upload ends QEMU
+and the guest with it.
+
+Skipping the read is not enough: the hang-up would be reported again at
+once, and the loop spin.  So when soread() is called on a socket that was
+polled for writing only, look at what the socket holds without taking it.
+If data is left, it is the guest's, and is read as the guest makes room.
+Nothing can be written any more, so discard what the guest sent, tell it of
+the room that makes, and stop polling for writing.  The end of the stream,
+or an error, is settled as before.
+
+sbappend() now discards what the guest sends from then on, as tcp_reass()
+does already.  It would otherwise fill so_rcv, which nothing empties any
+more, and a guest that writes before it reads on would wait for ever.
+
+Two new cases of the test have a client fill so_snd and its socket, and
+close.  In the first the guest, which has read nothing, sends more than
+so_rcv holds: slirp must not abort, stall, nor poll the socket over and
+over, and the guest must then get every byte the client sent and their end,
+and a reset when it sends again.  In the second so_rcv is full too when the
+client closes, with the guest's data unread, which may cost the guest the
+rest of the client's: slirp must open the guest's window again by itself.
+---
+ src/sbuf.c            |   6 ++
+ src/socket.c          |  33 ++++++--
+ test/hostfwdeoftest.c | 191 ++++++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 215 insertions(+), 15 deletions(-)
+
+diff --git a/src/sbuf.c b/src/sbuf.c
+index e3b4264..9be5e2b 100644
+--- a/src/sbuf.c
++++ b/src/sbuf.c
+@@ -64,6 +64,12 @@ void sbappend(struct socket *so, struct mbuf *m)
+         return;
+     }
+ 
++    /* Nothing can be written any more: what the guest sends is lost */
++    if (so->so_state & SS_FCANTSENDMORE) {
++        m_free(m);
++        return;
++    }
++
+     /*
+      * If there is urgent data, call sosendoob
+      * if not all was sent, sowrite will take care of the rest
+diff --git a/src/socket.c b/src/socket.c
+index 0dc3479..e5d94a2 100644
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -182,18 +182,37 @@ int soread(struct socket *so)
+     size_t buf_len;
+     struct sbuf *sb = &so->so_snd;
+     struct iovec iov[2];
++    char peek;
+ 
+     DEBUG_CALL("soread");
+     DEBUG_ARG("so = %p", so);
+ 
+-    /*
+-     * No need to check if there's enough room to read.
+-     * soread wouldn't have been called if there weren't
+-     */
+-    buf_len = sopreprbuf(so, iov, &n);
+-    assert(buf_len != 0);
++    if (sb->sb_cc >= sb->sb_datalen / 2) {
++        /*
++         * The socket was polled for writing only, maybe with no room left to
++         * read into, and is here on a hang-up or an error.  Data still in the
++         * socket is for the guest and waits for room as usual, but nothing can
++         * be written any more: discard what the guest sent and will send
++         * (sbappend() does), tell it of the room that makes, and do not poll
++         * for writing, which would report the hang-up over and over.  An end
++         * of the stream or an error is settled below.
++         */
++        nn = recv(so->s, &peek, 1, MSG_PEEK);
++        if (nn > 0) {
++            so->so_state |= SS_FCANTSENDMORE;
++            so->so_rcv.sb_rptr = so->so_rcv.sb_wptr;
++            so->so_rcv.sb_cc = 0;
++            so->so_urgc = 0;
++            tcp_output(sototcpcb(so));
++            return -1;
++        }
++    } else {
++        /* There is room to read: the socket is polled for reading only then */
++        buf_len = sopreprbuf(so, iov, &n);
++        assert(buf_len != 0);
+ 
+-    nn = recv(so->s, iov[0].iov_base, iov[0].iov_len, 0);
++        nn = recv(so->s, iov[0].iov_base, iov[0].iov_len, 0);
++    }
+     if (nn <= 0) {
+         if (nn < 0 && (errno == EINTR || errno == EAGAIN))
+             return 0;
+diff --git a/test/hostfwdeoftest.c b/test/hostfwdeoftest.c
+index f292ed3..26158c7 100644
+--- a/test/hostfwdeoftest.c
++++ b/test/hostfwdeoftest.c
+@@ -13,6 +13,12 @@
+  *  - half: the client sends, half-closes and stops reading, and the guest
+  *    sends until data waits in so_rcv. Nothing is dropped, and once the
+  *    client reads, it gets every byte.
++ *  - pending, pending-fin: the client sends much and closes, and the guest
++ *    sends, and maybe closes, before it has it all;
++ *  - full: as pending, with so_snd full and more of the client's bytes still
++ *    in its socket, and the guest sends more than so_rcv holds;
++ *  - unread: as full, with so_rcv full too when the client closes, which has
++ *    read nothing. The client's data may be lost, but nothing may stall.
+  *
+  * An argument names one case to run; with none, all run.
+  */
+@@ -57,7 +63,9 @@ static struct {
+     bool fin;
+     uint16_t port;
+     uint32_t rcv_nxt;
+-    char data[65536];
++    uint32_t acked;
++    uint16_t window;
++    char data[1 << 20];
+     size_t len;
+ } conn;
+ 
+@@ -148,10 +156,14 @@ static void guest_arp_announce(void)
+     slirp_input(slirp, f, sizeof(f));
+ }
+ 
++/* The option of the guest's SYN: with 1460, one read can fill so_snd exactly */
++static const uint8_t mss_option[4] = { 2, 4, 1460 >> 8, 1460 & 0xff };
++
+ static void guest_tcp(uint8_t flags, uint32_t seq, const char *payload)
+ {
+     uint8_t f[14 + 20 + 20 + 64];
+-    size_t n = payload ? strlen(payload) : 0, tlen = 20 + n;
++    size_t opt = flags & TH_SYN ? sizeof(mss_option) : 0;
++    size_t n = payload ? strlen(payload) : 0, tlen = 20 + opt + n;
+     size_t o = eth_header(f, 0x0800);
+     uint8_t *t;
+     uint32_t sum;
+@@ -170,10 +182,13 @@ static void guest_tcp(uint8_t flags, uint32_t seq, const char *payload)
+     put16(t + 2, conn.port);
+     put32(t + 4, seq);
+     put32(t + 8, conn.rcv_nxt);
+-    t[12] = 5 << 4;
++    t[12] = (20 + opt) / 4 << 4;
+     t[13] = flags;
+     put16(t + 14, 65535);
+-    memcpy(t + 20, payload, n);
++    memcpy(t + 20, mss_option, opt);
++    if (n) {
++        memcpy(t + 20 + opt, payload, n);
++    }
+     sum = sum16(guest_ip, 4, sum16(host_ip, 4, 0)) + 6 + tlen;
+     put_cksum(t + 16, sum16(t, tlen, sum));
+     slirp_input(slirp, f, o + 20 + tlen);
+@@ -192,6 +207,10 @@ static slirp_ssize_t send_packet(const void *buf, size_t len, void *opaque)
+     n = ((f[16] << 8) | f[17]) - hl - (t[12] >> 4) * 4;
+     conn.port = (t[0] << 8) | t[1];
+     conn.rst |= t[13] & TH_RST;
++    if (t[13] & TH_ACK) {
++        conn.acked = get32(t + 8);
++        conn.window = (t[14] << 8) | t[15];
++    }
+     if (t[13] & TH_SYN) {
+         conn.syn = true;
+         conn.rcv_nxt = get32(t + 4) + 1;
+@@ -366,7 +385,7 @@ static int add_forward(bool unix_rule, const char *path, struct sockaddr_storage
+     return -1;
+ }
+ 
+-enum close_case { EARLY, LATE, HALF, PENDING, PENDING_FIN };
++enum close_case { EARLY, LATE, HALF, PENDING, PENDING_FIN, FULL, UNREAD };
+ 
+ /* What the client sends before it closes in the pending cases */
+ #define PENDING_LEN 50000u
+@@ -493,6 +512,152 @@ static void client_sends(int client, const char *data, size_t len)
+     expect(sent == len, "slirp did not read all that the client sent");
+ }
+ 
++/*
++ * The guest sends len bytes as slirp's window allows, and acknowledges only up
++ * to ack. Returns how many went before the window stayed shut for a second, or
++ * the connection was reset.
++ */
++static size_t guest_writes(uint32_t *seq, uint32_t ack, size_t len)
++{
++    static const char seg[] =
++        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWX";
++    const size_t n = sizeof(seg) - 1;
++    int64_t deadline = clock_get_ns(NULL) + 1000000000LL;
++    uint32_t got;
++    size_t sent = 0;
++
++    while (sent < len && !conn.rst && clock_get_ns(NULL) < deadline) {
++        if ((int32_t)(conn.acked + conn.window - (*seq + n)) < 0) {
++            pump(1);
++            continue;
++        }
++        got = conn.rcv_nxt;
++        conn.rcv_nxt = ack;
++        guest_tcp(TH_ACK | TH_PSH, *seq, seg);
++        conn.rcv_nxt = got;
++        *seq += n;
++        sent += n;
++        deadline = clock_get_ns(NULL) + 1000000000LL;
++    }
++    return sent;
++}
++
++/* The client sends until slirp and the socket take no more */
++static size_t client_fills(int client, char *sent, size_t max)
++{
++    size_t len = 0, k;
++    int stuck;
++
++    for (k = 0; k < max; k++) {
++        sent[k] = pattern(k);
++    }
++    expect(fcntl(client, F_SETFL, O_NONBLOCK) == 0, "client fcntl");
++    for (stuck = 0; stuck < 20 && len < max;) {
++        ssize_t n = write(client, sent + len, max - len);
++
++        if (n > 0) {
++            len += n;
++            stuck = 0;
++        } else {
++            expect(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK),
++                   "client write");
++            stuck++;
++        }
++        pump(1);
++    }
++    expect(conn.len < len, "the guest has all that the client sent");
++    return len;
++}
++
++/* More than so_rcv holds */
++#define GUEST_LEN 300000u
++
++/*
++ * The guest reads nothing while the client fills slirp and its socket, and
++ * closes. What the guest then sends has slirp poll the socket for writing with
++ * no room to read into. It must be able to send on, and get all the same every
++ * byte the client sent, and their end.
++ */
++static void full_buffer(int client)
++{
++    static char sent[1 << 20];
++    uint32_t seq = GUEST_ISS + 1, unread = conn.rcv_nxt;
++    size_t len = client_fills(client, sent, sizeof(sent));
++    int i, busy = 0;
++
++    close(client);
++    expect(guest_writes(&seq, unread, GUEST_LEN) >= GUEST_LEN,
++           "the guest cannot send on to a client that is gone");
++    for (i = 0; i < 50; i++) {
++        if (pump(1) > 0) {
++            busy++;
++        }
++    }
++    expect(busy < 10, "slirp keeps polling a socket whose client is gone");
++    expect(!conn.rst && tcp_connections(NULL) == 1,
++           "the connection was dropped with the client's data pending");
++
++    for (i = 0; i < 1000 && !conn.fin && !conn.rst; i++) {
++        guest_tcp(TH_ACK, seq, NULL);
++        pump(1);
++    }
++    expect(conn.len == len, "the guest lost data the client had sent");
++    expect(memcmp(conn.data, sent, len) == 0,
++           "the guest got other data than the client sent");
++    expect(conn.fin, "the client's end did not reach the guest");
++    guest_tcp(TH_ACK | TH_PSH, seq, "world");
++    for (i = 0; i < 50 && !conn.rst; i++) {
++        pump(1);
++    }
++    expect(conn.rst, "the guest was not told the client is gone");
++    expect(tcp_connections(NULL) == 0,
++           "the connection to a gone unix client was not closed");
++}
++
++/*
++ * As full_buffer(), but the guest has sent until its window shut when the
++ * client closes. slirp must open the window without the guest asking.
++ */
++static void unread_buffer(int client)
++{
++    static char sent[1 << 20];
++    uint32_t seq = GUEST_ISS + 1, unread = conn.rcv_nxt;
++    int i, busy = 0;
++
++    client_fills(client, sent, sizeof(sent));
++    expect(guest_writes(&seq, unread, 64u << 20) < (64u << 20),
++           "the guest's window never shut");
++    expect(!conn.rst, "the guest was reset by a client that does not read");
++    close(client);
++
++    for (i = 0; i < 100 && !conn.rst; i++) {
++        if (pump(1) > 0) {
++            busy++;
++        }
++    }
++    expect(busy < 10, "slirp keeps polling a socket whose client is gone");
++    expect(conn.rst || conn.window > 1460,
++           "the guest was not told that it can send again");
++    expect(guest_writes(&seq, unread, GUEST_LEN) >= GUEST_LEN || conn.rst,
++           "the guest cannot send on to a client that is gone");
++    for (i = 0; i < 1000 && !conn.fin && !conn.rst; i++) {
++        guest_tcp(TH_ACK, seq, NULL);
++        pump(1);
++    }
++    expect(conn.fin || conn.rst, "the client's end did not reach the guest");
++    expect(memcmp(conn.data, sent, conn.len) == 0,
++           "the guest got other data than the client sent");
++    if (!conn.rst) {
++        guest_tcp(TH_ACK | TH_PSH, seq, "world");
++        for (i = 0; i < 50 && !conn.rst; i++) {
++            pump(1);
++        }
++    }
++    expect(conn.rst, "the guest was not told the client is gone");
++    expect(tcp_connections(NULL) == 0,
++           "the connection to a gone client was not closed");
++}
++
+ static void run(bool unix_rule, enum close_case c)
+ {
+     SlirpConfig config = {
+@@ -529,6 +694,16 @@ static void run(bool unix_rule, enum close_case c)
+         }
+         expect(conn.len == 5, "the client's data did not reach the guest");
+         close(client);
++    } else if (c == FULL || c == UNREAD) {
++        guest_tcp(TH_SYN | TH_ACK, GUEST_ISS, NULL);
++        if (c == FULL) {
++            full_buffer(client);
++        } else {
++            unread_buffer(client);
++        }
++        slirp_cleanup(slirp);
++        remove_dir();
++        return;
+     } else if (c == PENDING || c == PENDING_FIN) {
+         static char sent[PENDING_LEN];
+ 
+@@ -582,17 +757,17 @@ static void run(bool unix_rule, enum close_case c)
+ int main(int argc, char *argv[])
+ {
+     static const char *const names[] = { "early", "late", "half", "pending",
+-                                        "pending-fin" };
++                                        "pending-fin", "full", "unread" };
+     int c;
+ 
+     /* As in QEMU: a write to a gone peer fails with EPIPE, not a signal. */
+     signal(SIGPIPE, SIG_IGN);
+     atexit(remove_dir);
+-    for (c = EARLY; c <= PENDING_FIN; c++) {
++    for (c = EARLY; c <= UNREAD; c++) {
+         if (argc < 2 || strcmp(argv[1], names[c]) == 0) {
+             run(true, c);
+             /* A TCP client's kernel resets the connection itself. */
+-            if (c <= HALF) {
++            if (c <= HALF || c == UNREAD) {
+                 run(false, c);
+             }
+         }
