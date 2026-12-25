@@ -48,10 +48,10 @@ index 9792140..ace8e6f 100644
  
  ARM PCI Hotplug
 diff --git a/hw/pci/pci.c b/hw/pci/pci.c
-index d319160..e2c32b6 100644
+index 6242204..95cf825 100644
 --- a/hw/pci/pci.c
 +++ b/hw/pci/pci.c
-@@ -3439,16 +3439,21 @@ void pci_set_power(PCIDevice *d, bool state)
+@@ -3448,16 +3448,21 @@ void pci_set_power(PCIDevice *d, bool state)
      }
  }
  
@@ -78,7 +78,7 @@ index d319160..e2c32b6 100644
          pci_device_reset(d);
      }
 diff --git a/hw/pci/pcie_sriov.c b/hw/pci/pcie_sriov.c
-index 6122a26..2d13640 100644
+index 7111f2f..6ae70b4 100644
 --- a/hw/pci/pcie_sriov.c
 +++ b/hw/pci/pcie_sriov.c
 @@ -32,7 +32,7 @@ static void unparent_vfs(PCIDevice *dev, uint16_t total_vfs)
@@ -119,7 +119,7 @@ index 6122a26..2d13640 100644
      } else {
          uint8_t *wmask = dev->wmask + dev->exp.sriov_cap;
          uint16_t num_vfs = pci_get_word(cfg + PCI_SRIOV_NUM_VF);
-@@ -431,13 +436,13 @@ void pcie_sriov_config_write(PCIDevice *dev, uint32_t address,
+@@ -444,13 +449,13 @@ void pcie_sriov_config_write(PCIDevice *dev, uint32_t address,
      trace_sriov_config_write(dev->name, PCI_SLOT(dev->devfn),
                               PCI_FUNC(dev->devfn), off, val, len);
  

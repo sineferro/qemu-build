@@ -338,7 +338,7 @@ diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
 index c2ab768..ee52411 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -246,6 +246,8 @@ qtests_arm = \
+@@ -248,6 +248,8 @@ qtests_arm = \
    (config_all_devices.has_key('CONFIG_PFLASH_CFI02') and
     config_all_devices.has_key('CONFIG_MUSICPAL') ? ['pflash-cfi02-test'] : []) + \
    (config_all_devices.has_key('CONFIG_ASPEED_SOC') ? qtests_aspeed : []) + \

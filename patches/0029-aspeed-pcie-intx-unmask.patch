@@ -33,7 +33,7 @@ and acknowledged, and one acknowledged while masked, behave as before.
  create mode 100644 tests/qtest/aspeed-pcie-intx-test.c
 
 diff --git a/hw/pci-host/aspeed_pcie.c b/hw/pci-host/aspeed_pcie.c
-index b46eb74..b6be1b6 100644
+index ceb010f..30ab0a2 100644
 --- a/hw/pci-host/aspeed_pcie.c
 +++ b/hw/pci-host/aspeed_pcie.c
 @@ -89,25 +89,39 @@ static void aspeed_pcie_root_port_class_init(ObjectClass *klass,

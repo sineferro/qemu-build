@@ -1,8 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Li RongQing <lirongqing@baidu.com>
 Date: Fri, 18 Sep 2026 14:35:26 +0800
-Subject: [PATCH 1/2] pcie_sriov: fix wrong write width and off-by-one in
- pf_reset
+Subject: [PATCH] pcie_sriov: fix wrong write width and off-by-one in pf_reset
 
 pcie_sriov_pf_reset() restores the VF BAR type registers using
 pci_set_quad() with a 4-byte stride. Since each VF BAR register is
@@ -44,7 +43,7 @@ Message-ID: <20260918063526.2191-1-lirongqing@baidu.com>
  1 file changed, 5 insertions(+), 5 deletions(-)
 
 diff --git a/hw/pci/pcie_sriov.c b/hw/pci/pcie_sriov.c
-index c41ac95..6122a26 100644
+index 8189122..7111f2f 100644
 --- a/hw/pci/pcie_sriov.c
 +++ b/hw/pci/pcie_sriov.c
 @@ -229,7 +229,7 @@ void pcie_sriov_pf_init_vf_bar(PCIDevice *dev, int region_num,
@@ -74,7 +73,7 @@ index c41ac95..6122a26 100644
          PCIIORegion *region = &vfs[0]->io_regions[i];
  
          if (region->size) {
-@@ -463,8 +463,8 @@ void pcie_sriov_pf_reset(PCIDevice *dev)
+@@ -476,8 +476,8 @@ void pcie_sriov_pf_reset(PCIDevice *dev)
       */
      pci_set_word(dev->config + sriov_cap + PCI_SRIOV_SYS_PGSIZE, 0x1);
  

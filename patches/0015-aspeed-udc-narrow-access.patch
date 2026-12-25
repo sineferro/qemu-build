@@ -229,7 +229,7 @@ diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
 index 572054e..31a0f7d 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -227,7 +227,8 @@ qtests_aspeed = \
+@@ -229,7 +229,8 @@ qtests_aspeed = \
     'aspeed_hace-test',
     'aspeed_lpc-test',
     'aspeed_scu-test',

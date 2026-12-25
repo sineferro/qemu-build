@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: qemu-build <qemu-build@localhost>
 Date: Sat, 28 Nov 2026 09:12:52 -0500
-Subject: [PATCH 2/2] hw/misc/pcie-placeholder: add a current link below the
+Subject: [PATCH] hw/misc/pcie-placeholder: add a current link below the
  capability
 
 The placeholder's link-speed and link-width set LnkCap and LnkSta

@@ -229,6 +229,3 @@ index ead548d..91113bf 100644
 +    qtest_add_func("/ast2600/secondary-start/tlbi", test_tlbi);
      return g_test_run();
  }
--- 
-2.56.1
-

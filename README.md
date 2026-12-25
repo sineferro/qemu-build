@@ -63,7 +63,7 @@ message says what it changes and why.
 ### Migrating vfio-user devices
 
 - A machine with a `vfio-user-pci` device whose server does not support migration cannot be migrated or saved
-  (`migrate`, `savevm`): QEMU refuses. QEMU 11.1.3 without these patches lets it, and loses the device's state without
+  (`migrate`, `savevm`): QEMU refuses. QEMU 11.1.4 without these patches lets it, and loses the device's state without
   a word.
 - With two or more such devices whose servers support migration, QEMU migrates the machine only if every one of the
   servers offers peer-to-peer migration (`VFIO_MIGRATION_P2P`) and takes the `RUNNING_P2P` state. That includes a
