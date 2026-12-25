@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: qemu-build <qemu-build@localhost>
 Date: Sat, 28 Nov 2026 09:10:38 -0500
-Subject: [PATCH 1/2] hw/pci-bridge/xio3130: add x-speed and x-width to the
- switch ports
+Subject: [PATCH] hw/pci-bridge/xio3130: add x-speed and x-width to the switch
+ ports
 
 pcie-root-port takes x-speed and x-width to set the link it advertises,
 but the TI X3130 switch ports, the only PCIe switch in QEMU outside CXL,
@@ -165,7 +165,7 @@ diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
 index 91e334c..572054e 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -78,6 +78,7 @@ qtests_i386 = \
+@@ -81,6 +81,7 @@ qtests_i386 = \
    (config_all_devices.has_key('CONFIG_HDA') ? ['intel-hda-test'] : []) +                    \
    (config_all_devices.has_key('CONFIG_I82801B11') ? ['i82801b11-test'] : []) +             \
    (config_all_devices.has_key('CONFIG_IOH3420') ? ['ioh3420-test'] : []) +                  \

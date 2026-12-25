@@ -48,7 +48,7 @@ index e7d67c8..54efd50 100644
  =======================
  
 diff --git a/hw/sd/sd.c b/hw/sd/sd.c
-index 780e9f6..df1dcab 100644
+index 6402355..b1954f7 100644
 --- a/hw/sd/sd.c
 +++ b/hw/sd/sd.c
 @@ -166,6 +166,7 @@ struct SDState {
@@ -72,7 +72,7 @@ index 780e9f6..df1dcab 100644
  }
  
  static void emmc_set_csd(SDState *sd, uint64_t size)
-@@ -3215,6 +3222,7 @@ static const Property sd_properties[] = {
+@@ -3241,6 +3248,7 @@ static const Property sd_properties[] = {
  static const Property emmc_properties[] = {
      DEFINE_PROP_UINT64("boot-partition-size", SDState, boot_part_size, 0),
      DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),

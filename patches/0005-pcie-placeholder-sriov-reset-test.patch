@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: qemu-build <qemu-build@localhost>
 Date: Sat, 28 Nov 2026 07:10:12 -0500
-Subject: [PATCH 2/2] hw/misc/pcie-placeholder: test that SR-IOV reset spares
- the next capability
+Subject: [PATCH] hw/misc/pcie-placeholder: test that SR-IOV reset spares the
+ next capability
 
 pcie_sriov_pf_reset() in QEMU 11.1.3 rewrites the VF BAR registers with
 8-byte stores at a 4-byte stride, over PCI_NUM_REGIONS (7) slots.  The

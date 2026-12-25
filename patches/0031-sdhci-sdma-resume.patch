@@ -22,7 +22,7 @@ The new test reads and writes an eMMC across two 4 KiB boundaries.
  create mode 100644 tests/qtest/aspeed-emmc-test.c
 
 diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
-index a612e5c..d6ae216 100644
+index dd45b5e..f7fcba6 100644
 --- a/hw/sd/sdhci.c
 +++ b/hw/sd/sdhci.c
 @@ -306,6 +306,7 @@ static void sdhci_reset(SDHCIState *s)
@@ -33,7 +33,7 @@ index a612e5c..d6ae216 100644
      s->pending_insert_state = false;
      if (object_dynamic_cast(OBJECT(s), TYPE_FSL_ESDHC_BE) ||
              object_dynamic_cast(OBJECT(s), TYPE_FSL_ESDHC_LE)) {
-@@ -681,6 +682,7 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
+@@ -692,6 +693,7 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
      if (s->blkcnt == 0) {
          sdhci_end_transfer(s);
      } else {
@@ -41,7 +41,7 @@ index a612e5c..d6ae216 100644
          sdhci_update_irq(s);
      }
  }
-@@ -710,6 +712,7 @@ static void sdhci_sdma_transfer_single_block(SDHCIState *s)
+@@ -721,6 +723,7 @@ static void sdhci_sdma_transfer_single_block(SDHCIState *s)
  
  static void sdhci_sdma_transfer(SDHCIState *s)
  {
@@ -49,7 +49,7 @@ index a612e5c..d6ae216 100644
      if ((s->blkcnt == 1) || !(s->trnmod & SDHC_TRNS_MULTI)) {
          sdhci_sdma_transfer_single_block(s);
      } else {
-@@ -1164,6 +1167,7 @@ static inline void sdhci_reset_write(SDHCIState *s, uint8_t value)
+@@ -1175,6 +1178,7 @@ static inline void sdhci_reset_write(SDHCIState *s, uint8_t value)
                  SDHC_DATA_INHIBIT | SDHC_DAT_LINE_ACTIVE);
          s->blkgap &= ~(SDHC_STOP_AT_GAP_REQ | SDHC_CONTINUE_REQ);
          s->stopped_state = sdhc_not_stopped;
@@ -57,7 +57,7 @@ index a612e5c..d6ae216 100644
          s->norintsts &= ~(SDHC_NIS_WBUFRDY | SDHC_NIS_RBUFRDY |
                  SDHC_NIS_DMA | SDHC_NIS_TRSCMP | SDHC_NIS_BLKGAP);
          break;
-@@ -1185,7 +1189,11 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
+@@ -1196,7 +1200,11 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
  
      switch (offset & ~0x3) {
      case SDHC_SYSAD:
@@ -70,7 +70,7 @@ index a612e5c..d6ae216 100644
              s->sdmasysad = (s->sdmasysad & mask) | value;
              MASKED_WRITE(s->sdmasysad, mask, value);
              /* Writing to last byte of sdmasysad might trigger transfer */
-@@ -1489,6 +1497,24 @@ static const VMStateDescription sdhci_pending_insert_vmstate = {
+@@ -1500,6 +1508,24 @@ static const VMStateDescription sdhci_pending_insert_vmstate = {
      },
  };
  
@@ -95,7 +95,7 @@ index a612e5c..d6ae216 100644
  const VMStateDescription sdhci_vmstate = {
      .name = "sdhci",
      .version_id = 1,
-@@ -1526,6 +1552,7 @@ const VMStateDescription sdhci_vmstate = {
+@@ -1537,6 +1563,7 @@ const VMStateDescription sdhci_vmstate = {
      },
      .subsections = (const VMStateDescription * const []) {
          &sdhci_pending_insert_vmstate,

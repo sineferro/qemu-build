@@ -2833,7 +2833,7 @@ diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
 index 1bbf01b..6b8ef76 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -224,6 +224,7 @@ qtests_npcm8xx = \
+@@ -226,6 +226,7 @@ qtests_npcm8xx = \
    ['npcm_gmac-test']
  qtests_aspeed = \
    ['aspeed_gpio-test',

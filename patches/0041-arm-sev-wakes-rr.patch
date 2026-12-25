@@ -24,25 +24,25 @@ wait in WFE for a flag, and the primary core set a word and the flag,
 send an event, and change the word after a delay; the secondary core
 must read the word as first set.
 ---
- target/arm/tcg/op_helper.c                | 18 +++++-
+ target/arm/tcg/op_helper.c                | 15 +++++
  tests/qtest/aspeed-secondary-start-test.c | 79 +++++++++++++++++++++++
- 2 files changed, 96 insertions(+), 1 deletion(-)
+ 2 files changed, 94 insertions(+)
 
 diff --git a/target/arm/tcg/op_helper.c b/target/arm/tcg/op_helper.c
-index 56d7983..2b1ec2e 100644
+index ace95bf..fa86f48 100644
 --- a/target/arm/tcg/op_helper.c
 +++ b/target/arm/tcg/op_helper.c
-@@ -475,14 +475,30 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
+@@ -475,7 +475,9 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
  
  void HELPER(sev)(CPUARMState *env)
  {
--    CPUState *cs = env_cpu(env);
 +    CPUState *self = env_cpu(env);
-+    CPUState *cs;
+     CPUState *cs;
 +    bool woke_sibling = false;
-+
-     CPU_FOREACH(cs) {
-         ARMCPU *target_cpu = ARM_CPU(cs);
+ 
+     BQL_LOCK_GUARD();
+ 
+@@ -484,8 +486,21 @@ void HELPER(sev)(CPUARMState *env)
          target_cpu->env.event_register = true;
          if (!qemu_cpu_is_self(cs)) {
              qemu_cpu_kick(cs);
@@ -180,6 +180,3 @@ index e62ad65..ead548d 100644
 +    qtest_add_func("/ast2600/secondary-start/sev", test_sev);
      return g_test_run();
  }
--- 
-2.56.1
-
