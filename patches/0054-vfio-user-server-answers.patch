@@ -1,0 +1,377 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Fri, 25 Dec 2026 12:08:12 -0500
+Subject: [PATCH] vfio-user: do not trust the server's data_fd and data size
+
+Two answers of a server that is wrong harm QEMU while it migrates a
+vfio-user device.
+
+The data of a migration goes over the socket, and data_fd in a change of
+the device's state is unused: it is to be -1 in the request and in the
+reply.  QEMU sends 0, and takes any other number than -1 in the reply for
+a file of its own.  A server that leaves the field as it was makes QEMU
+close its stdin and fail the migration.  Send -1, and ignore what comes
+back.
+
+The size in the reply to VFIO_USER_MIG_DATA_READ is checked against the
+caller's buffer, but the message can be smaller, as it is limited to what
+the server takes in one transfer.  A size between the two makes QEMU read
+past the message, and crash.  Check it against the size that was asked
+for.
+
+The qtest's server can now migrate.  The cases move a device, and a PF
+with two VFs, to another QEMU through a file, and check that the servers
+there have the state and were not reset after it; and save a machine
+whose server is wrong in each of the two ways.
+---
+ hw/vfio-user/device.c        |  16 ++-
+ tests/qtest/vfio-user-test.c | 227 ++++++++++++++++++++++++++++++++++-
+ 2 files changed, 236 insertions(+), 7 deletions(-)
+
+diff --git a/hw/vfio-user/device.c b/hw/vfio-user/device.c
+index a0c23e1..ecc54ce 100644
+--- a/hw/vfio-user/device.c
++++ b/hw/vfio-user/device.c
+@@ -143,6 +143,7 @@ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
+     VFIOUserProxy *proxy = vbasedev->proxy;
+     Error *local_err = NULL;
+     uint16_t feat = feature->flags & VFIO_DEVICE_FEATURE_MASK;
++    struct vfio_device_feature_mig_state *mig_state = NULL;
+     int size;
+ 
+     /*
+@@ -170,6 +171,12 @@ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
+         return -E2BIG;
+     }
+ 
++    /* The data goes over the socket, so data_fd is -1 both ways. */
++    if (feat == VFIO_DEVICE_FEATURE_MIG_DEVICE_STATE) {
++        mig_state = (struct vfio_device_feature_mig_state *)feature->data;
++        mig_state->data_fd = -1;
++    }
++
+     msgp = g_malloc0(size);
+ 
+     vfio_user_request_msg(&msgp->hdr, VFIO_USER_DEVICE_FEATURE, size, 0);
+@@ -197,6 +204,11 @@ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
+ 
+     memcpy(feature, &msgp->argsz, feature->argsz);
+ 
++    /* Anything else would be taken for a file of QEMU's own, and closed. */
++    if (mig_state) {
++        mig_state->data_fd = -1;
++    }
++
+     /*
+      * Pre-copy is not supported over vfio-user yet. Strip the PRE_COPY bit
+      * from the advertised migration flags so the generic migration code never
+@@ -642,8 +654,8 @@ static ssize_t vfio_user_device_io_mig_data_read(VFIODevice *vbasedev,
+         return -msgp->hdr.error_reply;
+     }
+ 
+-    /* Bounds check: Ensure server didn't overflow our buffer */
+-    if (msgp->size > buf_size) {
++    /* Bounds check: msgp has space for read_size, not for buf_size */
++    if (msgp->size > read_size) {
+         error_report("%s: server sent more data than requested", __func__);
+         return -EINVAL;
+     }
+diff --git a/tests/qtest/vfio-user-test.c b/tests/qtest/vfio-user-test.c
+index 2b58949..8068dbe 100644
+--- a/tests/qtest/vfio-user-test.c
++++ b/tests/qtest/vfio-user-test.c
+@@ -28,6 +28,10 @@
+ #define PBA_OFFSET      0x1000
+ #define SRIOV_CAP       0x140
+ 
++/* The state takes several messages of the size that the server allows. */
++#define STATE_SIZE      40000
++#define MAX_XFER        "16384"
++
+ /* A device that answers the client, in a thread, until the client leaves. */
+ typedef struct Server {
+     char *path;
+@@ -36,6 +40,14 @@ typedef struct Server {
+     uint32_t id;
+     int resets;
+     uint8_t config[PCIE_CONFIG_SPACE_SIZE];
++
++    uint64_t mig_flags;     /* 0: the server has no migration */
++    int32_t data_fd;        /* what it answers, -1 if it is right */
++    uint32_t claim;         /* the size it claims to send, 0 for the real one */
++    uint32_t mig_state;
++    uint32_t pos;
++    bool reset_after_load;
++    uint8_t state[STATE_SIZE];
+ } Server;
+ 
+ static void put_ext_cap(Server *s, uint16_t id, int pos, int next)
+@@ -86,6 +98,63 @@ static uint64_t region_size(uint32_t index)
+     }
+ }
+ 
++static size_t refuse(VFIOUserHdr *hdr)
++{
++    hdr->flags = VFIO_USER_ERROR;
++    hdr->error_reply = ENOTSUP;
++    return sizeof(*hdr);
++}
++
++static size_t answer_feature(Server *s, VFIOUserDeviceFeature *msg)
++{
++    struct vfio_device_feature_migration *mig = (void *)msg->data;
++    struct vfio_device_feature_mig_state *state = (void *)msg->data;
++    struct vfio_device_feature_mig_data_size *size = (void *)msg->data;
++
++    if (!s->mig_flags) {
++        return refuse(&msg->hdr);
++    }
++    switch (msg->flags & VFIO_DEVICE_FEATURE_MASK) {
++    case VFIO_DEVICE_FEATURE_MIGRATION:
++        mig->flags = s->mig_flags;
++        break;
++    case VFIO_DEVICE_FEATURE_MIG_DEVICE_STATE:
++        g_assert_cmpint(state->data_fd, ==, -1);
++        s->mig_state = state->device_state;
++        state->data_fd = s->data_fd;
++        break;
++    case VFIO_DEVICE_FEATURE_MIG_DATA_SIZE:
++        size->stop_copy_length = STATE_SIZE;
++        break;
++    case VFIO_DEVICE_FEATURE_DMA_LOGGING_START:
++    case VFIO_DEVICE_FEATURE_DMA_LOGGING_STOP:
++    case VFIO_DEVICE_FEATURE_DMA_LOGGING_REPORT:
++        /* No page is dirty. */
++        break;
++    default:
++        return refuse(&msg->hdr);
++    }
++    return msg->hdr.size;
++}
++
++static size_t answer_mig_data(Server *s, VFIOUserMigData *msg)
++{
++    uint32_t len = MIN(msg->size, STATE_SIZE - s->pos);
++
++    if (msg->hdr.command == VFIO_USER_MIG_DATA_READ) {
++        g_assert_cmpuint(s->mig_state, ==, VFIO_DEVICE_STATE_STOP_COPY);
++        memcpy(msg->data, s->state + s->pos, len);
++        msg->size = s->claim ?: len;
++    } else {
++        g_assert_cmpuint(s->mig_state, ==, VFIO_DEVICE_STATE_RESUMING);
++        g_assert_cmpuint(msg->size, ==, len);
++        memcpy(s->state + s->pos, msg->data, len);
++    }
++    s->pos += len;
++    return sizeof(*msg) +
++           (msg->hdr.command == VFIO_USER_MIG_DATA_READ ? len : 0);
++}
++
+ /* Turns the request into its reply; returns the reply's size. */
+ static size_t answer(Server *s, VFIOUserHdr *hdr)
+ {
+@@ -93,10 +162,13 @@ static size_t answer(Server *s, VFIOUserHdr *hdr)
+     VFIOUserRegionInfo *region = (void *)hdr;
+     VFIOUserIRQInfo *irq = (void *)hdr;
+     VFIOUserRegionRW *rw = (void *)hdr;
++    VFIOUserVersion *version = (void *)hdr;
+ 
+     switch (hdr->command) {
+     case VFIO_USER_VERSION:
+-        return sizeof(VFIOUserVersion);
++        strcpy(version->capabilities,
++               "{\"capabilities\":{\"max_data_xfer_size\":" MAX_XFER "}}");
++        return sizeof(*version) + strlen(version->capabilities) + 1;
+     case VFIO_USER_DEVICE_GET_INFO:
+         info->flags = VFIO_DEVICE_FLAGS_PCI | VFIO_DEVICE_FLAGS_RESET;
+         info->num_regions = VFIO_PCI_NUM_REGIONS;
+@@ -121,18 +193,27 @@ static size_t answer(Server *s, VFIOUserHdr *hdr)
+         }
+         return sizeof(*rw) + rw->count;
+     case VFIO_USER_REGION_WRITE:
++        if (rw->region == VFIO_PCI_CONFIG_REGION_INDEX &&
++            rw->offset == PCI_COMMAND && rw->count == 2) {
++            memcpy(s->config + PCI_COMMAND, rw->data, 2);
++        }
+         return sizeof(*rw);
+     case VFIO_USER_DEVICE_RESET:
+         qatomic_inc(&s->resets);
++        stw_le_p(s->config + PCI_COMMAND, 0);
++        s->reset_after_load |= s->mig_state == VFIO_DEVICE_STATE_RESUMING;
+         return sizeof(*hdr);
++    case VFIO_USER_DEVICE_FEATURE:
++        return answer_feature(s, (void *)hdr);
++    case VFIO_USER_MIG_DATA_READ:
++    case VFIO_USER_MIG_DATA_WRITE:
++        return answer_mig_data(s, (void *)hdr);
+     case VFIO_USER_DMA_MAP:
+     case VFIO_USER_DMA_UNMAP:
+     case VFIO_USER_DEVICE_SET_IRQS:
+         return sizeof(*hdr);
+     default:
+-        hdr->flags = VFIO_USER_ERROR;
+-        hdr->error_reply = ENOTSUP;
+-        return sizeof(*hdr);
++        return refuse(hdr);
+     }
+ }
+ 
+@@ -166,8 +247,9 @@ static void server_start(Server *s, const char *dir, int n, uint32_t id)
+ {
+     struct sockaddr_un addr = { .sun_family = AF_UNIX };
+ 
++    memset(s, 0, sizeof(*s));
+     s->id = id;
+-    s->resets = 0;
++    s->data_fd = -1;
+     s->path = g_strdup_printf("%s/%d", dir, n);
+     g_strlcpy(addr.sun_path, s->path, sizeof(addr.sun_path));
+     s->fd = socket(AF_UNIX, SOCK_STREAM, 0);
+@@ -439,6 +521,136 @@ static void test_no_space(void)
+     rmdir(dir);
+ }
+ 
++/* A PF and its VFs, if any, whose servers can migrate. */
++static QTestState *start_migratable(Server *s, const char *dir, int vfs,
++                                    const char *more)
++{
++    g_autoptr(GString) args = g_string_new("-M q35 -nodefaults "
++        "-device pcie-root-port,id=rp,addr=04.0,chassis=1,slot=1");
++
++    /* The VFs come before their PF. */
++    for (int i = vfs; i >= 0; i--) {
++        g_autofree char *addr = g_strdup_printf("0.%d", i);
++
++        server_start(&s[i], dir, i, i ? VF_ID : PF_ID);
++        /* QEMU migrates several devices only if all of them have P2P. */
++        s[i].mig_flags = VFIO_MIGRATION_STOP_COPY |
++                         (vfs ? VFIO_MIGRATION_P2P : 0);
++        g_string_append_printf(args, " -device \"" DEVICE "\"", i, "rp", addr,
++                               s[i].path, i ?
++                               ", 'enable-migration': 'on', 'sriov-pf': 'f0'" :
++                               ", 'enable-migration': 'on'");
++    }
++    put_sriov(&s[PF]);
++    g_string_append(args, more);
++    return qtest_init(args->str);
++}
++
++/* Returns whether the machine was saved. */
++static bool save(QTestState *qts, const char *uri)
++{
++    qtest_qmp_assert_success(qts, "{'execute': 'migrate',"
++                             " 'arguments': {'uri': %s}}", uri);
++    while (true) {
++        QDict *r = qtest_qmp_assert_success_ref(qts,
++                                            "{'execute': 'query-migrate'}");
++        const char *status = qdict_get_try_str(r, "status");
++        bool completed = !g_strcmp0(status, "completed");
++        bool failed = !g_strcmp0(status, "failed");
++
++        qobject_unref(r);
++        if (completed || failed) {
++            return completed;
++        }
++        g_usleep(1000);
++    }
++}
++
++static void test_migrate(const void *opaque)
++{
++    int vfs = GPOINTER_TO_INT(opaque);
++    const uint16_t command = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
++    g_autofree char *dir = g_dir_make_tmp("vfio-user-XXXXXX", NULL);
++    g_autofree char *dir2 = g_dir_make_tmp("vfio-user-XXXXXX", NULL);
++    g_autofree char *path = g_strdup_printf("%s/state", dir);
++    g_autofree char *uri = g_strdup_printf("file:%s", path);
++    g_autofree Server *src = g_new(Server, 1 + vfs);
++    g_autofree Server *dst = g_new(Server, 1 + vfs);
++    QTestState *from = start_migratable(src, dir, vfs, "");
++    QTestState *to = start_migratable(dst, dir2, vfs, " -incoming defer");
++
++    for (int i = 0; i <= vfs; i++) {
++        for (int j = 0; j < STATE_SIZE; j++) {
++            src[i].state[j] = i + j + (j >> 8);
++        }
++    }
++    enable_port(from);
++    if (vfs) {
++        qtest_writew(from, ecam(PF, SRIOV_CAP + PCI_SRIOV_NUM_VF), vfs);
++        qtest_writew(from, ecam(PF, SRIOV_CAP + PCI_SRIOV_CTRL),
++                     PCI_SRIOV_CTRL_VFE | PCI_SRIOV_CTRL_MSE);
++    }
++    for (int i = 0; i <= vfs; i++) {
++        qtest_writew(from, ecam(i, PCI_COMMAND), command);
++    }
++
++    g_assert_true(save(from, uri));
++    qtest_qmp_assert_success(to, "{'execute': 'migrate-incoming',"
++                             " 'arguments': {'uri': %s}}", uri);
++    qtest_qmp_eventwait(to, "RESUME");
++    /* The event comes before the devices run; this returns after it. */
++    qtest_qmp_assert_success(to, "{'execute': 'query-status'}");
++
++    for (int i = 0; i <= vfs; i++) {
++        g_assert_cmpmem(dst[i].state, dst[i].pos, src[i].state, STATE_SIZE);
++        g_assert_false(dst[i].reset_after_load);
++        g_assert_cmpuint(dst[i].mig_state, ==, VFIO_DEVICE_STATE_RUNNING);
++        g_assert_cmphex(qtest_readw(to, ecam(i, PCI_COMMAND)), ==, command);
++    }
++
++    qtest_quit(from);
++    qtest_quit(to);
++    for (int i = 0; i <= vfs; i++) {
++        server_join(&src[i]);
++        server_join(&dst[i]);
++    }
++    unlink(path);
++    rmdir(dir);
++    rmdir(dir2);
++}
++
++/* Saves a machine whose server is wrong in one way. */
++static void save_from_bad_server(int32_t data_fd, uint32_t claim, bool saved)
++{
++    g_autofree char *dir = g_dir_make_tmp("vfio-user-XXXXXX", NULL);
++    g_autofree char *path = g_strdup_printf("%s/state", dir);
++    g_autofree char *uri = g_strdup_printf("file:%s", path);
++    Server s;
++    QTestState *qts = start_migratable(&s, dir, 0, "");
++
++    s.data_fd = data_fd;
++    s.claim = claim;
++    g_assert_cmpint(save(qts, uri), ==, saved);
++    qtest_qmp_assert_success(qts, "{'execute': 'query-status'}");
++
++    qtest_quit(qts);
++    server_join(&s);
++    unlink(path);
++    rmdir(dir);
++}
++
++/* QEMU must not take the 0 for its own stdin, and close it. */
++static void test_data_fd(void)
++{
++    save_from_bad_server(0, 0, true);
++}
++
++/* More than the message holds, but not more than QEMU has space for. */
++static void test_data_size(void)
++{
++    save_from_bad_server(-1, STATE_SIZE, false);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -446,5 +658,10 @@ int main(int argc, char **argv)
+     qtest_add_func("/vfio-user/failed-add", test_failed_add);
+     qtest_add_func("/vfio-user/sriov", test_sriov);
+     qtest_add_func("/vfio-user/sriov-no-space", test_no_space);
++    qtest_add_data_func("/vfio-user/migrate", GINT_TO_POINTER(0), test_migrate);
++    qtest_add_data_func("/vfio-user/migrate-sriov", GINT_TO_POINTER(NUM_VFS),
++                        test_migrate);
++    qtest_add_func("/vfio-user/migrate-data-fd", test_data_fd);
++    qtest_add_func("/vfio-user/migrate-data-size", test_data_size);
+     return g_test_run();
+ }

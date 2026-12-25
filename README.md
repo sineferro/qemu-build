@@ -52,12 +52,25 @@ message says what it changes and why.
 | `0042` | A fix to TLB flushes that must reach every core, such as Arm's broadcast TLB invalidations, with one TCG thread: every core's TLB is flushed at once instead of the sending core giving up its time slice for each flush, which can slow a Linux boot to a crawl, as, for example, in Linux's `stop_machine()` while one core changes kernel page permissions and the other waits |
 | `0043` | A fix to the FTGMAC100 network controller: a frame larger than the receive buffer size spans several descriptors instead of being cut off after the first, and a frame the free descriptors cannot hold is dropped whole with a no-buffer interrupt. VLAN tag removal happens before the split, so each length counts what was written |
 | `0044`, `0051` | Fixes to the `vfio-user-pci` client, for devices that a server outside QEMU plays: plugging out a device with MSI-X, and a `device_add` that fails, no longer crash QEMU |
-| `0045` to `0050` | From the QEMU list, not merged there: a machine with a `vfio-user-pci` device can be migrated or saved to a file, if the device's server supports it (`enable-migration=on`) |
+| `0045` to `0050` | From the QEMU list, not merged there: a machine with a `vfio-user-pci` device can be migrated or saved to a file, if the device's server supports it (`enable-migration=on`). See "Migrating vfio-user devices" |
 | `0052` | A fix to SR-IOV: a virtual function that the user created (`sriov-pf=`) keeps its state when a saved machine is loaded, instead of being reset by its physical function's load |
 | `0053` | SR-IOV on `vfio-user-pci`: each virtual function is a device with a server of its own, and names its physical function with `sriov-pf=` |
+| `0054` | Fixes to the migration of `vfio-user-pci` devices: a server that answers with a `data_fd` or with too large a data size no longer makes QEMU close its stdin or crash |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 | `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
+
+### Migrating vfio-user devices
+
+- A machine with a `vfio-user-pci` device whose server does not support migration cannot be migrated or saved
+  (`migrate`, `savevm`): QEMU refuses. QEMU 11.1.3 without these patches lets it, and loses the device's state without
+  a word.
+- With two or more such devices whose servers support migration, QEMU migrates the machine only if every one of the
+  servers offers peer-to-peer migration (`VFIO_MIGRATION_P2P`) and takes the `RUNNING_P2P` state. That includes a
+  physical function with its virtual functions. QEMU's description of the protocol lists the state as not used in
+  vfio-user, so a server that keeps to it can be migrated only as the machine's single device.
+- `data_fd` in the reply to a change of the migration state is to be -1. `0054` ignores any other value, but other
+  QEMUs with the series may not.
 
 ## How the patches were written
 
@@ -612,5 +625,5 @@ as their authors posted them, and each names its mail:
   takes them, so a server written for this build may need a change later.
 
 On 11.2.0 two hunks of the series need placing by hand, and that release refuses to migrate a vfio-user device
-at all, which the series has to lift. Drop these patches when a release has them. `0051` to `0053` are not from
-the list.
+at all, which the series has to lift. Drop these patches when a release has them. `0051` to `0054` are not from
+the list; `0054` changes what `0048` and `0049` add, so it goes when they do, unless the release still needs it.
