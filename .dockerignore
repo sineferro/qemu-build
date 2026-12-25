@@ -1,0 +1,3 @@
+# The image needs the packed releases and nothing else.
+*
+!dist/*-linux-*.tar.xz
