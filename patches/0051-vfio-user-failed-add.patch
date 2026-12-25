@@ -1,0 +1,309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Thu, 24 Dec 2026 09:03:08 -0500
+Subject: [PATCH] vfio-user: do not free a device twice when it cannot be added
+
+vfio_user_pci_realize() calls vfio_pci_put_device() when it fails late,
+such as for a server without migration under enable-migration=on.  Then
+the device is finalized, and vfio_user_pci_finalize() looks at the MSI-X
+state that is freed by then, and calls vfio_pci_put_device() a second
+time.  A device_add that fails like this takes the running machine down
+with it.
+
+Leave it to finalize, as vfio-pci does.
+
+Add a qtest for the vfio-user client, with a small server of its own in
+a thread.  One case plugs a device with MSI-X out, which aborted QEMU
+before "vfio-user: Do not delete the subregion".  The other adds a
+device that fails, and QEMU crashes in it without this change.
+---
+ MAINTAINERS                  |   1 +
+ hw/vfio-user/pci.c           |   1 -
+ tests/qtest/meson.build      |   3 +
+ tests/qtest/vfio-user-test.c | 239 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 243 insertions(+), 1 deletion(-)
+ create mode 100644 tests/qtest/vfio-user-test.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index bdf1a6b..9792140 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -4542,6 +4542,7 @@ F: docs/system/devices/vfio-user.rst
+ F: hw/vfio-user/*
+ F: subprojects/libvfio-user.wrap
+ F: tests/functional/x86_64/test_vfio_user_client.py
++F: tests/qtest/vfio-user-test.c
+ 
+ EBPF
+ M: Jason Wang <jasowangio@gmail.com>
+diff --git a/hw/vfio-user/pci.c b/hw/vfio-user/pci.c
+index 92fe2af..dd0b823 100644
+--- a/hw/vfio-user/pci.c
++++ b/hw/vfio-user/pci.c
+@@ -352,7 +352,6 @@ out_teardown:
+     vfio_pci_bars_exit(vdev);
+ error:
+     error_prepend(errp, VFIO_MSG_PREFIX, vdev->vbasedev.name);
+-    vfio_pci_put_device(vdev);
+ }
+ 
+ static void vfio_user_pci_init(Object *obj)
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 032a42e..0f1e651 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -75,6 +75,9 @@ qtests_i386 = \
+   (host_os == 'linux' and                                                                  \
+    config_all_devices.has_key('CONFIG_ISA_IPMI_BT') and
+    config_all_devices.has_key('CONFIG_IPMI_EXTERN') ? ['ipmi-bt-test'] : []) +              \
++  (config_all_devices.has_key('CONFIG_I440FX') and                                          \
++   config_all_devices.has_key('CONFIG_Q35') and                                             \
++   config_all_devices.has_key('CONFIG_VFIO_USER') ? ['vfio-user-test'] : []) +              \
+   (config_all_devices.has_key('CONFIG_WDT_IB700') ? ['wdt_ib700-test'] : []) +              \
+   (config_all_devices.has_key('CONFIG_PVPANIC_ISA') ? ['pvpanic-test'] : []) +              \
+   (config_all_devices.has_key('CONFIG_PVPANIC_PCI') ? ['pvpanic-pci-test'] : []) +          \
+diff --git a/tests/qtest/vfio-user-test.c b/tests/qtest/vfio-user-test.c
+new file mode 100644
+index 0000000..72b0fb8
+--- /dev/null
++++ b/tests/qtest/vfio-user-test.c
+@@ -0,0 +1,239 @@
++/*
++ * QTest testcase for the vfio-user PCI client
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include <linux/vfio.h>
++#include <sys/un.h>
++#include "qemu/bswap.h"
++#include "qemu/units.h"
++#include "libqtest.h"
++#include "qobject/qdict.h"
++#include "hw/pci/pcie.h"
++#include "hw/vfio-user/protocol.h"
++
++#define PF_ID           0x00011234
++
++#define EXP_CAP         0x40
++#define MSIX_CAP        0x80
++#define BAR0_SIZE       0x2000
++#define PBA_OFFSET      0x1000
++
++/* A device that answers the client, in a thread, until the client leaves. */
++typedef struct Server {
++    char *path;
++    int fd;
++    GThread *thread;
++    uint32_t id;
++    uint8_t config[PCIE_CONFIG_SPACE_SIZE];
++} Server;
++
++static void init_config(Server *s)
++{
++    uint8_t *c = s->config;
++
++    memset(c, 0, PCIE_CONFIG_SPACE_SIZE);
++    stl_le_p(c + PCI_VENDOR_ID, s->id);
++    stw_le_p(c + PCI_STATUS, PCI_STATUS_CAP_LIST);
++    stw_le_p(c + PCI_CLASS_DEVICE, 0x0200);
++    c[PCI_CAPABILITY_LIST] = EXP_CAP;
++    c[EXP_CAP] = PCI_CAP_ID_EXP;
++    c[EXP_CAP + PCI_CAP_LIST_NEXT] = MSIX_CAP;
++    c[EXP_CAP + PCI_EXP_FLAGS] = PCI_EXP_FLAGS_VER2;
++    c[MSIX_CAP] = PCI_CAP_ID_MSIX;
++    c[MSIX_CAP + PCI_MSIX_FLAGS] = 1;
++    stl_le_p(c + MSIX_CAP + PCI_MSIX_PBA, PBA_OFFSET);
++}
++
++static bool read_all(int fd, void *buf, size_t len)
++{
++    while (len) {
++        ssize_t n = read(fd, buf, len);
++
++        if (n <= 0) {
++            return false;
++        }
++        buf += n;
++        len -= n;
++    }
++    return true;
++}
++
++static uint64_t region_size(uint32_t index)
++{
++    switch (index) {
++    case VFIO_PCI_BAR0_REGION_INDEX:
++        return BAR0_SIZE;
++    case VFIO_PCI_CONFIG_REGION_INDEX:
++        return PCIE_CONFIG_SPACE_SIZE;
++    default:
++        return 0;
++    }
++}
++
++/* Turns the request into its reply; returns the reply's size. */
++static size_t answer(Server *s, VFIOUserHdr *hdr)
++{
++    VFIOUserDeviceInfo *info = (void *)hdr;
++    VFIOUserRegionInfo *region = (void *)hdr;
++    VFIOUserIRQInfo *irq = (void *)hdr;
++    VFIOUserRegionRW *rw = (void *)hdr;
++
++    switch (hdr->command) {
++    case VFIO_USER_VERSION:
++        return sizeof(VFIOUserVersion);
++    case VFIO_USER_DEVICE_GET_INFO:
++        info->flags = VFIO_DEVICE_FLAGS_PCI | VFIO_DEVICE_FLAGS_RESET;
++        info->num_regions = VFIO_PCI_NUM_REGIONS;
++        info->num_irqs = VFIO_PCI_NUM_IRQS;
++        return sizeof(*info);
++    case VFIO_USER_DEVICE_GET_REGION_INFO:
++        region->flags = VFIO_REGION_INFO_FLAG_READ |
++                        VFIO_REGION_INFO_FLAG_WRITE;
++        region->cap_offset = 0;
++        region->size = region_size(region->index);
++        region->offset = 0;
++        return sizeof(*region);
++    case VFIO_USER_DEVICE_GET_IRQ_INFO:
++        irq->flags = VFIO_IRQ_INFO_EVENTFD;
++        irq->count = irq->index == VFIO_PCI_MSIX_IRQ_INDEX ? 2 :
++                     irq->index == VFIO_PCI_ERR_IRQ_INDEX;
++        return sizeof(*irq);
++    case VFIO_USER_REGION_READ:
++        memset(rw->data, 0, rw->count);
++        if (rw->region == VFIO_PCI_CONFIG_REGION_INDEX) {
++            memcpy(rw->data, s->config + rw->offset, rw->count);
++        }
++        return sizeof(*rw) + rw->count;
++    case VFIO_USER_REGION_WRITE:
++        return sizeof(*rw);
++    case VFIO_USER_DEVICE_RESET:
++    case VFIO_USER_DMA_MAP:
++    case VFIO_USER_DMA_UNMAP:
++    case VFIO_USER_DEVICE_SET_IRQS:
++        return sizeof(*hdr);
++    default:
++        hdr->flags = VFIO_USER_ERROR;
++        hdr->error_reply = ENOTSUP;
++        return sizeof(*hdr);
++    }
++}
++
++static void *serve(void *opaque)
++{
++    Server *s = opaque;
++    g_autofree VFIOUserHdr *hdr = g_malloc(64 * KiB);
++    int fd = accept(s->fd, NULL, NULL);
++
++    g_assert_cmpint(fd, >=, 0);
++    while (read_all(fd, hdr, sizeof(*hdr))) {
++        bool quiet = hdr->flags & VFIO_USER_NO_REPLY;
++
++        /* A region read's reply is larger than its request. */
++        g_assert_cmpuint(hdr->size, <=, 32 * KiB);
++        if (!read_all(fd, hdr + 1, hdr->size - sizeof(*hdr))) {
++            break;
++        }
++        hdr->flags = 0;
++        hdr->size = answer(s, hdr);
++        hdr->flags |= VFIO_USER_REPLY;
++        if (!quiet && send(fd, hdr, hdr->size, MSG_NOSIGNAL) != hdr->size) {
++            break;
++        }
++    }
++    close(fd);
++    return NULL;
++}
++
++static void server_start(Server *s, const char *dir, int n, uint32_t id)
++{
++    struct sockaddr_un addr = { .sun_family = AF_UNIX };
++
++    s->id = id;
++    s->path = g_strdup_printf("%s/%d", dir, n);
++    g_strlcpy(addr.sun_path, s->path, sizeof(addr.sun_path));
++    s->fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    g_assert_cmpint(bind(s->fd, (void *)&addr, sizeof(addr)), ==, 0);
++    g_assert_cmpint(listen(s->fd, 1), ==, 0);
++    init_config(s);
++    s->thread = g_thread_new("server", serve, s);
++}
++
++/* Waits until the client has gone. */
++static void server_join(Server *s)
++{
++    g_thread_join(s->thread);
++    close(s->fd);
++    unlink(s->path);
++    g_free(s->path);
++}
++
++#define DEVICE "{'driver': 'vfio-user-pci', 'id': 'f%d', 'bus': '%s', "    \
++               "'addr': '%s', 'socket': {'type': 'unix', 'path': '%s'}%s}"
++
++static QDict *add_pf(QTestState *qts, Server *s, const char *bus,
++                     const char *migration)
++{
++    return qtest_qmp(qts, "{'execute': 'device_add', 'arguments': {"
++                     "'driver': 'vfio-user-pci', 'id': 'f0', 'bus': %s,"
++                     "'socket': {'type': 'unix',"
++                     "'path': %s}, 'enable-migration': %s}}", bus, s->path,
++                     migration);
++}
++
++static void unplug(QTestState *qts, Server *s)
++{
++    /* No guest runs that would let the device go, but a reset does. */
++    qtest_qmp_device_del_send(qts, "f0");
++    qtest_system_reset_nowait(qts);
++    qtest_qmp_eventwait(qts, "DEVICE_DELETED");
++    /* The device is freed later, which closes the connection. */
++    server_join(s);
++}
++
++static void test_unplug(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("vfio-user-XXXXXX", NULL);
++    Server s;
++    QTestState *qts;
++
++    server_start(&s, dir, 0, PF_ID);
++    qts = qtest_initf("-M pc -device \"" DEVICE "\"", 0, "pci.0", "4", s.path,
++                      "");
++
++    unplug(qts, &s);
++    qtest_qmp_assert_success(qts, "{'execute': 'query-status'}");
++
++    qtest_quit(qts);
++    rmdir(dir);
++}
++
++/* A device that cannot be added leaves the machine as it was. */
++static void test_failed_add(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("vfio-user-XXXXXX", NULL);
++    Server s;
++    QTestState *qts = qtest_init("-M pc");
++    QDict *r;
++
++    server_start(&s, dir, 0, PF_ID);
++    /* The server has no migration, which is the last thing looked at. */
++    r = add_pf(qts, &s, "pci.0", "on");
++    g_assert_true(qdict_haskey(r, "error"));
++    qobject_unref(r);
++    server_join(&s);
++    qtest_qmp_assert_success(qts, "{'execute': 'query-status'}");
++
++    qtest_quit(qts);
++    rmdir(dir);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/vfio-user/unplug", test_unplug);
++    qtest_add_func("/vfio-user/failed-add", test_failed_add);
++    return g_test_run();
++}

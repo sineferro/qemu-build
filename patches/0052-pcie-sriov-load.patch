@@ -1,0 +1,333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Thu, 24 Dec 2026 08:56:25 -0500
+Subject: [PATCH] pcie_sriov: do not reset a VF when its PF is loaded
+
+The state of a machine holds which VFs of an SR-IOV device are enabled
+in the PF's configuration space.  When the PF is loaded,
+pcie_sriov_pf_post_load() enables them again, and pci_set_enabled()
+resets each one, as it must when a guest enables it.
+
+VFs that a user makes with sriov-pf= come before their PF on the
+command line, so they are loaded before it, and that reset wipes what
+was just loaded.  The guest runs on with VFs whose bus mastering,
+memory space and MSI-X are off, and whose device is reset without the
+driver being told.  It happens after a migration and after loadvm.
+
+Enable the VFs without a reset when that comes from loading the PF.
+Nothing is lost by it: loadvm resets the machine before it loads, and
+the machine that takes a migration is fresh, so a VF that is loaded
+after its PF, or not at all, is in its reset state already.  A guest
+that enables VFs gets them reset as before.  Machines without SR-IOV do
+not come here.
+
+The qtest enables one of two virtio-net-pci VFs, sets it up as a driver
+does, and finds it like that after a migration through a file and after
+loadvm, with the other VF still off.  Both cases fail without this
+change.
+---
+ MAINTAINERS                   |   1 +
+ hw/pci/pci.c                  |  13 ++-
+ hw/pci/pcie_sriov.c           |  17 ++--
+ include/hw/pci/pci.h          |   1 +
+ tests/qtest/meson.build       |   4 +
+ tests/qtest/pcie-sriov-test.c | 163 ++++++++++++++++++++++++++++++++++
+ 6 files changed, 189 insertions(+), 10 deletions(-)
+ create mode 100644 tests/qtest/pcie-sriov-test.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 9792140..ace8e6f 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -2228,6 +2228,7 @@ F: qapi/pci.json
+ F: docs/pci*
+ F: docs/specs/*pci*
+ F: docs/system/sriov.rst
++F: tests/qtest/pcie-sriov-test.c
+ F: tests/qtest/xio3130-test.c
+ 
+ ARM PCI Hotplug
+diff --git a/hw/pci/pci.c b/hw/pci/pci.c
+index d319160..e2c32b6 100644
+--- a/hw/pci/pci.c
++++ b/hw/pci/pci.c
+@@ -3439,16 +3439,21 @@ void pci_set_power(PCIDevice *d, bool state)
+     }
+ }
+ 
++void pci_set_enabled_no_reset(PCIDevice *d, bool state)
++{
++    d->enabled = state;
++    pci_update_mappings(d);
++    pci_set_master(d, (pci_get_word(d->config + PCI_COMMAND)
++                      & PCI_COMMAND_MASTER) && d->enabled);
++}
++
+ void pci_set_enabled(PCIDevice *d, bool state)
+ {
+     if (d->enabled == state) {
+         return;
+     }
+ 
+-    d->enabled = state;
+-    pci_update_mappings(d);
+-    pci_set_master(d, (pci_get_word(d->config + PCI_COMMAND)
+-                      & PCI_COMMAND_MASTER) && d->enabled);
++    pci_set_enabled_no_reset(d, state);
+     if (qdev_is_realized(&d->qdev)) {
+         pci_device_reset(d);
+     }
+diff --git a/hw/pci/pcie_sriov.c b/hw/pci/pcie_sriov.c
+index 6122a26..2d13640 100644
+--- a/hw/pci/pcie_sriov.c
++++ b/hw/pci/pcie_sriov.c
+@@ -32,7 +32,7 @@ static void unparent_vfs(PCIDevice *dev, uint16_t total_vfs)
+     dev->exp.sriov_pf.vf = NULL;
+ }
+ 
+-static void register_vfs(PCIDevice *dev)
++static void register_vfs(PCIDevice *dev, bool loading)
+ {
+     uint16_t num_vfs;
+     uint16_t i;
+@@ -44,7 +44,12 @@ static void register_vfs(PCIDevice *dev)
+     trace_sriov_register_vfs(dev->name, PCI_SLOT(dev->devfn),
+                              PCI_FUNC(dev->devfn), num_vfs);
+     for (i = 0; i < num_vfs; i++) {
+-        pci_set_enabled(dev->exp.sriov_pf.vf[i], true);
++        if (loading) {
++            /* The VF's own state may have been loaded before its PF's. */
++            pci_set_enabled_no_reset(dev->exp.sriov_pf.vf[i], true);
++        } else {
++            pci_set_enabled(dev->exp.sriov_pf.vf[i], true);
++        }
+     }
+ 
+     pci_set_word(dev->wmask + sriov_cap + PCI_SRIOV_NUM_VF, 0);
+@@ -64,12 +69,12 @@ static void unregister_vfs(PCIDevice *dev)
+     pci_set_word(dev->wmask + dev->exp.sriov_cap + PCI_SRIOV_NUM_VF, 0xffff);
+ }
+ 
+-static void consume_config(PCIDevice *dev)
++static void consume_config(PCIDevice *dev, bool loading)
+ {
+     uint8_t *cfg = dev->config + dev->exp.sriov_cap;
+ 
+     if (pci_get_word(cfg + PCI_SRIOV_CTRL) & PCI_SRIOV_CTRL_VFE) {
+-        register_vfs(dev);
++        register_vfs(dev, loading);
+     } else {
+         uint8_t *wmask = dev->wmask + dev->exp.sriov_cap;
+         uint16_t num_vfs = pci_get_word(cfg + PCI_SRIOV_NUM_VF);
+@@ -431,13 +436,13 @@ void pcie_sriov_config_write(PCIDevice *dev, uint32_t address,
+     trace_sriov_config_write(dev->name, PCI_SLOT(dev->devfn),
+                              PCI_FUNC(dev->devfn), off, val, len);
+ 
+-    consume_config(dev);
++    consume_config(dev, false);
+ }
+ 
+ void pcie_sriov_pf_post_load(PCIDevice *dev)
+ {
+     if (dev->exp.sriov_cap) {
+-        consume_config(dev);
++        consume_config(dev, true);
+     }
+ }
+ 
+diff --git a/include/hw/pci/pci.h b/include/hw/pci/pci.h
+index f2448e9..f424172 100644
+--- a/include/hw/pci/pci.h
++++ b/include/hw/pci/pci.h
+@@ -1114,6 +1114,7 @@ static inline void pci_irq_deassert(PCIDevice *pci_dev)
+ 
+ MSIMessage pci_get_msi_message(PCIDevice *dev, int vector);
+ void pci_set_enabled(PCIDevice *pci_dev, bool state);
++void pci_set_enabled_no_reset(PCIDevice *pci_dev, bool state);
+ void pci_set_power(PCIDevice *pci_dev, bool state);
+ int pci_pm_init(PCIDevice *pci_dev, uint8_t offset, Error **errp);
+ 
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 0f1e651..36d39c9 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -55,6 +55,10 @@ qtests_i386 = \
+   qtests_filter + \
+   (config_all_devices.has_key('CONFIG_ACPI_VMGENID') ? ['vmgenid-test'] : []) +             \
+   (config_all_devices.has_key('CONFIG_PCIE_PLACEHOLDER') ? ['pcie-placeholder-test'] : []) +   \
++  (config_all_devices.has_key('CONFIG_Q35') and                                             \
++   config_all_devices.has_key('CONFIG_PCIE_PORT') and                                       \
++   config_all_devices.has_key('CONFIG_VIRTIO_NET') and                                      \
++   config_all_devices.has_key('CONFIG_VIRTIO_PCI') ? ['pcie-sriov-test'] : []) +             \
+   (config_all_devices.has_key('CONFIG_AHCI_ICH9') and have_tools ? ['ahci-test'] : []) +    \
+   (config_all_devices.has_key('CONFIG_AHCI_ICH9') ? ['tco-test'] : []) +                    \
+   (config_all_devices.has_key('CONFIG_FDC_ISA') ? ['fdc-test'] : []) +                      \
+diff --git a/tests/qtest/pcie-sriov-test.c b/tests/qtest/pcie-sriov-test.c
+new file mode 100644
+index 0000000..0206b60
+--- /dev/null
++++ b/tests/qtest/pcie-sriov-test.c
+@@ -0,0 +1,163 @@
++/*
++ * QTest testcase for SR-IOV virtual functions in a saved machine
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "libqos/libqos.h"
++#include "qobject/qdict.h"
++#include "hw/pci/pci_regs.h"
++#include "hw/pci-host/q35.h"
++
++#define ECAM_BASE       MCH_HOST_BRIDGE_PCIEXBAR_DEFAULT
++#define PF              0
++#define VF              1
++#define OFF_VF          2
++#define COMMAND         (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)
++#define ABSENT          0xffffffffU
++
++/* The root port is 00:04.0; the PF and its VFs are 01:00.x. */
++static uint64_t ecam(int fn, int off)
++{
++    return ECAM_BASE + (1 << 20) + (fn << 12) + off;
++}
++
++/* The VFs come before their PF, as sriov-pf wants it, and load before it. */
++static QTestState *start(const char *more)
++{
++    return qtest_initf("-M q35 -nodefaults "
++        "-device pcie-root-port,id=rp,addr=04.0 "
++        "-device virtio-net-pci,bus=rp,addr=0.1,sriov-pf=pf "
++        "-device virtio-net-pci,bus=rp,addr=0.2,sriov-pf=pf "
++        "-device virtio-net-pci,bus=rp,addr=0.0,id=pf %s", more);
++}
++
++static int find_msix(QTestState *qts, int fn)
++{
++    int pos = qtest_readb(qts, ecam(fn, PCI_CAPABILITY_LIST));
++
++    while (qtest_readb(qts, ecam(fn, pos)) != PCI_CAP_ID_MSIX) {
++        pos = qtest_readb(qts, ecam(fn, pos + PCI_CAP_LIST_NEXT));
++        g_assert_cmpint(pos, !=, 0);
++    }
++    return pos;
++}
++
++static int find_sriov(QTestState *qts)
++{
++    int pos = PCI_CFG_SPACE_SIZE;
++    uint32_t hdr;
++
++    while (hdr = qtest_readl(qts, ecam(PF, pos)),
++           PCI_EXT_CAP_ID(hdr) != PCI_EXT_CAP_ID_SRIOV) {
++        pos = PCI_EXT_CAP_NEXT(hdr);
++        g_assert_cmpint(pos, !=, 0);
++    }
++    return pos;
++}
++
++/* Enables one of the two VFs and sets it up as its driver would. */
++static void set_up(QTestState *qts)
++{
++    int sriov;
++
++    qtest_outl(qts, 0xcf8, 0x80000000 | MCH_HOST_BRIDGE_PCIEXBAR);
++    qtest_outl(qts, 0xcfc, ECAM_BASE | MCH_HOST_BRIDGE_PCIEXBAREN);
++    qtest_writel(qts, ECAM_BASE + (PCI_DEVFN(4, 0) << 12) + PCI_PRIMARY_BUS,
++                 (1 << 8) | (1 << 16));
++
++    g_assert_cmphex(qtest_readl(qts, ecam(VF, PCI_CLASS_REVISION)), ==, ABSENT);
++    sriov = find_sriov(qts);
++    qtest_writew(qts, ecam(PF, sriov + PCI_SRIOV_NUM_VF), 1);
++    qtest_writew(qts, ecam(PF, sriov + PCI_SRIOV_CTRL),
++                 PCI_SRIOV_CTRL_VFE | PCI_SRIOV_CTRL_MSE);
++    /* A VF starts from reset. */
++    g_assert_cmphex(qtest_readw(qts, ecam(VF, PCI_COMMAND)), ==, 0);
++
++    qtest_writew(qts, ecam(VF, PCI_COMMAND), COMMAND);
++    qtest_writew(qts, ecam(VF, find_msix(qts, VF) + PCI_MSIX_FLAGS),
++                 PCI_MSIX_FLAGS_ENABLE);
++}
++
++static void check(QTestState *qts)
++{
++    g_assert_cmphex(qtest_readw(qts, ecam(VF, PCI_COMMAND)), ==, COMMAND);
++    g_assert_cmphex(qtest_readw(qts, ecam(VF, find_msix(qts, VF) +
++                                          PCI_MSIX_FLAGS)) &
++                    PCI_MSIX_FLAGS_ENABLE, !=, 0);
++    g_assert_cmphex(qtest_readl(qts, ecam(OFF_VF, PCI_CLASS_REVISION)), ==,
++                    ABSENT);
++}
++
++static void test_migrate(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("pcie-sriov-XXXXXX", NULL);
++    g_autofree char *path = g_strdup_printf("%s/state", dir);
++    g_autofree char *uri = g_strdup_printf("file:%s", path);
++    QTestState *from = start(""), *to = start("-incoming defer");
++    bool done = false;
++
++    set_up(from);
++    qtest_qmp_assert_success(from, "{'execute': 'migrate',"
++                             " 'arguments': {'uri': %s}}", uri);
++    while (!done) {
++        QDict *r = qtest_qmp_assert_success_ref(from,
++                                            "{'execute': 'query-migrate'}");
++        const char *status = qdict_get_try_str(r, "status");
++
++        g_assert_cmpstr(status, !=, "failed");
++        done = !g_strcmp0(status, "completed");
++        qobject_unref(r);
++        g_usleep(1000);
++    }
++
++    qtest_qmp_assert_success(to, "{'execute': 'migrate-incoming',"
++                             " 'arguments': {'uri': %s}}", uri);
++    qtest_qmp_eventwait(to, "RESUME");
++    check(to);
++
++    qtest_quit(from);
++    qtest_quit(to);
++    unlink(path);
++    rmdir(dir);
++}
++
++static void test_loadvm(void)
++{
++    g_autofree char *dir = NULL;
++    g_autofree char *path = NULL;
++    g_autofree char *drive = NULL;
++    g_autofree char *out = NULL;
++    QTestState *qts;
++
++    if (!have_qemu_img()) {
++        g_test_skip("QTEST_QEMU_IMG not set or qemu-img missing");
++        return;
++    }
++    dir = g_dir_make_tmp("pcie-sriov-XXXXXX", NULL);
++    path = g_strdup_printf("%s/disk", dir);
++    drive = g_strdup_printf("-drive if=none,format=qcow2,file=%s", path);
++    mkqcow2(path, 1);
++    qts = start(drive);
++
++    set_up(qts);
++    g_free(qtest_hmp(qts, "savevm s"));
++    qtest_writew(qts, ecam(VF, PCI_COMMAND), 0);
++    out = qtest_hmp(qts, "loadvm s");
++    g_assert_cmpstr(out, ==, "");
++    check(qts);
++
++    qtest_quit(qts);
++    unlink(path);
++    rmdir(dir);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/pcie-sriov/migrate", test_migrate);
++    qtest_add_func("/pcie-sriov/loadvm", test_loadvm);
++    return g_test_run();
++}

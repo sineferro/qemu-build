@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hugo Komatsu <hugo.komatsu@nutanix.com>
+Date: Fri, 11 Sep 2026 14:19:33 +0000
+Subject: [PATCH] vfio-user: implement mig_data read/write socket operations
+
+Implement the remaining vfio-user (socket) migration io_ops:
+device_reset, get_precopy_info, mig_data_read, and
+mig_data_write_from_file.
+
+Add the wire definitions (command numbers and message layouts) to
+hw/vfio-user/protocol.h, mirroring the kernel structs so feature blobs
+can be copied straight onto the wire.
+
+Co-authored-by: Rafael Castillo <rafael@trfs.me>
+Signed-off-by: Hugo Komatsu <hugo.komatsu@nutanix.com>
+Reviewed-by: John Levon <john.levon@nutanix.com>
+
+[ Posted to qemu-devel, not merged:
+  https://lore.kernel.org/qemu-devel/20260911140710.2348139-8-hugo.komatsu@nutanix.com/
+  The code applies to 11.1.3 as it was posted. ]
+---
+ hw/vfio-user/device.c     | 118 +++++++++++++++++++++++++++++++++++++-
+ hw/vfio-user/protocol.h   |  19 ++++++
+ hw/vfio-user/trace-events |   2 +
+ hw/vfio/migration.c       |   6 +-
+ 4 files changed, 140 insertions(+), 5 deletions(-)
+
+diff --git a/hw/vfio-user/device.c b/hw/vfio-user/device.c
+index 078fd8f..6b767e9 100644
+--- a/hw/vfio-user/device.c
++++ b/hw/vfio-user/device.c
+@@ -11,6 +11,7 @@
+ #include "qemu/error-report.h"
+ #include "qemu/lockable.h"
+ #include "qemu/thread.h"
++#include "migration/qemu-file.h"
+ 
+ #include "hw/vfio-user/device.h"
+ #include "hw/vfio-user/trace.h"
+@@ -592,15 +593,126 @@ static int vfio_user_device_io_region_write(VFIODevice *vbasedev, uint8_t index,
+     return ret;
+ }
+ 
++static ssize_t vfio_user_device_io_mig_data_read(VFIODevice *vbasedev,
++                                                 void *buf,
++                                                 size_t buf_size)
++{
++    g_autofree VFIOUserMigData *msgp = NULL;
++    VFIOUserProxy *proxy = vbasedev->proxy;
++    Error *local_err = NULL;
++    /*
++     * We don't need to iterate in chunks here. We clamp the requested
++     * size to the maximum socket payload and return a "short read"
++     * (fewer bytes than buf_size). QEMU's generic migration framework
++     * handles short reads perfectly, and will automatically call this
++     * function again in a loop to fetch the remaining data.
++     */
++    uint32_t max_payload = proxy->max_xfer_size - sizeof(VFIOUserMigData);
++    uint32_t read_size = MIN(buf_size, max_payload);
++    uint32_t msg_size = sizeof(VFIOUserMigData) + read_size;
++
++    /* Clamp the requested size to the maximum socket payload */
++    msgp = g_malloc0(msg_size);
++
++    vfio_user_request_msg(&msgp->hdr, VFIO_USER_MIG_DATA_READ,
++                          sizeof(VFIOUserMigData), 0);
++    msgp->argsz = msg_size - sizeof(VFIOUserHdr);
++    msgp->size = read_size;
++
++    if (!vfio_user_send_wait(proxy, &msgp->hdr, NULL, msg_size, &local_err)) {
++        error_prepend(&local_err, "%s: ", __func__);
++        error_report_err(local_err);
++        return -EFAULT;
++    }
++
++    if (msgp->hdr.flags & VFIO_USER_ERROR) {
++        error_report("%s: server returned error %d", __func__,
++                     msgp->hdr.error_reply);
++        return -msgp->hdr.error_reply;
++    }
++
++    /* Bounds check: Ensure server didn't overflow our buffer */
++    if (msgp->size > buf_size) {
++        error_report("%s: server sent more data than requested", __func__);
++        return -EINVAL;
++    }
++
++    memcpy(buf, msgp->data, msgp->size);
++    trace_vfio_user_mig_data_read(msgp->size);
++
++    return msgp->size;
++}
++
++static int vfio_user_device_io_mig_data_write_from_file(VFIODevice *vbasedev,
++                                                        QEMUFile *f,
++                                                        size_t data_size)
++{
++    VFIOUserProxy *proxy = vbasedev->proxy;
++    uint32_t max_payload = proxy->max_xfer_size - sizeof(VFIOUserMigData);
++    size_t remaining = data_size;
++    g_autofree VFIOUserMigData *msgp =
++        g_malloc0(sizeof(VFIOUserMigData) + max_payload);
++
++    while (remaining > 0) {
++        Error *local_err = NULL;
++        uint32_t chunk_size = MIN(remaining, max_payload);
++        uint32_t msg_size = sizeof(VFIOUserMigData) + chunk_size;
++
++        vfio_user_request_msg(&msgp->hdr, VFIO_USER_MIG_DATA_WRITE,
++                              msg_size, 0);
++        msgp->argsz = msg_size - sizeof(VFIOUserHdr);
++        msgp->size = chunk_size;
++
++        if (qemu_get_buffer(f, msgp->data, chunk_size) != chunk_size) {
++            error_report("%s: failed to read migration data from stream",
++                         __func__);
++            return -EINVAL;
++        }
++
++        if (!vfio_user_send_wait(proxy, &msgp->hdr, NULL, msg_size,
++                                 &local_err)) {
++            error_prepend(&local_err, "%s: ", __func__);
++            error_report_err(local_err);
++            return -EFAULT;
++        }
++
++        if (msgp->hdr.flags & VFIO_USER_ERROR) {
++            error_report("%s: server returned error %d", __func__,
++                         msgp->hdr.error_reply);
++            return -msgp->hdr.error_reply;
++        }
++
++        trace_vfio_user_mig_data_write(msgp->size);
++        remaining -= chunk_size;
++    }
++
++    return 0;
++}
++
++static int vfio_user_device_io_device_reset(VFIODevice *vbasedev)
++{
++    vfio_user_device_reset(vbasedev->proxy);
++    return 0;
++}
++
++static int vfio_user_device_io_get_precopy_info(VFIODevice *vbasedev,
++                                                struct vfio_precopy_info *info)
++{
++    return -ENOTSUP;
++}
++
+ /*
+  * Socket-based io_ops
+  */
+ VFIODeviceIOOps vfio_user_device_io_ops_sock = {
+     .device_feature = vfio_user_device_io_device_feature,
+     .get_region_info = vfio_user_device_io_get_region_info,
+-    .get_irq_info = vfio_user_device_io_get_irq_info,
+-    .set_irqs = vfio_user_device_io_set_irqs,
+     .region_read = vfio_user_device_io_region_read,
+     .region_write = vfio_user_device_io_region_write,
+-
++    .get_irq_info = vfio_user_device_io_get_irq_info,
++    .set_irqs = vfio_user_device_io_set_irqs,
++    .device_reset = vfio_user_device_io_device_reset,
++    .get_precopy_info = vfio_user_device_io_get_precopy_info,
++    .mig_data_read = vfio_user_device_io_mig_data_read,
++    .mig_data_write_from_file = vfio_user_device_io_mig_data_write_from_file,
+ };
+diff --git a/hw/vfio-user/protocol.h b/hw/vfio-user/protocol.h
+index c478d13..ed32d73 100644
+--- a/hw/vfio-user/protocol.h
++++ b/hw/vfio-user/protocol.h
+@@ -41,6 +41,9 @@ enum vfio_user_command {
+     VFIO_USER_DIRTY_PAGES               = 14,
+     VFIO_USER_REGION_WRITE_MULTI        = 15,
+     VFIO_USER_DEVICE_FEATURE            = 16,
++    VFIO_USER_MIG_DATA_READ             = 17,
++    VFIO_USER_MIG_DATA_WRITE            = 18,
++    VFIO_USER_GET_PRECOPY_INFO          = 19,
+     VFIO_USER_MAX,
+ };
+ 
+@@ -251,4 +254,20 @@ typedef struct {
+     char data[];
+ } VFIOUserDeviceFeature;
+ 
++/* imported from struct vfio_mig_data */
++typedef struct {
++    VFIOUserHdr hdr;
++    uint32_t argsz;
++    uint32_t size;
++    uint8_t data[];
++} VFIOUserMigData;
++
++/* imported from struct vfio_precopy_info */
++typedef struct {
++    VFIOUserHdr hdr;
++    uint32_t argsz;
++    uint32_t flags;
++    uint64_t initial_bytes;
++    uint64_t dirty_bytes;
++} VFIOUserGetPrecopyInfo;
+ #endif /* VFIO_USER_PROTOCOL_H */
+diff --git a/hw/vfio-user/trace-events b/hw/vfio-user/trace-events
+index 3534199..51abd4d 100644
+--- a/hw/vfio-user/trace-events
++++ b/hw/vfio-user/trace-events
+@@ -14,6 +14,8 @@ vfio_user_get_irq_info(uint32_t index, uint32_t flags, uint32_t count) " index %
+ vfio_user_set_irqs(uint32_t index, uint32_t start, uint32_t count, uint32_t flags) " index %d start %d count %d flags 0x%x"
+ vfio_user_get_region_info(uint32_t index, uint32_t flags, uint64_t size) " index %d flags 0x%x size 0x%"PRIx64
+ vfio_user_region_rw(uint32_t region, uint64_t off, uint32_t count) " region %d offset 0x%"PRIx64" count %d"
++vfio_user_mig_data_read(uint32_t size) " size %d"
++vfio_user_mig_data_write(uint32_t size) " size %d"
+ 
+ # proxy.c
+ vfio_user_recv_hdr(const char *name, uint16_t id, uint16_t cmd, uint32_t size, uint32_t flags) " (%s) id 0x%x cmd 0x%x size 0x%x flags 0x%x"
+diff --git a/hw/vfio/migration.c b/hw/vfio/migration.c
+index 257f925..adf451b 100644
+--- a/hw/vfio/migration.c
++++ b/hw/vfio/migration.c
+@@ -313,8 +313,10 @@ static void vfio_migration_cleanup(VFIODevice *vbasedev)
+ {
+     VFIOMigration *migration = vbasedev->migration;
+ 
+-    close(migration->data_fd);
+-    migration->data_fd = -1;
++    if (migration->data_fd != -1) {
++        close(migration->data_fd);
++        migration->data_fd = -1;
++    }
+ }
+ 
+ static bool vfio_migration_check_overflow(VFIODevice *vbasedev, uint64_t size,
