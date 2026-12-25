@@ -128,10 +128,11 @@ make all JOBS=4       # default is -j8
 make smoke            # rerun one step
 make functional       # optional end-to-end tests, after a build
 make package          # archives of the build and its source, in dist/
+make container        # a container image of the archive in dist/
 make pin VERSION=11.2.1
 ```
 
-The Makefile is a thin wrapper: each target runs the build.sh step of the same name.
+The Makefile is a thin wrapper: each target but `container` runs the build.sh step of the same name.
 `./build.sh` takes the same steps directly, several in order
 (`./build.sh prepare configure build`). With no argument it prints usage and exits 2;
 it never starts a build by default.
@@ -509,6 +510,24 @@ ln -s ../../tools tmp/<name>/tools
 
 Never share `src/` or `build/`: two builds of one tag would corrupt each other.
 
+## Container image
+
+`ghcr.io/sineferro/qemu-build:<release>`, for amd64 and arm64, holds a release's archive unchanged in
+`/opt/qemu`, with its `bin` on `PATH`. It is meant as a base, so it sets no entry point:
+
+```
+FROM ghcr.io/sineferro/qemu-build:<release>
+```
+
+There is no `latest` tag: name a release, or better its digest. The base is Debian 13 slim. Alpine will not do,
+because the binaries need glibc. For KVM, run with `--device /dev/kvm`.
+
+`make container` builds the image for this machine from the archive `make package` left in `dist/`, and pushes
+nothing. `ENGINE=nerdctl` replaces docker, and `TAG=<tag>` names an archive of another build.
+
+The source of each image is the `-source` archive of the
+[release](https://github.com/sineferro/qemu-build/releases) it is tagged with.
+
 ## Continuous integration
 
 - `check`: shellcheck, the Python script's syntax, and that both patch queues are complete and
@@ -537,6 +556,10 @@ Never share `src/` or `build/`: two builds of one tag would corrupt each other.
   image has no `diff` until `diffutils` is installed.
 - `release`: on a pushed tag `<qemu version>-sineferro-<n>`, the same builds, then a draft release with
   the Linux and source archives, their checksums and a build provenance attestation.
+- `container`, in `build`: the container image of each architecture's archive, checked by
+  `scripts/release-check.sh` and not pushed.
+- `container`, a workflow of its own: when a release is published, the image of its archives, pushed to
+  ghcr.io with a build provenance attestation. Run it by hand to publish the image of an earlier release.
 
 None of it needs `/dev/kvm`: the firmware check falls back to TCG without it.
 
