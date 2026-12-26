@@ -556,6 +556,12 @@ The source of each image is the `-source` archive of the
   binary needs a shared library but the C library's that shows a release needs nothing else.
   The script needs a POSIX shell and `diff`, which those images have; the bare Rocky Linux 9
   image has no `diff` until `diffutils` is installed.
+- `tyto` and `parliament`, in `build` but never for a release: the projects that run on this QEMU, each in its latest
+  release, on the QEMU that this run built. `scripts/check-tyto.sh` runs a journey of tyto's: a host in a virtual
+  machine, or a management controller from its public firmware. `scripts/check-parliament.sh` builds parliament's images
+  on this one and runs their check, which boots machines in a lab. A change may break one on purpose, so branch
+  protection need not require them. Where one is red, say in the pull request what the next release of that project
+  must change.
 - `release`: on a pushed tag `<qemu version>-sineferro-<n>`, the same builds, then a draft release with
   the Linux and source archives, their checksums and a build provenance attestation.
 - `container`, in `build`: the container image of each architecture's archive, checked by

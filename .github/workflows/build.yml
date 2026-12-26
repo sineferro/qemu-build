@@ -142,3 +142,12 @@ jobs:
           tag=$(./build.sh tag)
           make container IMAGE=local TAG="$tag"
           docker run --rm --network none -v "$PWD/scripts:/scripts:ro" "local:$tag" sh /scripts/release-check.sh /opt/qemu
+  # The projects that run on this QEMU. Not for a release, which would wait for them, and they may be red on purpose.
+  tyto:
+    needs: build
+    if: github.ref_type != 'tag'
+    uses: ./.github/workflows/tyto.yml
+  parliament:
+    needs: build
+    if: github.ref_type != 'tag'
+    uses: ./.github/workflows/parliament.yml
