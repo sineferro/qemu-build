@@ -452,22 +452,29 @@ do_install() {
 	rm -rf "$OUT"
 	ninja -C "$BLD" install >"$LOGS/install-$TAG.log" 2>&1 || die "install failed, see logs/install-$TAG.log"
 	cp LICENSE "$OUT/"
-	slirp_notices >"$OUT/LICENSE.libslirp"
+	st=$TREE/subprojects
+	notices "$st/slirp/src" "$st/slirp/LICENSE" "$st/slirp/COPYRIGHT" >"$OUT/LICENSE.libslirp"
+	notices "$st/dtc/libfdt" "$st/dtc/BSD-2-Clause" >"$OUT/LICENSE.libfdt"
 	cp "$DP"/LICENSE.* "$OUT/"
 	write_record >"$OUT/BUILD-RECORD"
 	echo "installed: $OUT"
 }
 
-# libslirp is linked in, so its licence and every source file's copyright notice ship with the binaries.
-slirp_notices() {
-	st=$TREE/subprojects/slirp
-	cat "$st/LICENSE"
-	echo
-	cat "$st/COPYRIGHT"
-	for f in "$st"/src/*.[ch]; do
+# notices DIR TEXT...: libslirp and libfdt are linked in, so the licence and every source file's copyright notice ship with
+# the binaries.
+notices() {
+	dir=$1
+	shift
+	cat "$1"
+	shift
+	for f; do
 		echo
-		echo "== src/$(basename "$f")"
-		awk '!c && $0 !~ /^[ \t]*(\/\*|$)/ { exit } { print } /\/\*/ { c = 1 } /\*\// { c = 0 }' "$f"
+		cat "$f"
+	done
+	for f in "$dir"/*.[ch]; do
+		echo
+		echo "== $(basename "$dir")/$(basename "$f")"
+		awk '!c && $0 !~ /^[ \t]*(\/\*|\/\/|$)/ { exit } { print } /\/\*/ { c = 1 } /\*\// { c = 0 }' "$f"
 	done
 }
 
