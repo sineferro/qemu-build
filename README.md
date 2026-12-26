@@ -295,7 +295,8 @@ present.
 (`STATIC_DEPS`), static only and position-independent, into `deps/<tag>/`, and `configure`
 links them in. pkg-config sees only that prefix (`PKG_CONFIG_LIBDIR`, with `--static`), so no
 library comes from the host but the C library, and `configure` fails unless it found each one
-at its pinned version. QEMU's `--static` is not used, as it links the C library statically too.
+at its pinned version. QEMU's `--static` is not used, as it links the C library statically too:
+a static glibc cannot look up names reliably, and QEMU's system emulators are little tested on musl.
 
 | Library | Version | Licence | In the binaries |
 |---|---|---|---|
