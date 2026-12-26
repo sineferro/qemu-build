@@ -295,7 +295,8 @@ present.
 (`STATIC_DEPS`), static only and position-independent, into `deps/<tag>/`, and `configure`
 links them in. pkg-config sees only that prefix (`PKG_CONFIG_LIBDIR`, with `--static`), so no
 library comes from the host but the C library, and `configure` fails unless it found each one
-at its pinned version. QEMU's `--static` is not used, as it links the C library statically too.
+at its pinned version. QEMU's `--static` is not used, as it links the C library statically too:
+a static glibc cannot look up names reliably, and QEMU's system emulators are little tested on musl.
 
 | Library | Version | Licence | In the binaries |
 |---|---|---|---|
@@ -519,8 +520,9 @@ Never share `src/` or `build/`: two builds of one tag would corrupt each other.
 FROM ghcr.io/sineferro/qemu-build:<release>
 ```
 
-There is no `latest` tag: name a release, or better its digest. The base is Debian 13 slim. Alpine will not do,
-because the binaries need glibc. For KVM, run with `--device /dev/kvm`.
+To try it, `ghcr.io/sineferro/qemu-build:latest` is the latest release; a base that must not change under you names a
+release, or better its digest. The base is Debian 13 slim. Alpine will not do, because the binaries need glibc. For KVM,
+run with `--device /dev/kvm`.
 
 `make container` builds the image for this machine from the archive `make package` left in `dist/`, and pushes
 nothing. `ENGINE=nerdctl` replaces docker, and `TAG=<tag>` names an archive of another build.
@@ -530,8 +532,8 @@ The source of each image is the `-source` archive of the
 
 ## Continuous integration
 
-- `check`: shellcheck, the Python script's syntax, and that both patch queues are complete and
-  replay with `git am`.
+- `check`: shellcheck, the test of `scripts/image-names.sh`, the Python script's syntax, and that both patch queues
+  are complete and replay with `git am`.
 - `build`: on every pull request and push to `main`, the whole build in a Rocky Linux 9
   container (glibc 2.34), then `smoke`, `functional` and `package`. A push to `main` keeps the
   archives for 7 days.
@@ -554,12 +556,22 @@ The source of each image is the `-source` archive of the
   binary needs a shared library but the C library's that shows a release needs nothing else.
   The script needs a POSIX shell and `diff`, which those images have; the bare Rocky Linux 9
   image has no `diff` until `diffutils` is installed.
+- `tyto` and `parliament`, in `build` but never for a release: the projects that run on this QEMU, each in its latest
+  release, on the QEMU that this run built. `scripts/check-tyto.sh` runs a journey of tyto's: a host in a virtual
+  machine, or a management controller from its public firmware. `scripts/check-parliament.sh` builds parliament's images
+  on this one and runs their check, which boots machines in a lab. A change may break one on purpose, so branch
+  protection need not require them. Where one is red, say in the pull request what the next release of that project
+  must change.
 - `release`: on a pushed tag `<qemu version>-sineferro-<n>`, the same builds, then a draft release with
   the Linux and source archives, their checksums and a build provenance attestation.
 - `container`, in `build`: the container image of each architecture's archive, checked by
   `scripts/release-check.sh` and not pushed.
 - `container`, a workflow of its own: when a release is published, the image of its archives, pushed to
-  ghcr.io with a build provenance attestation. Run it by hand to publish the image of an earlier release.
+  ghcr.io under the release's tag, with a build provenance attestation, which GitHub keeps. Then it puts `latest`
+  on the same digest, if GitHub calls that release the latest: so not for a repair of an older line, which is
+  published with "Set as the latest release" cleared. A release's image is pushed once. Run the workflow by hand, on
+  `main`, for a release that has none, or whose run failed: an image that is there is left as it is, and only what
+  is missing is done. `scripts/image-names.sh` decides that. Nothing else pushes an image.
 
 None of it needs `/dev/kvm`: the firmware check falls back to TCG without it.
 
