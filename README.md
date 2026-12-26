@@ -616,7 +616,7 @@ is added below them. A backport also keeps its `cherry picked from` line. There 
 QEMU is licensed under GPL-2.0 as a whole, with parts under GPL-2.0-or-later,
 LGPL-2.1 and BSD. Other components carry their own licences:
 
-- dtc: GPL-2.0 or BSD-2-Clause;
+- libfdt, from dtc: GPL-2.0 or BSD-2-Clause; `LICENSE.libfdt` holds the latter and the notices;
 - libslirp: BSD-3-Clause, with some files under MIT; `LICENSE.libslirp` holds the notices;
 - glib, usbredir's parser (LGPL-2.1-or-later), libseccomp (LGPL-2.1-only, Linux),
   proxy-libintl (LGPL-2.0-or-later, macOS), pixman (MIT) and zlib (Zlib), linked statically;
