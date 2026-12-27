@@ -29,10 +29,10 @@ whose server is wrong in each of the two ways.
  2 files changed, 236 insertions(+), 7 deletions(-)
 
 diff --git a/hw/vfio-user/device.c b/hw/vfio-user/device.c
-index a0c23e1..ecc54ce 100644
+index 9a4ad4f..3117eae 100644
 --- a/hw/vfio-user/device.c
 +++ b/hw/vfio-user/device.c
-@@ -143,6 +143,7 @@ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
+@@ -145,6 +145,7 @@ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
      VFIOUserProxy *proxy = vbasedev->proxy;
      Error *local_err = NULL;
      uint16_t feat = feature->flags & VFIO_DEVICE_FEATURE_MASK;
@@ -40,7 +40,7 @@ index a0c23e1..ecc54ce 100644
      int size;
  
      /*
-@@ -170,6 +171,12 @@ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
+@@ -172,6 +173,12 @@ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
          return -E2BIG;
      }
  
@@ -53,7 +53,7 @@ index a0c23e1..ecc54ce 100644
      msgp = g_malloc0(size);
  
      vfio_user_request_msg(&msgp->hdr, VFIO_USER_DEVICE_FEATURE, size, 0);
-@@ -197,6 +204,11 @@ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
+@@ -199,6 +206,11 @@ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
  
      memcpy(feature, &msgp->argsz, feature->argsz);
  
@@ -65,7 +65,7 @@ index a0c23e1..ecc54ce 100644
      /*
       * Pre-copy is not supported over vfio-user yet. Strip the PRE_COPY bit
       * from the advertised migration flags so the generic migration code never
-@@ -642,8 +654,8 @@ static ssize_t vfio_user_device_io_mig_data_read(VFIODevice *vbasedev,
+@@ -672,8 +684,8 @@ static ssize_t vfio_user_device_io_mig_data_read(VFIODevice *vbasedev,
          return -msgp->hdr.error_reply;
      }
  

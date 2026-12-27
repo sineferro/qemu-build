@@ -15,17 +15,17 @@ Signed-off-by: Akihiko Odaki <odaki@rsg.ci.i.u-tokyo.ac.jp>
 
 [ Posted to qemu-devel, not merged:
   https://lore.kernel.org/qemu-devel/20251010-vfio-v1-1-d7a6056539b7@rsg.ci.i.u-tokyo.ac.jp/
-  The code applies to 11.1.3 as it was posted.  On 11.1.3 device_del of
+  The code applies to 11.2.0 as it was posted.  On 11.2.0 device_del of
   a vfio-user-pci device with MSI-X aborts QEMU without it. ]
 ---
  hw/vfio-user/pci.c | 6 ------
  1 file changed, 6 deletions(-)
 
 diff --git a/hw/vfio-user/pci.c b/hw/vfio-user/pci.c
-index e7573d4..feb34de 100644
+index d3ae2c1..f6a0567 100644
 --- a/hw/vfio-user/pci.c
 +++ b/hw/vfio-user/pci.c
-@@ -74,12 +74,6 @@ static void vfio_user_msix_setup(VFIOPCIDevice *vdev)
+@@ -76,12 +76,6 @@ static void vfio_user_msix_setup(VFIOPCIDevice *vdev)
  
  static void vfio_user_msix_teardown(VFIOPCIDevice *vdev)
  {

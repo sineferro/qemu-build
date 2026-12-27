@@ -41,7 +41,7 @@ answers twice, and one that never stops sending.
  create mode 100644 tests/qtest/aspeed-i2c-extern-test.c
 
 diff --git a/docs/system/device-emulation.rst b/docs/system/device-emulation.rst
-index 40054bb..668ba9f 100644
+index a7d247a..f9bc925 100644
 --- a/docs/system/device-emulation.rst
 +++ b/docs/system/device-emulation.rst
 @@ -89,6 +89,7 @@ Emulated Devices
@@ -786,12 +786,12 @@ index 0000000..4a01188
 +    return g_test_run();
 +}
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 1fc0d65..49cdb58 100644
+index 066ac91..105384c 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -228,6 +228,7 @@ qtests_aspeed = \
-   ['aspeed_gpio-test',
+@@ -242,6 +242,7 @@ qtests_aspeed = \
     'aspeed-emmc-test',
+    'aspeed_gpio-test',
     'aspeed-ftgmac100-test',
 +   'aspeed-i2c-extern-test',
     'aspeed-vhub-test',

@@ -59,10 +59,10 @@ primary core's PC, which must survive the hold.
  create mode 100644 tests/qtest/aspeed-secondary-start-test.c
 
 diff --git a/hw/arm/aspeed.c b/hw/arm/aspeed.c
-index a54dc39..f39c7b1 100644
+index 238d405..463bb2a 100644
 --- a/hw/arm/aspeed.c
 +++ b/hw/arm/aspeed.c
-@@ -184,6 +184,10 @@ static void aspeed_machine_init(MachineState *machine)
+@@ -179,6 +179,10 @@ static void aspeed_machine_init(MachineState *machine)
           */
          object_property_set_int(OBJECT(bmc->soc), "hw-prot-key",
                                  ASPEED_SCU_PROT_KEY, &error_abort);
@@ -74,10 +74,10 @@ index a54dc39..f39c7b1 100644
      aspeed_connect_serial_hds_to_uarts(bmc);
      qdev_realize(DEVICE(bmc->soc), NULL, &error_abort);
 diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
-index 5ce47ec..ab5c627 100644
+index f62cfb1..b19b409 100644
 --- a/hw/arm/aspeed_ast2600.c
 +++ b/hw/arm/aspeed_ast2600.c
-@@ -13,10 +13,16 @@
+@@ -14,10 +14,16 @@
  #include "hw/arm/aspeed_soc.h"
  #include "qemu/module.h"
  #include "qemu/error-report.h"
@@ -92,9 +92,9 @@ index 5ce47ec..ab5c627 100644
  #include "target/arm/cpu-qom.h"
 +#include "target/arm/arm-powerctl.h"
  
- #define ASPEED_SOC_IOMEM_SIZE       0x00200000
- #define ASPEED_SOC_DPMCU_SIZE       0x00040000
-@@ -302,6 +308,79 @@ static uint64_t aspeed_calc_affinity(int cpu)
+ static const hwaddr aspeed_soc_ast2600_memmap[] = {
+     [ASPEED_DEV_SPI_BOOT]  = 0x00000000,
+@@ -307,6 +313,79 @@ static uint64_t aspeed_calc_affinity(int cpu)
      return (0xf << ARM_AFF1_SHIFT) | cpu;
  }
  
@@ -174,9 +174,9 @@ index 5ce47ec..ab5c627 100644
  /*
   * PCIe Root Complex (RC)
   *
-@@ -396,8 +475,14 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
-                                   "aspeed.emmc-boot-controller",
-                                   sc->memmap[ASPEED_DEV_EMMC_BC], 0x1000);
+@@ -388,8 +467,14 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+     /* Unimplemented devices */
+     create_unimplemented_devices(OBJECT(s), s->memory, sc->unimp_devs);
  
 +    a->hold_primary = a->hold_primary && sc->num_cpus > 1;
 +
@@ -189,7 +189,7 @@ index 5ce47ec..ab5c627 100644
          if (sc->num_cpus > 1) {
              object_property_set_int(OBJECT(&a->cpu[i]), "reset-cbar",
                                      ASPEED_A7MPCORE_ADDR, &error_abort);
-@@ -465,6 +550,13 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+@@ -464,6 +549,13 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
      }
      aspeed_mmio_map(s->memory, SYS_BUS_DEVICE(&s->scu), 0,
                      sc->memmap[ASPEED_DEV_SCU]);
@@ -203,7 +203,7 @@ index 5ce47ec..ab5c627 100644
  
      /* RTC */
      if (!sysbus_realize(SYS_BUS_DEVICE(&s->rtc), errp)) {
-@@ -802,6 +894,11 @@ static bool aspeed_soc_ast2600_boot_from_emmc(AspeedSoCState *s)
+@@ -814,6 +906,11 @@ static bool aspeed_soc_ast2600_boot_from_emmc(AspeedSoCState *s)
      return !!(hw_strap1 & SCU_AST2600_HW_STRAP_BOOT_SRC_EMMC);
  }
  
@@ -215,7 +215,7 @@ index 5ce47ec..ab5c627 100644
  static void aspeed_soc_ast2600_class_init(ObjectClass *oc, const void *data)
  {
      static const char * const valid_cpu_types[] = {
-@@ -809,11 +906,15 @@ static void aspeed_soc_ast2600_class_init(ObjectClass *oc, const void *data)
+@@ -821,11 +918,15 @@ static void aspeed_soc_ast2600_class_init(ObjectClass *oc, const void *data)
          NULL
      };
      DeviceClass *dc = DEVICE_CLASS(oc);
@@ -232,7 +232,7 @@ index 5ce47ec..ab5c627 100644
      sc->valid_cpu_types = valid_cpu_types;
      sc->silicon_rev  = AST2600_A3_SILICON_REV;
 diff --git a/hw/misc/aspeed_scu.c b/hw/misc/aspeed_scu.c
-index 5dbf81c..e5df452 100644
+index df26dd0..6d0237f 100644
 --- a/hw/misc/aspeed_scu.c
 +++ b/hw/misc/aspeed_scu.c
 @@ -11,6 +11,7 @@
@@ -252,7 +252,7 @@ index 5dbf81c..e5df452 100644
  #define AST2600_HPLL_PARAM        TO_REG(0x200)
  #define AST2600_HPLL_EXT          TO_REG(0x204)
  #define AST2600_APLL_PARAM        TO_REG(0x210)
-@@ -598,6 +601,8 @@ static void aspeed_scu_realize(DeviceState *dev, Error **errp)
+@@ -603,6 +606,8 @@ static void aspeed_scu_realize(DeviceState *dev, Error **errp)
      memory_region_init_io(&s->iomem, OBJECT(s), asc->ops, s,
                            TYPE_ASPEED_SCU, SCU_IO_REGION_SIZE);
  
@@ -261,7 +261,7 @@ index 5dbf81c..e5df452 100644
      sysbus_init_mmio(sbd, &s->iomem);
  }
  
-@@ -672,6 +677,10 @@ static uint64_t aspeed_ast2600_scu_read(void *opaque, hwaddr offset,
+@@ -677,6 +682,10 @@ static uint64_t aspeed_ast2600_scu_read(void *opaque, hwaddr offset,
          return 0;
      }
  
@@ -272,7 +272,7 @@ index 5dbf81c..e5df452 100644
      switch (reg) {
      case AST2600_HPLL_EXT:
      case AST2600_EPLL_EXT:
-@@ -710,6 +719,10 @@ static void aspeed_ast2600_scu_write(void *opaque, hwaddr offset,
+@@ -716,6 +725,10 @@ static void aspeed_ast2600_scu_write(void *opaque, hwaddr offset,
          return;
      }
  
@@ -284,10 +284,10 @@ index 5dbf81c..e5df452 100644
          qemu_log_mask(LOG_GUEST_ERROR, "%s: SCU is locked!\n", __func__);
          return;
 diff --git a/include/hw/arm/aspeed_soc.h b/include/hw/arm/aspeed_soc.h
-index 7afed40..84c4984 100644
+index 2cd666e..64572a6 100644
 --- a/include/hw/arm/aspeed_soc.h
 +++ b/include/hw/arm/aspeed_soc.h
-@@ -143,6 +143,10 @@ struct Aspeed2600SoCState {
+@@ -135,6 +135,10 @@ struct Aspeed2600SoCState {
  
      A15MPPrivState a7mpcore;
      ARMCPU cpu[ASPEED_CPUS_NUM]; /* XXX belong to a7mpcore */
@@ -299,10 +299,10 @@ index 7afed40..84c4984 100644
      OrIRQState ehci2_udc_orgate;
      AspeedVHubState vhub;
 diff --git a/include/hw/misc/aspeed_scu.h b/include/hw/misc/aspeed_scu.h
-index c30940a..51ae961 100644
+index a7014e4..71897d4 100644
 --- a/include/hw/misc/aspeed_scu.h
 +++ b/include/hw/misc/aspeed_scu.h
-@@ -39,6 +39,8 @@ struct AspeedSCUState {
+@@ -40,6 +40,8 @@ struct AspeedSCUState {
      uint32_t hw_strap1;
      uint32_t hw_strap2;
      uint32_t hw_prot_key;
@@ -310,12 +310,12 @@ index c30940a..51ae961 100644
 +    qemu_irq boot_mailbox;
  };
  
- #define AST2400_A1_SILICON_REV   0x02010303U
+ struct Aspeed2700SCUState {
 diff --git a/target/arm/arm-powerctl.c b/target/arm/arm-powerctl.c
-index a06be5c..49b9261 100644
+index ef14a1f..f11c7c4 100644
 --- a/target/arm/arm-powerctl.c
 +++ b/target/arm/arm-powerctl.c
-@@ -180,8 +180,10 @@ static void arm_set_cpu_on_and_reset_async_work(CPUState *target_cpu_state,
+@@ -187,8 +187,10 @@ static void arm_set_cpu_on_and_reset_async_work(CPUState *target_cpu_state,
  {
      ARMCPU *target_cpu = ARM_CPU(target_cpu_state);
  
@@ -328,7 +328,7 @@ index a06be5c..49b9261 100644
      target_cpu_state->halted = 0;
  
      /* Finally set the power status */
-@@ -189,15 +191,13 @@ static void arm_set_cpu_on_and_reset_async_work(CPUState *target_cpu_state,
+@@ -196,15 +198,13 @@ static void arm_set_cpu_on_and_reset_async_work(CPUState *target_cpu_state,
      arm_set_cpu_power_state(target_cpu, PSCI_ON);
  }
  
@@ -345,7 +345,7 @@ index a06be5c..49b9261 100644
      /* Retrieve the cpu we are powering up */
      target_cpu_state = arm_get_cpu_by_id(cpuid);
      if (!target_cpu_state) {
-@@ -227,12 +227,23 @@ int arm_set_cpu_on_and_reset(uint64_t cpuid)
+@@ -234,12 +234,23 @@ int arm_set_cpu_on_and_reset(uint64_t cpuid)
      }
  
      async_run_on_cpu(target_cpu_state, arm_set_cpu_on_and_reset_async_work,
@@ -661,10 +661,10 @@ index 0000000..e62ad65
 +    return g_test_run();
 +}
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 373b070..032a42e 100644
+index 7a72482..d3cb780 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -231,6 +231,7 @@ qtests_aspeed = \
+@@ -245,6 +245,7 @@ qtests_aspeed = \
     'aspeed-ftgmac100-test',
     'aspeed-i2c-extern-test',
     'aspeed-i2c-extern-controller-test',

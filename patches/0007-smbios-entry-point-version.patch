@@ -42,10 +42,10 @@ are identical with and without the option, and malformed versions, the
  create mode 100644 tests/qtest/smbios-ep-test.c
 
 diff --git a/MAINTAINERS b/MAINTAINERS
-index 902db77..af39c82 100644
+index ad9dfc4..0227a99 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -2248,6 +2248,7 @@ F: hw/i386/acpi-build.[hc]
+@@ -2334,6 +2334,7 @@ F: hw/i386/acpi-build.[hc]
  F: hw/arm/virt-acpi-build.c
  F: qapi/acpi.json
  F: tests/qtest/bios-tables-test*
@@ -181,10 +181,10 @@ index 3ea732f..35a0789 100644
  typedef struct {
      const char *vendor, *version, *date;
 diff --git a/qemu-options.hx b/qemu-options.hx
-index 34970ff..dd3a140 100644
+index 5fe9d73..39f74db 100644
 --- a/qemu-options.hx
 +++ b/qemu-options.hx
-@@ -2847,6 +2847,8 @@ ERST
+@@ -2855,6 +2855,8 @@ ERST
  DEF("smbios", HAS_ARG, QEMU_OPTION_smbios,
      "-smbios file=binary\n"
      "                load SMBIOS entry from binary file\n"
@@ -193,7 +193,7 @@ index 34970ff..dd3a140 100644
      "-smbios type=0[,vendor=str][,version=str][,date=str][,release=%d.%d]\n"
      "              [,uefi=on|off][,vm=on|off]\n"
      "                specify SMBIOS type 0 fields\n"
-@@ -2877,6 +2879,16 @@ SRST
+@@ -2885,6 +2887,16 @@ SRST
  ``-smbios file=binary``
      Load SMBIOS entry from binary file.
  
@@ -211,18 +211,18 @@ index 34970ff..dd3a140 100644
      Specify SMBIOS type 0 fields
  
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index ee52411..af1f144 100644
+index 8d8f923..2286994 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -62,6 +62,7 @@ qtests_i386 = \
-   (config_all_devices.has_key('CONFIG_Q35') ? ['e820-test'] : []) +                          \
-   (config_all_devices.has_key('CONFIG_FW_CFG_DMA') ? ['vmcoreinfo-test'] : []) +            \
+@@ -70,6 +70,7 @@ qtests_i386 = \
    (config_all_devices.has_key('CONFIG_Q35') ? ['dump-test'] : []) +                         \
+   (igvm.found() and
+    config_all_devices.has_key('CONFIG_FW_CFG_DMA') ? ['launchupdate-test'] : []) +          \
 +  (config_all_devices.has_key('CONFIG_Q35') ? ['smbios-ep-test'] : []) +                    \
    (config_all_devices.has_key('CONFIG_I440FX') ? ['i440fx-test'] : []) +                    \
    (config_all_devices.has_key('CONFIG_I440FX') ? ['ide-test'] : []) +                       \
    (config_all_devices.has_key('CONFIG_I440FX') ? ['numa-test'] : []) +                      \
-@@ -265,6 +266,7 @@ qtests_arm = \
+@@ -287,6 +288,7 @@ qtests_arm = \
  
  # TODO: once aarch64 TCG is fixed on ARM 32 bit host, make bios-tables-test unconditional
  qtests_aarch64 = \

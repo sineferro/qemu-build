@@ -4,12 +4,12 @@ Date: Sat, 28 Nov 2026 07:10:12 -0500
 Subject: [PATCH] hw/misc/pcie-placeholder: test that SR-IOV reset spares the
  next capability
 
-pcie_sriov_pf_reset() in QEMU 11.1.3 rewrites the VF BAR registers with
+Before 11.2.0 pcie_sriov_pf_reset() rewrote the VF BAR registers with
 8-byte stores at a 4-byte stride, over PCI_NUM_REGIONS (7) slots.  The
-last store covers bytes 0x3c..0x43 of the 0x40-byte SR-IOV capability,
-so every reset zeroes the first dword after it.  When another extended
+last store covered bytes 0x3c..0x43 of the 0x40-byte SR-IOV capability,
+so every reset zeroed the first dword after it.  When another extended
 capability follows SR-IOV, its header (ID, version and next pointer)
-is wiped and the capability list ends there.
+was wiped and the capability list ended there.
 
 No in-tree device shows this: igb, nvme and virtio-pci all place SR-IOV
 last, and this device does the same by default.  Add an x-sriov-first

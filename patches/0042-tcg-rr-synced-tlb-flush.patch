@@ -31,12 +31,12 @@ A new case in the AST2600 secondary-start qtest has the secondary core
 spin while the primary core runs 64 broadcast TLB invalidations, which
 must take well under 10 ms of virtual time.
 ---
- accel/tcg/cputlb.c                        | 44 +++++++++++++++
- tests/qtest/aspeed-secondary-start-test.c | 69 +++++++++++++++++++++++
- 2 files changed, 113 insertions(+)
+ accel/tcg/cputlb.c                        | 44 +++++++++++++++++++++++
+ tests/qtest/aspeed-secondary-start-test.c |  3 ++
+ 2 files changed, 47 insertions(+)
 
 diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
-index dc83f3b..238cef7 100644
+index d79eae5..08db8e1 100644
 --- a/accel/tcg/cputlb.c
 +++ b/accel/tcg/cputlb.c
 @@ -27,6 +27,7 @@
@@ -47,7 +47,7 @@ index dc83f3b..238cef7 100644
  #include "accel/tcg/cpu-ldst-common.h"
  #include "accel/tcg/cpu-mmu-index.h"
  #include "exec/cputlb.h"
-@@ -421,12 +422,35 @@ void tlb_flush(CPUState *cpu)
+@@ -395,9 +396,32 @@ void tlb_flush(CPUState *cpu)
      tlb_flush_by_mmuidx(cpu, ALL_MMUIDX_BITS);
  }
  
@@ -68,9 +68,7 @@ index dc83f3b..238cef7 100644
  {
      const run_on_cpu_func fn = tlb_flush_by_mmuidx_async_work;
 +    CPUState *c;
- 
-     tlb_debug("mmu_idx: 0x%"PRIx16"\n", idxmap);
- 
++
 +    if (tlb_flush_all_at_once(src_cpu)) {
 +        CPU_FOREACH(c) {
 +            if (c->created) {
@@ -79,18 +77,15 @@ index dc83f3b..238cef7 100644
 +        }
 +        return;
 +    }
-+
+ 
      flush_all_helper(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
      async_safe_run_on_cpu(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
- }
-@@ -619,11 +643,22 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+@@ -591,9 +615,20 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
                                                vaddr addr,
                                                MMUIdxMap idxmap)
  {
 +    CPUState *c;
 +
-     tlb_debug("addr: %016" VADDR_PRIx " mmu_idx:%"PRIx16"\n", addr, idxmap);
- 
      /* This should already be page aligned */
      addr &= TARGET_PAGE_MASK;
  
@@ -106,7 +101,7 @@ index dc83f3b..238cef7 100644
      /*
       * Allocate memory to hold addr+idxmap only when needed.
       * See tlb_flush_page_by_mmuidx for details.
-@@ -830,6 +865,15 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+@@ -795,6 +830,15 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
      d.idxmap = idxmap;
      d.bits = bits;
  
@@ -123,23 +118,10 @@ index dc83f3b..238cef7 100644
      CPU_FOREACH(dst_cpu) {
          if (dst_cpu != src_cpu) {
 diff --git a/tests/qtest/aspeed-secondary-start-test.c b/tests/qtest/aspeed-secondary-start-test.c
-index ead548d..91113bf 100644
+index 2aef922..dd48820 100644
 --- a/tests/qtest/aspeed-secondary-start-test.c
 +++ b/tests/qtest/aspeed-secondary-start-test.c
-@@ -41,6 +41,12 @@
- #define SEV_WORD 0x24
- #define SEV_SEEN 0x28
- #define SEV_ARMED 0x2c
-+#define TLBI_T0 0x30
-+#define TLBI_T1 0x34
-+#define TLBI_FRQ 0x38
-+#define TLBI_DONE 0x3c
-+#define MARK_TLBI 0x600d0004
-+#define TLBI_COUNT 64
- #define WORD_EARLY 0x1111
- #define WORD_LATE 0x2222
- #define SEV_LOOPS 0x40000
-@@ -62,6 +68,7 @@
+@@ -68,6 +68,7 @@
  #define MRRC_CNTVCT_R7_R8 0xec587f1e
  #define ANDS_R0_FF 0xe21000ff
  #define SUBS_R4_1 0xe2544001
@@ -147,85 +129,11 @@ index ead548d..91113bf 100644
  #define DSB 0xf57ff04f
  #define WFE 0xe320f002
  #define WFI 0xe320f003
-@@ -187,6 +194,40 @@ static const uint32_t sev_prog[] = {
-     /* 33 */ B(33, 33),
- };
- 
-+/*
-+ * The secondary core spins without waiting for an event while the
-+ * primary core invalidates TLB entries on both cores; the primary core
-+ * records the virtual counter around its invalidations. r1 = SCU,
-+ * r4 = count, r5 scratch, r6 = SRAM, r7:r8 = counter, r9 = frequency
-+ */
-+static const uint32_t tlbi_prog[] = {
-+    /* 0 */  MRC_MPIDR_R0,
-+    /* 1 */  ANDS_R0_FF,
-+    /* 2 */  MOVW(1, SCU_BASE),
-+    /* 3 */  MOVT(1, SCU_BASE),
-+    /* 4 */  MOVW(6, SRAM),
-+    /* 5 */  MOVT(6, SRAM),
-+    /* 6 */  BEQ(6, 9),
-+    /* secondary */
-+    /* 7 */  LDR(5, 1, MBOX_READY),
-+    /* 8 */  B(8, 8),
-+    /* primary */
-+    /* 9 */  MRRC_CNTVCT_R7_R8,
-+    /* 10 */ STR(7, 6, TLBI_T0),
-+    /* 11 */ MOVW(4, TLBI_COUNT),
-+    /* 12 */ TLBIMVAIS_R0,
-+    /* 13 */ SUBS_R4_1,
-+    /* 14 */ BNE(14, 12),
-+    /* 15 */ MRRC_CNTVCT_R7_R8,
-+    /* 16 */ STR(7, 6, TLBI_T1),
-+    /* 17 */ MRC_CNTFRQ_R9,
-+    /* 18 */ STR(9, 6, TLBI_FRQ),
-+    /* 19 */ MOVW(5, MARK_TLBI),
-+    /* 20 */ MOVT(5, MARK_TLBI),
-+    /* 21 */ STR(5, 6, TLBI_DONE),
-+    /* 22 */ B(22, 22),
-+};
-+
- /* Loaded into SRAM with the primary core's PC set to it */
- static const uint32_t loader_prog[] = {
-     /* 0 */ MOVW(6, SRAM),
-@@ -331,6 +372,33 @@ static void test_sev(void)
-     g_free(path);
- }
- 
-+/*
-+ * One TCG thread runs both cores: a TLB invalidation broadcast to both
-+ * must not hand the rest of the time slice to the spinning core each
-+ * time, which on hardware would cost nothing.
-+ */
-+static void test_tlbi(void)
-+{
-+    char *path;
-+    QTestState *s = start(tlbi_prog, ARRAY_SIZE(tlbi_prog), &path,
-+                          "-icount shift=0,sleep=off");
-+    uint32_t frq;
-+
-+    if (!wait_mark(s, SRAM + TLBI_DONE, MARK_TLBI)) {
-+        g_test_message("the primary core did not finish its invalidations");
-+        g_test_fail();
-+    } else {
-+        frq = qtest_readl(s, SRAM + TLBI_FRQ);
-+        g_assert_cmpuint(frq, !=, 0);
-+        g_assert_cmpuint(qtest_readl(s, SRAM + TLBI_T1) -
-+                         qtest_readl(s, SRAM + TLBI_T0), <, frq / 100);
-+    }
-+
-+    qtest_quit(s);
-+    unlink(path);
-+    g_free(path);
-+}
-+
- int main(int argc, char **argv)
- {
-     g_test_init(&argc, &argv, NULL);
-@@ -338,5 +406,6 @@ int main(int argc, char **argv)
-     qtest_add_func("/ast2600/secondary-start/parked", test_parked);
-     qtest_add_func("/ast2600/secondary-start/loader", test_loader);
+@@ -412,5 +413,7 @@ int main(int argc, char **argv)
      qtest_add_func("/ast2600/secondary-start/sev", test_sev);
-+    qtest_add_func("/ast2600/secondary-start/tlbi", test_tlbi);
+     qtest_add_data_func("/ast2600/secondary-start/sev-spin",
+                         GUINT_TO_POINTER(SEV), test_spin);
++    qtest_add_data_func("/ast2600/secondary-start/tlbi",
++                        GUINT_TO_POINTER(TLBIMVAIS_R0), test_spin);
      return g_test_run();
  }

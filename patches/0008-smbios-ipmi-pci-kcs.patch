@@ -90,19 +90,19 @@ index 3134a85..dd143e7 100644
      uint64_t register_length;
      uint8_t register_spacing;
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index af1f144..91e334c 100644
+index 2286994..8ec0ffd 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -63,6 +63,8 @@ qtests_i386 = \
-   (config_all_devices.has_key('CONFIG_FW_CFG_DMA') ? ['vmcoreinfo-test'] : []) +            \
-   (config_all_devices.has_key('CONFIG_Q35') ? ['dump-test'] : []) +                         \
+@@ -71,6 +71,8 @@ qtests_i386 = \
+   (igvm.found() and
+    config_all_devices.has_key('CONFIG_FW_CFG_DMA') ? ['launchupdate-test'] : []) +          \
    (config_all_devices.has_key('CONFIG_Q35') ? ['smbios-ep-test'] : []) +                    \
 +  (config_all_devices.has_key('CONFIG_Q35') and
 +   config_all_devices.has_key('CONFIG_PCI_IPMI_KCS') ? ['smbios-ipmi-test'] : []) +         \
    (config_all_devices.has_key('CONFIG_I440FX') ? ['i440fx-test'] : []) +                    \
    (config_all_devices.has_key('CONFIG_I440FX') ? ['ide-test'] : []) +                       \
    (config_all_devices.has_key('CONFIG_I440FX') ? ['numa-test'] : []) +                      \
-@@ -267,6 +269,8 @@ qtests_arm = \
+@@ -289,6 +291,8 @@ qtests_arm = \
  # TODO: once aarch64 TCG is fixed on ARM 32 bit host, make bios-tables-test unconditional
  qtests_aarch64 = \
    (config_all_devices.has_key('CONFIG_ARM_VIRT') ? ['smbios-ep-test'] : []) +               \

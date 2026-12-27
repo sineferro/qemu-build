@@ -50,7 +50,7 @@ properties.
  create mode 100644 tests/qtest/pcie-placeholder-test.c
 
 diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
-index 1543ee6..c41a112 100644
+index 685b7ff..d8ced0f 100644
 --- a/hw/misc/Kconfig
 +++ b/hw/misc/Kconfig
 @@ -25,6 +25,11 @@ config PCI_TESTDEV
@@ -66,10 +66,10 @@ index 1543ee6..c41a112 100644
      bool
      default y if TEST_DEVICES
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index 23265f6..20a3727 100644
+index 7a071af..335f5ef 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
-@@ -4,6 +4,7 @@ system_ss.add(when: 'CONFIG_FW_CFG_DMA', if_true: files('vmcoreinfo.c'))
+@@ -5,6 +5,7 @@ system_ss.add(when: 'CONFIG_FW_CFG_DMA', if_true: files('vmcoreinfo.c'))
  system_ss.add(when: 'CONFIG_ISA_DEBUG', if_true: files('debugexit.c'))
  system_ss.add(when: 'CONFIG_ISA_TESTDEV', if_true: files('pc-testdev.c'))
  system_ss.add(when: 'CONFIG_PCI_TESTDEV', if_true: files('pci-testdev.c'))
@@ -397,10 +397,10 @@ index 0000000..763c781
 +
 +type_init(placeholder_register_types)
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 9c28296..c2ab768 100644
+index b26d4f6..a93eaa0 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -54,6 +54,7 @@ qtests_i386 = \
+@@ -60,6 +60,7 @@ qtests_i386 = \
    (slirp.found() ? ['pxe-test'] : []) + \
    qtests_filter + \
    (config_all_devices.has_key('CONFIG_ACPI_VMGENID') ? ['vmgenid-test'] : []) +             \

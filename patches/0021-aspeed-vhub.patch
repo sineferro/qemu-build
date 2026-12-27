@@ -91,10 +91,10 @@ it as the guest, then waits.
  create mode 100644 tests/qtest/aspeed-vhub-test.c
 
 diff --git a/docs/system/arm/aspeed.rst b/docs/system/arm/aspeed.rst
-index 2d51cee..7524873 100644
+index 2e23123..423f1a4 100644
 --- a/docs/system/arm/aspeed.rst
 +++ b/docs/system/arm/aspeed.rst
-@@ -50,6 +50,7 @@ Supported devices
+@@ -52,6 +52,7 @@ Supported devices
   * Static Memory Controller (SMC or FMC) - Only SPI Flash support
   * SPI Memory Controller
   * USB 2.0 Controller
@@ -102,7 +102,7 @@ index 2d51cee..7524873 100644
   * SD/MMC storage controllers
   * SDRAM controller (dummy interface for basic settings and training)
   * Watchdog Controller
-@@ -81,6 +82,23 @@ Missing devices
+@@ -83,6 +84,23 @@ Missing devices
   * Virtual UART
   * eSPI Controller
  
@@ -127,10 +127,10 @@ index 2d51cee..7524873 100644
  ------------
  
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
-index ef99cdf..40fb7f4 100644
+index e9f796f..f29e066 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
-@@ -561,6 +561,7 @@ config ASPEED_SOC
+@@ -567,6 +567,7 @@ config ASPEED_SOC
      select AT24C
      select PCI_EXPRESS_ASPEED
      select USB_EHCI_SYSBUS
@@ -139,10 +139,10 @@ index ef99cdf..40fb7f4 100644
  
  config MPS2
 diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
-index 21db95f..5ce47ec 100644
+index ebaf07d..f62cfb1 100644
 --- a/hw/arm/aspeed_ast2600.c
 +++ b/hw/arm/aspeed_ast2600.c
-@@ -34,6 +34,7 @@ static const hwaddr aspeed_soc_ast2600_memmap[] = {
+@@ -33,6 +33,7 @@ static const hwaddr aspeed_soc_ast2600_memmap[] = {
      [ASPEED_DEV_EHCI1]     = 0x1E6A1000,
      [ASPEED_DEV_UDC]       = 0x1E6A2000,
      [ASPEED_DEV_EHCI2]     = 0x1E6A3000,
@@ -150,7 +150,7 @@ index 21db95f..5ce47ec 100644
      [ASPEED_DEV_MII1]      = 0x1E650000,
      [ASPEED_DEV_MII2]      = 0x1E650008,
      [ASPEED_DEV_MII3]      = 0x1E650010,
-@@ -218,6 +219,9 @@ static void aspeed_soc_ast2600_init(Object *obj)
+@@ -228,6 +229,9 @@ static void aspeed_soc_ast2600_init(Object *obj)
      object_initialize_child(obj, "udc", &a->udc, TYPE_ASPEED_UDC);
      object_initialize_child(obj, "ehci2-udc-orgate", &a->ehci2_udc_orgate,
                              TYPE_OR_IRQ);
@@ -160,7 +160,7 @@ index 21db95f..5ce47ec 100644
  
      snprintf(typename, sizeof(typename), "aspeed.sdmc-%s", socname);
      object_initialize_child(obj, "sdmc", &s->sdmc, typename);
-@@ -576,6 +580,13 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+@@ -575,6 +579,13 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
      qdev_connect_gpio_out(DEVICE(&a->ehci2_udc_orgate), 0,
                            aspeed_soc_ast2600_get_irq(s, ASPEED_DEV_EHCI2));
  
@@ -174,7 +174,7 @@ index 21db95f..5ce47ec 100644
      /* EHCI */
      for (i = 0; i < sc->ehcis_num; i++) {
          if (!sysbus_realize(SYS_BUS_DEVICE(&s->ehci[i]), errp)) {
-@@ -585,11 +596,11 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+@@ -584,11 +595,11 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
                          sc->memmap[ASPEED_DEV_EHCI1 + i]);
      }
      /*
@@ -189,7 +189,7 @@ index 21db95f..5ce47ec 100644
      sysbus_connect_irq(SYS_BUS_DEVICE(&s->ehci[1]), 0,
                         qdev_get_gpio_in(DEVICE(&a->ehci2_udc_orgate), 0));
  
-@@ -604,6 +615,17 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+@@ -603,6 +614,17 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
      sysbus_connect_irq(SYS_BUS_DEVICE(&a->udc), 0,
                         qdev_get_gpio_in(DEVICE(&a->ehci2_udc_orgate), 1));
  
@@ -1552,7 +1552,7 @@ index 0000000..f728684
 +
 +DEFINE_TYPES(aspeed_vhub_types)
 diff --git a/hw/usb/meson.build b/hw/usb/meson.build
-index d4ba60a..e84c843 100644
+index 429dcd6..5b09e2b 100644
 --- a/hw/usb/meson.build
 +++ b/hw/usb/meson.build
 @@ -30,6 +30,7 @@ system_ss.add(when: 'CONFIG_USB_CHIPIDEA', if_true: files('chipidea.c'))
@@ -1564,7 +1564,7 @@ index d4ba60a..e84c843 100644
  system_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal-usb2-ctrl-regs.c'))
  system_ss.add(when: 'CONFIG_XLNX_USB_SUBSYS', if_true: files('xlnx-usb-subsystem.c'))
 diff --git a/hw/usb/trace-events b/hw/usb/trace-events
-index 56c5fe7..518b9b8 100644
+index 15f2d27..2f3985b 100644
 --- a/hw/usb/trace-events
 +++ b/hw/usb/trace-events
 @@ -395,3 +395,18 @@ aspeed_udc_handle_data(int ep_nr, const char *dir, uint32_t iov, int ep_idx) "ep
@@ -1587,10 +1587,10 @@ index 56c5fe7..518b9b8 100644
 +aspeed_vhub_epn_out(int epn, uint32_t buf, size_t size) "pool ep %d buffer %u size %zu"
 +aspeed_vhub_epn_ack(int epn) "pool ep %d"
 diff --git a/include/hw/arm/aspeed_soc.h b/include/hw/arm/aspeed_soc.h
-index 834a010..13143da 100644
+index 338496a..0a27d3c 100644
 --- a/include/hw/arm/aspeed_soc.h
 +++ b/include/hw/arm/aspeed_soc.h
-@@ -37,6 +37,7 @@
+@@ -38,6 +38,7 @@
  #include "hw/sd/aspeed_sdhci.h"
  #include "hw/usb/hcd-ehci.h"
  #include "hw/usb/aspeed-udc.h"
@@ -1598,7 +1598,7 @@ index 834a010..13143da 100644
  #include "hw/core/or-irq.h"
  #include "qom/object.h"
  #include "hw/misc/aspeed_lpc.h"
-@@ -142,6 +143,8 @@ struct Aspeed2600SoCState {
+@@ -134,6 +135,8 @@ struct Aspeed2600SoCState {
      ARMCPU cpu[ASPEED_CPUS_NUM]; /* XXX belong to a7mpcore */
      AspeedUDCState udc;
      OrIRQState ehci2_udc_orgate;
@@ -1607,14 +1607,14 @@ index 834a010..13143da 100644
  };
  
  #define TYPE_ASPEED2600_SOC "aspeed2600-soc"
-@@ -302,6 +305,7 @@ enum {
-     ASPEED_DEV_PRIC0,
-     ASPEED_DEV_PRIC1,
-     ASPEED_DEV_OTP,
+@@ -290,6 +293,7 @@ enum {
+     ASPEED_DEV_UART13,
+     ASPEED_DEV_UDC,
+     ASPEED_DEV_VBOOTROM,
 +    ASPEED_DEV_VHUB,
- };
- 
- const char *aspeed_soc_cpu_type(const char * const *valid_cpu_types);
+     ASPEED_DEV_VIC,
+     ASPEED_DEV_VIDEO,
+     ASPEED_DEV_VUART,
 diff --git a/include/hw/usb/aspeed-vhub.h b/include/hw/usb/aspeed-vhub.h
 new file mode 100644
 index 0000000..91b47d8
@@ -2830,14 +2830,14 @@ index 0000000..c585995
 +    return g_test_run();
 +}
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 1bbf01b..6b8ef76 100644
+index cfc73e9..633a65b 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -226,6 +226,7 @@ qtests_npcm8xx = \
-   ['npcm_gmac-test']
+@@ -240,6 +240,7 @@ qtests_npcm8xx = \
  qtests_aspeed = \
-   ['aspeed_gpio-test',
+   ['aspeed-acry-test',
+    'aspeed_gpio-test',
 +   'aspeed-vhub-test',
     'aspeed_hace-test',
     'aspeed_lpc-test',
-    'aspeed_scu-test',
+    'aspeed-sbc-test',

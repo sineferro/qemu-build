@@ -31,10 +31,10 @@ changes no other status bit.
  create mode 100644 tests/qtest/aspeed_lpc-test.c
 
 diff --git a/hw/misc/aspeed_lpc.c b/hw/misc/aspeed_lpc.c
-index 7f7e4f1..4df87ad 100644
+index ef32087..9b39be1 100644
 --- a/hw/misc/aspeed_lpc.c
 +++ b/hw/misc/aspeed_lpc.c
-@@ -280,7 +280,14 @@ static void aspeed_kcs_set_register_property(Object *obj,
+@@ -281,7 +281,14 @@ static void aspeed_kcs_set_register_property(Object *obj,
          return;
      }
  
@@ -158,14 +158,14 @@ index 0000000..0a75890
 +    return g_test_run();
 +}
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 78b3010..9c28296 100644
+index 6e2938d..b26d4f6 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -222,6 +222,7 @@ qtests_npcm8xx = \
- qtests_aspeed = \
-   ['aspeed_gpio-test',
+@@ -236,6 +236,7 @@ qtests_aspeed = \
+   ['aspeed-acry-test',
+    'aspeed_gpio-test',
     'aspeed_hace-test',
 +   'aspeed_lpc-test',
+    'aspeed-sbc-test',
     'aspeed_scu-test',
     'aspeed_smc-test']
- qtests_aspeed64 = \

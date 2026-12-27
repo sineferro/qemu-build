@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 26 Dec 2026 19:05:08 -0500
+Subject: [PATCH] vfio-user: block the CPR modes of migration
+
+QEMU 11.2.0 blocks every mode of migration for vfio-user devices, and
+"vfio-user: enable live migration for pci devices" takes that blocker
+away.  vfio_migration_realize() adds one if the server cannot migrate, but
+for the normal mode only.  So the CPR modes, in which a new QEMU takes the
+guest over from the old one or from a file, are open to a device whose
+connection and state they do not carry over.
+
+Block them for every vfio-user device.
+
+The new cases check the reasons that query-migrate gives: a device whose
+server can migrate is blocked in each CPR mode, and one whose server
+cannot is blocked in the normal mode too.
+---
+ hw/vfio-user/pci.c           | 12 ++++++++
+ tests/qtest/vfio-user-test.c | 56 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 68 insertions(+)
+
+diff --git a/hw/vfio-user/pci.c b/hw/vfio-user/pci.c
+index 382638e..6ac5818 100644
+--- a/hw/vfio-user/pci.c
++++ b/hw/vfio-user/pci.c
+@@ -11,6 +11,7 @@
+ #include "qapi/qapi-type-infos-sockets.h"
+ #include "qapi-visit-sockets.h"
+ #include "qemu/error-report.h"
++#include "migration/blocker.h"
+ 
+ #include "hw/core/qdev-properties.h"
+ #include "hw/vfio/pci.h"
+@@ -317,6 +318,16 @@ static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
+     }
+     vbasedev->proxy = proxy;
+ 
++    /* For normal migration, vfio_migration_realize() decides */
++    error_setg(&vbasedev->cpr.mdev_blocker,
++               "%s: CPR is not supported", vbasedev->name);
++    if (migrate_add_blocker_modes(&vbasedev->cpr.mdev_blocker,
++                                  BIT(MIG_MODE_CPR_REBOOT) |
++                                  BIT(MIG_MODE_CPR_TRANSFER) |
++                                  BIT(MIG_MODE_CPR_EXEC), errp) < 0) {
++        goto error;
++    }
++
+     vfio_user_set_handler(vbasedev, vfio_user_pci_process_req, vdev);
+ 
+     if (udev->send_queued) {
+@@ -446,6 +457,7 @@ static void vfio_user_pci_finalize(Object *obj)
+         vfio_user_msix_teardown(vdev);
+     }
+ 
++    migrate_del_blocker(&vbasedev->cpr.mdev_blocker);
+     vfio_pci_put_device(vdev);
+ 
+     if (vbasedev->proxy != NULL) {
+diff --git a/tests/qtest/vfio-user-test.c b/tests/qtest/vfio-user-test.c
+index 8068dbe..5d22880 100644
+--- a/tests/qtest/vfio-user-test.c
++++ b/tests/qtest/vfio-user-test.c
+@@ -11,6 +11,8 @@
+ #include "qemu/units.h"
+ #include "libqtest.h"
+ #include "qobject/qdict.h"
++#include "qobject/qlist.h"
++#include "qobject/qstring.h"
+ #include "hw/pci/pcie.h"
+ #include "hw/pci-host/q35.h"
+ #include "hw/vfio-user/protocol.h"
+@@ -651,6 +653,58 @@ static void test_data_size(void)
+     save_from_bad_server(-1, STATE_SIZE, false);
+ }
+ 
++static void check_blocked(QTestState *qts, const char *mode, const char *why)
++{
++    const QListEntry *e;
++    bool blocked = false;
++    QDict *r;
++
++    qtest_qmp_assert_success(qts, "{'execute': 'migrate-set-parameters',"
++                             " 'arguments': {'mode': %s}}", mode);
++    r = qtest_qmp_assert_success_ref(qts, "{'execute': 'query-migrate'}");
++    g_assert_true(qdict_haskey(r, "blocked-reasons"));
++    QLIST_FOREACH_ENTRY(qdict_get_qlist(r, "blocked-reasons"), e) {
++        blocked |= !!strstr(qstring_get_str(qobject_to(QString, e->value)),
++                            why);
++    }
++    g_assert_true(blocked);
++    qobject_unref(r);
++}
++
++/* A server that can migrate does not make its device fit for CPR. */
++static void test_cpr(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("vfio-user-XXXXXX", NULL);
++    Server s;
++    QTestState *qts = start_migratable(&s, dir, 0, "");
++
++    check_blocked(qts, "cpr-reboot", "CPR is not supported");
++    check_blocked(qts, "cpr-transfer", "CPR is not supported");
++    check_blocked(qts, "cpr-exec", "CPR is not supported");
++
++    qtest_quit(qts);
++    server_join(&s);
++    rmdir(dir);
++}
++
++/* Without migration in the server, and nothing asked of it, none is lost. */
++static void test_no_migration(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("vfio-user-XXXXXX", NULL);
++    Server s;
++    QTestState *qts;
++
++    server_start(&s, dir, 0, PF_ID);
++    qts = qtest_initf("-M pc -device \"" DEVICE "\"", 0, "pci.0", "4", s.path,
++                      "");
++    check_blocked(qts, "normal", "VFIO migration init failed");
++    check_blocked(qts, "cpr-reboot", "CPR is not supported");
++
++    qtest_quit(qts);
++    server_join(&s);
++    rmdir(dir);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -663,5 +717,7 @@ int main(int argc, char **argv)
+                         test_migrate);
+     qtest_add_func("/vfio-user/migrate-data-fd", test_data_fd);
+     qtest_add_func("/vfio-user/migrate-data-size", test_data_size);
++    qtest_add_func("/vfio-user/cpr", test_cpr);
++    qtest_add_func("/vfio-user/no-migration", test_no_migration);
+     return g_test_run();
+ }

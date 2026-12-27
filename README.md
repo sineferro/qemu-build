@@ -23,22 +23,19 @@ see "macOS".
 ## What the patches add
 
 The order is that of `patches/series`, then `patches/slirp/series` for libslirp. Each patch's
-message says what it changes and why.
+message says what it changes and why. A number that is missing is that of a patch that a QEMU release made unnecessary.
 
 | Patches | Adds |
 |---|---|
 | `0001` | The host side of an Aspeed LPC KCS channel can set the command/data bit, so IPMI over KCS can be driven from outside the guest |
 | `0002`, `0005`, `0010` | `pcie-placeholder`: a PCIe endpoint with settable IDs, link, serial number, VPD and SR-IOV |
 | `0003`, `0006` | `usb-net` at high speed, and with a settable USB identity |
-| `0004` | Backport: an SR-IOV reset overflow fix |
 | `0007`, `0008` | A selectable SMBIOS 3.x entry point version, and no SMBIOS IPMI record for a PCI KCS device whose address is not known |
 | `0009` | Link speed and width on the PCIe switch ports |
-| `0011` to `0014` | Backport: the ASPEED USB device controller (UDC) and its gadget |
-| `0015` to `0020` | Fixes to the UDC model, its qtest, and the EHCI driver the USB qtests share |
+| `0015` to `0020` | Fixes to QEMU's model of the ASPEED USB device controller (UDC), its qtest, and the EHCI driver the USB qtests share |
 | `0021`, `0022`, `0027` | The ASPEED USB virtual hub, on the AST2600 and AST2500 |
 | `0023` to `0026`, `0028`, `0030` | USB export: a device model in one QEMU offered over usbredir to another |
 | `0029` | An interrupt fix in the ASPEED PCIe root complex |
-| `0031` | A fix to SDHCI: an SDMA transfer resumes after it stops at a buffer boundary |
 | `0032` | An eMMC that reports its user area as already set up as enhanced storage |
 | `0033` | A fix to the FTGMAC100 network controller: a soft reset keeps the chosen PHY command format |
 | `0034` | `i2c-extern`: an I2C target that a program outside QEMU plays, over a socket |
@@ -48,7 +45,7 @@ message says what it changes and why.
 | `0038` | A fix to the ASPEED machines' `-drive if=mtd` units: the second SPI controller's flash (on `gb200nvl-bmc`) takes a unit of its own, after the first SPI controller's, instead of the FMC's second chip's |
 | `0039` | A fix to the AST2600's start: the primary core waits at reset until the secondary core reaches the SCU boot mailbox, as both cores start together on hardware, so the secondary core's entry code no longer wipes the mailbox the primary core set up |
 | `0040` | A fix to the FTGMAC100 network controller: a received frame's length and status replace those the descriptor held, so a driver that hands a descriptor back by clearing only its ready bit does not read the previous frame's length |
-| `0041` | A fix to Arm `SEV` with one TCG thread (`-accel tcg,thread=single`, or record and replay): when the event wakes another core from `WFE`, the sending core's time slice ends so the woken core runs sooner (next, with two cores), as it resumes at once on hardware, instead of up to 100 ms later |
+| `0041` | A fix to Arm `SEV` with one TCG thread (`-accel tcg,thread=single`, or record and replay): the event ends the sending core's time slice only if it wakes a core from `WFE`. In 11.2.0 every event does, so a core that spins runs for a whole slice after each spin unlock of the other, and Linux on an AST2600 took over 100 seconds for the start of its kernel alone, where it reaches its login prompt in 60 with the fix |
 | `0042` | A fix to TLB flushes that must reach every core, such as Arm's broadcast TLB invalidations, with one TCG thread: every core's TLB is flushed at once instead of the sending core giving up its time slice for each flush, which can slow a Linux boot to a crawl, as, for example, in Linux's `stop_machine()` while one core changes kernel page permissions and the other waits |
 | `0043` | A fix to the FTGMAC100 network controller: a frame larger than the receive buffer size spans several descriptors instead of being cut off after the first, and a frame the free descriptors cannot hold is dropped whole with a no-buffer interrupt. VLAN tag removal happens before the split, so each length counts what was written |
 | `0044`, `0051` | Fixes to the `vfio-user-pci` client, for devices that a server outside QEMU plays: plugging out a device with MSI-X, and a `device_add` that fails, no longer crash QEMU |
@@ -56,6 +53,9 @@ message says what it changes and why.
 | `0052` | A fix to SR-IOV: a virtual function that the user created (`sriov-pf=`) keeps its state when a saved machine is loaded, instead of being reset by its physical function's load |
 | `0053` | SR-IOV on `vfio-user-pci`: each virtual function is a device with a server of its own, and names its physical function with `sriov-pf=` |
 | `0054` | Fixes to the migration of `vfio-user-pci` devices: a server that answers with a `data_fd` or with too large a data size no longer makes QEMU close its stdin or crash |
+| `0055` | The variable store of the x86_64 OVMF, `edk2-i386-vars.fd`, which 11.2.0 dropped with the 32-bit firmware though its own firmware descriptors still name it. The file itself is in `firmware/` |
+| `0056` | The CPR modes of migration (`cpr-reboot`, `cpr-transfer`, `cpr-exec`) stay blocked for `vfio-user-pci` devices, as in 11.2.0, though `0050` lets the normal mode through |
+| `0057` | `pcie-root-port` takes `x-speed` and `x-width`, the names before 11.2.0, as well as `speed` and `width` |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 | `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
@@ -63,8 +63,8 @@ message says what it changes and why.
 ### Migrating vfio-user devices
 
 - A machine with a `vfio-user-pci` device whose server does not support migration cannot be migrated or saved
-  (`migrate`, `savevm`): QEMU refuses. QEMU 11.1.4 without these patches lets it, and loses the device's state without
-  a word.
+  (`migrate`, `savevm`): QEMU refuses. QEMU 11.2.0 without these patches refuses it for every `vfio-user-pci` device. The
+  CPR modes of migration (`cpr-reboot`, `cpr-transfer`, `cpr-exec`) are refused for all of them here too.
 - With two or more such devices whose servers support migration, QEMU migrates the machine only if every one of the
   servers offers peer-to-peer migration (`VFIO_MIGRATION_P2P`) and takes the `RUNNING_P2P` state. That includes a
   physical function with its virtual functions. QEMU's description of the protocol lists the state as not used in
@@ -74,8 +74,8 @@ message says what it changes and why.
 
 ## How the patches were written
 
-Apart from the backports and `0044` to `0050`, which are other authors' patches from the QEMU list
-(see "Backports"), the patches were written with agent assistance. An AI agent did much
+Apart from `0044` to `0050`, which are other authors' patches from the QEMU list
+(see "Patches from the QEMU list"), the patches were written with agent assistance. An AI agent did much
 of the research, discovery and pathfinding. It also wrote first versions of the code,
 starting with the qtests, and those were not written again from a clean sheet.
 So the code here derives from its output, however much has changed since. That was a choice
@@ -110,12 +110,14 @@ Everything fetched or built lives in gitignored directories here:
 | `dist/` | The archives `make package` writes |
 | `logs/`, `tmp/` | Step logs; scratch for signature checks, smoke tests, packaging, work trees and rebases |
 
-The committed inputs are `manifest`, `keys/`, `patches/` (with `patches/slirp/`) and `devices/`.
+The committed inputs are `manifest`, `keys/`, `patches/` (with `patches/slirp/`), `devices/` and
+`firmware/`, whose files `prepare` adds to QEMU's `pc-bios/`.
 
 `<tag>` is `<qemu version>-<input hash>`. The input hash is the first 12 hex digits
 of the sha256 over the lines `<patch name> <patch sha256>` (in series order), then
 `slirp/<patch name> <patch sha256>` for the libslirp series, then
-`devices/<file> <sha256>` for each device set, then `libslirp <tarball sha256>`, then
+`devices/<file> <sha256>` for each device set, then `firmware/<file> <sha256>` for each firmware
+file added, then `libslirp <tarball sha256>`, then
 `<library> <tarball sha256>` for each static library. `./build.sh tag` prints the current tag.
 It is the same on every system, so the Linux and macOS archives of one commit share it.
 
@@ -141,13 +143,15 @@ Build on glibc 2.34, the oldest C library a release supports: the binaries need 
 C library they were linked against or a newer one, and `smoke` fails on a symbol newer than
 `GLIBC_MAX`, so a build on a newer system may fail `smoke`, if a symbol needs a newer glibc.
 Rocky Linux 9 or AlmaLinux 9 will do, or their container. The host needs a C and C++ toolchain
-(C++ for ninja), python3 with pip, setuptools, wheel and tomli, curl, git, gpg/gpgv, xz, bzip2,
+(C++ for ninja), Python 3.12 or newer with pip, setuptools and wheel, curl, git, gpg/gpgv, xz, bzip2,
 patch, pkg-config, gperf (libseccomp) and binutils. No library's development files are needed:
-every library but the C library is built from source (see below). On Rocky Linux 9:
+every library but the C library is built from source (see below). `build.sh` takes the first of `python3`,
+`python3.15` and down to `python3.12` that is new enough, or the one that `PYTHON` names. On Rocky Linux 9,
+whose `python3` is 3.9:
 
 ```
-dnf install --enablerepo=crb gcc gcc-c++ make python3 python3-pip python3-setuptools python3-wheel \
-  python3-tomli git gnupg2 xz bzip2 patch pkgconf-pkg-config diffutils findutils binutils tar gperf
+dnf install --enablerepo=crb gcc gcc-c++ make python3.12 python3.12-pip python3.12-setuptools \
+  python3.12-wheel git gnupg2 xz bzip2 patch pkgconf-pkg-config diffutils findutils binutils tar gperf
 ```
 
 or, from this directory, in a container (CI pins the image by digest). dnf runs as root; the
@@ -155,8 +159,8 @@ build needs no root and runs as the owner of this directory, so the trees it wri
 
 ```
 docker run --rm -v "$PWD:$PWD" -w "$PWD" rockylinux/rockylinux:9 sh -c \
-  'dnf install -qy --enablerepo=crb gcc gcc-c++ make python3 python3-pip python3-setuptools \
-     python3-wheel python3-tomli git gnupg2 xz bzip2 patch pkgconf-pkg-config diffutils findutils \
+  'dnf install -qy --enablerepo=crb gcc gcc-c++ make python3.12 python3.12-pip python3.12-setuptools \
+     python3.12-wheel git gnupg2 xz bzip2 patch pkgconf-pkg-config diffutils findutils \
      binutils tar gperf || exit 1
    if [ "$(stat -c %u .)" = 0 ]; then TAR_OPTIONS=--no-same-owner make all
    else setpriv --reuid="$(stat -c %u .)" --regid="$(stat -c %g .)" --clear-groups env HOME=/tmp make all; fi'
@@ -184,8 +188,7 @@ runner has been free for them.
 
 The same steps are meant to build a macOS release, on Apple silicon (`uname -m` names the archive, so an Intel
 Mac builds `-macos-x86_64`, which CI does not build or test). The host needs Xcode's command line
-tools, python3 (3.11 or newer; 3.9 and 3.10, such as the command line tools' own, also need `tomli`
-from pip), and from Homebrew:
+tools, Python 3.12 or newer, which the command line tools' own is not, and from Homebrew:
 
 ```
 brew install pkgconf coreutils gnu-tar gpatch gnupg xz
@@ -272,6 +275,8 @@ dropping the feature.
 | `--disable-download` | No network after fetch (see above) |
 | `--enable-kvm` | The x86_64 host VM runs under KVM on an x86_64 host |
 | `--enable-tcg` | The Aspeed machines are emulated; it is also the fallback without `/dev/kvm` |
+| `--enable-hmp` | The human monitor, which QMP's `human-monitor-command` needs too. 11.2.0 made it a feature, so `--without-default-features` leaves it out |
+| `--enable-tests` | The qtests that `smoke` runs, a feature since 11.2.0 as well. Nothing of them is installed |
 | `--enable-slirp` | User-mode networking for the BMC and for tests. Tap needs no library |
 | `-Dforce_fallback_for=slirp -Dslirp:default_library=static` | libslirp from the pinned, patched release in `subprojects/slirp`, linked statically, even when the host has its own |
 | `-Dslirp:version_suffix=-qemu-build` | libslirp's version string reads `4.9.8-qemu-build`, so it does not pass for the plain release |
@@ -403,10 +408,10 @@ details go to `logs/smoke-<tag>.log`. It checks:
   `smbios-ep-test` (x86_64 and aarch64, added by the SMBIOS entry-point version patch),
   `smbios-ipmi-test` (x86_64 and aarch64, added by the SMBIOS IPMI record patch),
   `usb-net-test` (arm, added by the high-speed usb-net patch), `aspeed-udc-test`,
-  `aspeed-udc-mmio-test` and `aspeed-udc-dma-test` (arm, added with the UDC backport and its model
-  fixes), `usb-export-test` (arm, added by the USB export patches), `aspeed-vhub-test` (arm,
+  `aspeed-udc-mmio-test` and `aspeed-udc-dma-test` (arm, added with the fixes to the UDC
+  model), `usb-export-test` (arm, added by the USB export patches), `aspeed-vhub-test` (arm,
   added by the virtual hub patch), `aspeed-pcie-intx-test` (arm, added by the PCIe root
-  complex interrupt patch), `aspeed-emmc-test` (arm, added by the SDHCI and eMMC patches),
+  complex interrupt patch), `aspeed-emmc-test` (arm, added by the eMMC patch),
   `aspeed-ftgmac100-test` (arm, added by the FTGMAC100 patches), `aspeed-i2c-extern-test` (arm,
   added by the I2C target patch), `aspeed-i2c-extern-controller-test` (arm, added by the I2C
   controller patch), `aspeed-flash-drive-test` (arm, added by the flash drive unit patch) and
@@ -489,11 +494,14 @@ exactly that commit's tree, and run `./build.sh fetch worktree` to replay the se
    repository, run `git rebase --continue`, then run `./build.sh rebase-export 11.2.1`.
    That repository has no committer identity of its own, so give one if git asks:
    `git -c user.name=... -c user.email=... rebase --continue`.
-   Drop a patch that went upstream by removing it from the series.
+   A patch that went upstream stays in the series until the rebase has started, as later patches may need it on the old
+   release. Drop it there, with `git rebase --skip` where it conflicts or with `git rebase --edit-todo`. Then remove it
+   from `patches/series` and `patches/`, and run `rebase-export`, which matches the commits to the series by their order.
+   A clean rebase does not show that a patch is still needed: read what the new release changed in the files it touches.
 3. Paste the lines from `pin` into `manifest`, then run `./build.sh prepare`. If it
    reports that the dtc wrap moved, update `DTC_COMMIT`. If it reports a missing
    meson wheel, set `MESON_WHEEL` and `MESON_WHEEL_SHA256` from
-   `src/<tag>/qemu-<v>/python/wheels/`. For example, 11.2.0-rc1 bundles meson 1.12.0.
+   `src/<tag>/qemu-<v>/python/wheels/`. For example, 11.2.0 bundles meson 1.12.0.
 4. `./build.sh all`, then review the diff of `out/<tag>/BUILD-RECORD`. In particular,
    check that the edk2 network modules are still present.
 
@@ -591,14 +599,17 @@ release manager's public key as published on qemu.org.
 The patches in `patches/slirp/` change libslirp and carry its licensing: a changed file keeps
 the licence in its header, and a new file states its own (BSD-3-Clause, like libslirp's tests).
 
+`firmware/edk2-i386-vars.fd.bz2` is copied unchanged from the QEMU 11.1.4 tarball. It is the empty variable store that an
+edk2 build makes, under edk2's licence (BSD-2-Clause-Patent).
+
 Nothing here relicenses anything fetched or bundled. QEMU's own files under BSD, MIT or
 LGPL terms, the edk2/OVMF firmware (BSD-2-Clause-Patent), dtc (GPL-2.0 or BSD-2-Clause),
 libslirp (BSD-3-Clause, with some files under MIT), the static libraries (see "Static
 libraries"), ninja (Apache-2.0), meson (Apache-2.0) and the other firmware sources keep their
 own licences.
 
-The backports (`0004` and `0011` to `0014`) keep the upstream author, the upstream sign-off and
-review trailers, and the `cherry picked from` line; the backport note is added below them.
+The patches from the QEMU list (`0044` to `0050`) keep their author and their trailers; a note on where they were posted
+is added below them. A backport also keeps its `cherry picked from` line. There is none at present.
 
 ## Licensing of the built binaries and source offer
 
@@ -638,20 +649,10 @@ The binaries carry every library but the C library, so a release runs on any Lin
 with glibc 2.34 or newer (RHEL 9 and its rebuilds, Ubuntu 22.04, Debian 12 and later) and
 needs nothing installed.
 
-## Backports
-
-`0011` to `0014` are upstream commits a8cbaf13dc7c, 2ceae485fcf1, 8c5b23d07001 and 6c2816a39996
-(the ASPEED UDC series, in 11.2.0-rc0, not in stable-11.1). Drop them from the series before
-`rebase` to 11.2.x, and keep the patches that follow them: the fixes to the UDC model are not
-upstream.
-
-`0004-pcie-sriov-reset-overflow.patch` is upstream commit 6bfd637d4f9b (in 11.2.0-rc0, not in stable-11.1).
-Take it out of `patches/series` before `rebase` to 11.2.x; the follow-up upstream commit 5bc52da8047b edits the
-same lines, so it will conflict rather than drop out. `0005` (a test-only placement property on the placeholder and
-its qtest case) stays as a regression guard.
+## Patches from the QEMU list
 
 `0044` to `0050` are patches from the qemu-devel list that no release has yet. They are
-as their authors posted them, and each names its mail:
+as their authors posted them, but for what a note in `0049` and `0050` names, and each names its mail:
 
 - `0044` is "vfio-user: Do not delete the subregion" by Akihiko Odaki, of October 2025.
 - `0045` to `0050` are patches 3 to 8 of "[PATCH v2 0/8] vfio-user: live migration support" by Hugo Komatsu,
@@ -659,6 +660,16 @@ as their authors posted them, and each names its mail:
   out; they describe the messages that a server has to answer. The messages may still change before QEMU
   takes them, so a server written for this build may need a change later.
 
-On 11.2.0 two hunks of the series need placing by hand, and that release refuses to migrate a vfio-user device
-at all, which the series has to lift. Drop these patches when a release has them. `0051` to `0054` are not from
-the list; `0054` changes what `0048` and `0049` add, so it goes when they do, unless the release still needs it.
+11.2.0 refuses to migrate a vfio-user device at all, in any mode. `0050` takes that out, and `0056` keeps it for the
+CPR modes, which the series does not support. Drop these patches when a release has them. `0051` to `0054` and `0056` are not
+from the list; `0054` changes what `0048` and `0049` add, so it goes when they do, unless the release still needs it.
+
+## Moving from 11.1
+
+- The build needs Python 3.12 or newer, as QEMU 11.2 and its meson do. A release needs no Python to run.
+- `pcie-root-port` takes `speed` and `width` in 11.2.0, and no longer `x-speed` and `x-width`. `0057` keeps the old names
+  working here, but not in other builds of 11.2.0. The switch ports of `0009` (`x3130-upstream`, `xio3130-downstream`) keep the `x-` names.
+- 11.2.0 has no 32-bit edk2 firmware: `edk2-arm-code.fd`, `edk2-i386-code.fd` and `edk2-i386-secure-code.fd` are gone, and
+  `edk2-arm-vars.fd` is now `edk2-aarch64-vars.fd`. `edk2-i386-vars.fd` stays, by `0055`.
+- `0004` and `0011` to `0014` were backports from 11.2.0. `0031` (SDMA over a buffer boundary) is gone because 11.2.0 has a
+  fix of its own. 11.2.0 also wakes a core from `WFE` at once, as `0041` did; what is left of `0041` corrects that fix.

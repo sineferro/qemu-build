@@ -45,10 +45,10 @@ and that machines that do not allow the controller refuse it.
  create mode 100644 tests/qtest/usb-export-test.c
 
 diff --git a/hw/arm/aspeed.c b/hw/arm/aspeed.c
-index a48c442..9244ce2 100644
+index a7cfbd6..6e7ce14 100644
 --- a/hw/arm/aspeed.c
 +++ b/hw/arm/aspeed.c
-@@ -18,6 +18,7 @@
+@@ -17,6 +17,7 @@
  #include "hw/block/flash.h"
  #include "hw/gpio/pca9552.h"
  #include "hw/gpio/pca9554.h"
@@ -56,7 +56,7 @@ index a48c442..9244ce2 100644
  #include "system/block-backend.h"
  #include "qemu/error-report.h"
  #include "qemu/units.h"
-@@ -415,6 +416,7 @@ static void aspeed_machine_class_init(ObjectClass *oc, const void *data)
+@@ -411,6 +412,7 @@ static void aspeed_machine_class_init(ObjectClass *oc, const void *data)
      mc->default_ram_id = "ram";
      amc->macs_mask = ASPEED_MAC0_ON;
      amc->uart_default = ASPEED_DEV_UART5;
@@ -556,7 +556,7 @@ index 0000000..afd1a1e
 +
 +type_init(usb_export_hc_register_types)
 diff --git a/hw/usb/meson.build b/hw/usb/meson.build
-index e84c843..823b109 100644
+index 5b09e2b..8e3baad 100644
 --- a/hw/usb/meson.build
 +++ b/hw/usb/meson.build
 @@ -28,6 +28,7 @@ system_ss.add(when: 'CONFIG_USB_DWC2', if_true: files('hcd-dwc2.c'))
@@ -568,7 +568,7 @@ index e84c843..823b109 100644
  system_ss.add(when: 'CONFIG_IMX_USBPHY', if_true: files('imx-usb-phy.c'))
  system_ss.add(when: 'CONFIG_ASPEED_VHUB', if_true: files('aspeed-vhub.c'))
 diff --git a/hw/usb/trace-events b/hw/usb/trace-events
-index 518b9b8..16074dd 100644
+index 2f3985b..5cc8ca8 100644
 --- a/hw/usb/trace-events
 +++ b/hw/usb/trace-events
 @@ -410,3 +410,11 @@ aspeed_vhub_handle_data(int dev, int ep, int out, size_t size, int epn) "device
@@ -712,18 +712,18 @@ index 0000000..a4ffb0f
 +
 +#endif
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 6b8ef76..933ce2a 100644
+index 633a65b..ac2b671 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -258,6 +258,8 @@ qtests_arm = \
+@@ -278,6 +278,8 @@ qtests_arm = \
    (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
     config_all_devices.has_key('CONFIG_USB_NETWORK') ? ['usb-net-test'] : []) + \
    (config_all_devices.has_key('CONFIG_ASPEED_UDC') ? ['aspeed-udc-test'] : []) + \
 +  (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
 +   config_all_devices.has_key('CONFIG_USB_EXPORT') ? ['usb-export-test'] : []) + \
    (config_all_devices.has_key('CONFIG_NPCM7XX') ? qtests_npcm7xx : []) + \
+   (config_all_devices.has_key('CONFIG_ZYNQ') ? ['xilinx-zynq-sdhci-test'] : []) + \
    (config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['hexloader-test'] : []) + \
-   (config_all_devices.has_key('CONFIG_TPM_TIS_I2C') ? ['tpm-tis-i2c-test', 'tpm-tis-i2c-swtpm-test'] : []) + \
 diff --git a/tests/qtest/usb-export-test.c b/tests/qtest/usb-export-test.c
 new file mode 100644
 index 0000000..b61dbfd

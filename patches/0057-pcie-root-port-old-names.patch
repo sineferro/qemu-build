@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 26 Dec 2026 19:16:52 -0500
+Subject: [PATCH] hw/pci-bridge/gen_pcie_root_port: take x-speed and x-width
+ too
+
+QEMU 11.2.0 renames the properties x-speed and x-width of pcie-root-port
+to speed and width.  A command line written for an earlier release is
+refused, and one that suits both cannot set the link at all.
+
+Take the old names as well, for the same fields.  If both are given, the
+last one counts.
+
+A new case in the qtest of the switch ports sets the link of a root port
+by each pair of names, and checks its default; the old pair is refused
+without this change.
+---
+ hw/pci-bridge/gen_pcie_root_port.c |  5 +++++
+ tests/qtest/xio3130-test.c         | 24 ++++++++++++++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/hw/pci-bridge/gen_pcie_root_port.c b/hw/pci-bridge/gen_pcie_root_port.c
+index 3c01776..95bca26 100644
+--- a/hw/pci-bridge/gen_pcie_root_port.c
++++ b/hw/pci-bridge/gen_pcie_root_port.c
+@@ -133,6 +133,11 @@ static const Property gen_rp_props[] = {
+                                 speed, PCIE_LINK_SPEED_64),
+     DEFINE_PROP_PCIE_LINK_WIDTH("width", PCIESlot,
+                                 width, PCIE_LINK_WIDTH_32),
++    /* The names before 11.2.0, for the same fields */
++    DEFINE_PROP_PCIE_LINK_SPEED("x-speed", PCIESlot,
++                                speed, PCIE_LINK_SPEED_64),
++    DEFINE_PROP_PCIE_LINK_WIDTH("x-width", PCIESlot,
++                                width, PCIE_LINK_WIDTH_32),
+ };
+ 
+ static void gen_rp_dev_class_init(ObjectClass *klass, const void *data)
+diff --git a/tests/qtest/xio3130-test.c b/tests/qtest/xio3130-test.c
+index 31b2ab9..c5ec845 100644
+--- a/tests/qtest/xio3130-test.c
++++ b/tests/qtest/xio3130-test.c
+@@ -135,6 +135,29 @@ static void test_default(void)
+     qtest_quit(qts);
+ }
+ 
++/* The root port takes its link by the names before 11.2.0 as well. */
++static void test_root_port_names(void)
++{
++    static const char *const args[] = {
++        ",speed=8,width=4", ",x-speed=8,x-width=4"
++    };
++    QTestState *qts;
++
++    for (int i = 0; i < ARRAY_SIZE(args); i++) {
++        qts = start(args[i], "", "", "");
++
++        g_assert_cmphex(lnkcap(qts, RP) & LNK_MASK, ==,
++                        LNK(PCI_EXP_LNKCAP_SLS_8_0GB, 4));
++        qtest_quit(qts);
++    }
++
++    /* Two names for a field have one default. */
++    qts = start("", "", "", "");
++    g_assert_cmphex(lnkcap(qts, RP) & LNK_MASK, ==,
++                    LNK(PCI_EXP_LNKCAP_SLS_64_0GB, 32));
++    qtest_quit(qts);
++}
++
+ /* A downstream port still reports the narrower link of the device below. */
+ static void test_endpoint(void)
+ {
+@@ -191,5 +214,6 @@ int main(int argc, char **argv)
+     qtest_add_func("/xio3130/link/default", test_default);
+     qtest_add_func("/xio3130/link/endpoint", test_endpoint);
+     qtest_add_func("/xio3130/link/invalid", test_invalid);
++    qtest_add_func("/xio3130/root-port-names", test_root_port_names);
+     return g_test_run();
+ }

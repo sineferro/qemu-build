@@ -25,10 +25,10 @@ device that fails, and QEMU crashes in it without this change.
  create mode 100644 tests/qtest/vfio-user-test.c
 
 diff --git a/MAINTAINERS b/MAINTAINERS
-index bdf1a6b..9792140 100644
+index 6c7d0bb..12b25e5 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -4542,6 +4542,7 @@ F: docs/system/devices/vfio-user.rst
+@@ -4653,6 +4653,7 @@ F: docs/system/devices/vfio-user.rst
  F: hw/vfio-user/*
  F: subprojects/libvfio-user.wrap
  F: tests/functional/x86_64/test_vfio_user_client.py
@@ -37,10 +37,10 @@ index bdf1a6b..9792140 100644
  EBPF
  M: Jason Wang <jasowangio@gmail.com>
 diff --git a/hw/vfio-user/pci.c b/hw/vfio-user/pci.c
-index 92fe2af..dd0b823 100644
+index d85fcac..df8ec65 100644
 --- a/hw/vfio-user/pci.c
 +++ b/hw/vfio-user/pci.c
-@@ -352,7 +352,6 @@ out_teardown:
+@@ -359,7 +359,6 @@ out_teardown:
      vfio_pci_bars_exit(vdev);
  error:
      error_prepend(errp, VFIO_MSG_PREFIX, vdev->vbasedev.name);
@@ -49,10 +49,10 @@ index 92fe2af..dd0b823 100644
  
  static void vfio_user_pci_init(Object *obj)
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 032a42e..0f1e651 100644
+index d3cb780..14b9dd0 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -75,6 +75,9 @@ qtests_i386 = \
+@@ -83,6 +83,9 @@ qtests_i386 = \
    (host_os == 'linux' and                                                                  \
     config_all_devices.has_key('CONFIG_ISA_IPMI_BT') and
     config_all_devices.has_key('CONFIG_IPMI_EXTERN') ? ['ipmi-bt-test'] : []) +              \

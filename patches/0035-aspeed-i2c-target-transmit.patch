@@ -43,10 +43,10 @@ is not memory, which was an assertion.
  4 files changed, 297 insertions(+), 39 deletions(-)
 
 diff --git a/hw/i2c/aspeed_i2c.c b/hw/i2c/aspeed_i2c.c
-index 27afcae..50bb70f 100644
+index 0bc4bb6..80e488b 100644
 --- a/hw/i2c/aspeed_i2c.c
 +++ b/hw/i2c/aspeed_i2c.c
-@@ -521,6 +521,26 @@ static void aspeed_i2c_bus_cmd_dump(AspeedI2CBus *bus)
+@@ -622,6 +622,26 @@ static void aspeed_i2c_bus_cmd_dump(AspeedI2CBus *bus)
                               bus->regs[reg_intr_sts]);
  }
  
@@ -73,7 +73,7 @@ index 27afcae..50bb70f 100644
  /*
   * The state machine needs some refinement. It is only used to track
   * invalid STOP commands for the moment.
-@@ -539,6 +559,17 @@ static void aspeed_i2c_bus_handle_cmd(AspeedI2CBus *bus, uint64_t value)
+@@ -640,6 +660,17 @@ static void aspeed_i2c_bus_handle_cmd(AspeedI2CBus *bus, uint64_t value)
          aspeed_i2c_bus_cmd_dump(bus);
      }
  
@@ -91,7 +91,7 @@ index 27afcae..50bb70f 100644
      if (SHARED_ARRAY_FIELD_EX32(bus->regs, reg_cmd, M_START_CMD)) {
          uint8_t state = aspeed_i2c_get_state(bus) & I2CD_MACTIVE ?
              I2CD_MSTARTR : I2CD_MSTART;
-@@ -575,6 +606,15 @@ static void aspeed_i2c_bus_handle_cmd(AspeedI2CBus *bus, uint64_t value)
+@@ -676,6 +707,15 @@ static void aspeed_i2c_bus_handle_cmd(AspeedI2CBus *bus, uint64_t value)
              if (aspeed_i2c_bus_pkt_mode_en(bus)) {
                  ARRAY_FIELD_DP32(bus->regs, I2CM_INTR_STS, PKT_CMD_FAIL, 1);
                  ARRAY_FIELD_DP32(bus->regs, I2CM_INTR_STS, PKT_CMD_DONE, 1);
@@ -107,7 +107,7 @@ index 27afcae..50bb70f 100644
              }
              return;
          }
-@@ -860,6 +900,57 @@ static void aspeed_i2c_bus_new_write(AspeedI2CBus *bus, hwaddr offset,
+@@ -964,6 +1004,57 @@ static void aspeed_i2c_bus_new_write(AspeedI2CBus *bus, hwaddr offset,
      }
  }
  
@@ -165,7 +165,7 @@ index 27afcae..50bb70f 100644
  static void aspeed_i2c_bus_old_write(AspeedI2CBus *bus, hwaddr offset,
                                       uint64_t value, unsigned size)
  {
-@@ -876,6 +967,9 @@ static void aspeed_i2c_bus_old_write(AspeedI2CBus *bus, hwaddr offset,
+@@ -980,6 +1071,9 @@ static void aspeed_i2c_bus_old_write(AspeedI2CBus *bus, hwaddr offset,
              i2c_slave_set_address(bus->slave, bus->regs[R_I2CD_DEV_ADDR]);
          }
          bus->regs[R_I2CD_FUN_CTRL] = value & 0x0071C3FF;
@@ -175,7 +175,7 @@ index 27afcae..50bb70f 100644
          break;
      case A_I2CD_AC_TIMING1:
          bus->regs[R_I2CD_AC_TIMING1] = value & 0xFFFFF0F;
-@@ -906,15 +1000,18 @@ static void aspeed_i2c_bus_old_write(AspeedI2CBus *bus, hwaddr offset,
+@@ -1010,15 +1104,18 @@ static void aspeed_i2c_bus_old_write(AspeedI2CBus *bus, hwaddr offset,
              qemu_irq_lower(aic->bus_get_irq(bus));
          }
          if (handle_rx) {
@@ -199,7 +199,7 @@ index 27afcae..50bb70f 100644
          break;
      case A_I2CD_DEV_ADDR:
          bus->regs[R_I2CD_DEV_ADDR] = value;
-@@ -932,6 +1029,26 @@ static void aspeed_i2c_bus_old_write(AspeedI2CBus *bus, hwaddr offset,
+@@ -1036,6 +1133,26 @@ static void aspeed_i2c_bus_old_write(AspeedI2CBus *bus, hwaddr offset,
              break;
          }
  
@@ -226,7 +226,7 @@ index 27afcae..50bb70f 100644
          if (!aspeed_i2c_bus_is_master(bus)) {
              qemu_log_mask(LOG_GUEST_ERROR, "%s: Master mode is not enabled\n",
                            __func__);
-@@ -1388,9 +1505,19 @@ static int aspeed_i2c_bus_new_slave_event(AspeedI2CBus *bus,
+@@ -1492,9 +1609,19 @@ static int aspeed_i2c_bus_new_slave_event(AspeedI2CBus *bus,
                        bus->regs[R_I2CS_DMA_RX_ADDR] & aic->dma_addr_lo_mask);
          bus->regs[R_I2CC_DMA_LEN] =
              ARRAY_FIELD_EX32(bus->regs, I2CS_DMA_LEN, RX_BUF_LEN) + 1;
@@ -246,7 +246,7 @@ index 27afcae..50bb70f 100644
          ARRAY_FIELD_DP32(bus->regs, I2CS_INTR_STS, PKT_CMD_DONE, 1);
          ARRAY_FIELD_DP32(bus->regs, I2CS_INTR_STS, SLAVE_ADDR_RX_MATCH, 1);
          SHARED_ARRAY_FIELD_DP32(bus->regs, R_I2CS_INTR_STS, NORMAL_STOP, 1);
-@@ -1410,11 +1537,6 @@ static int aspeed_i2c_bus_slave_event(I2CSlave *slave, enum i2c_event event)
+@@ -1514,11 +1641,6 @@ static int aspeed_i2c_bus_slave_event(I2CSlave *slave, enum i2c_event event)
  {
      BusState *qbus = qdev_get_parent_bus(DEVICE(slave));
      AspeedI2CBus *bus = ASPEED_I2C_BUS(qbus->parent);
@@ -258,7 +258,7 @@ index 27afcae..50bb70f 100644
  
      if (aspeed_i2c_is_new_mode(bus->controller)) {
          return aspeed_i2c_bus_new_slave_event(bus, event);
-@@ -1422,46 +1544,67 @@ static int aspeed_i2c_bus_slave_event(I2CSlave *slave, enum i2c_event event)
+@@ -1526,46 +1648,67 @@ static int aspeed_i2c_bus_slave_event(I2CSlave *slave, enum i2c_event event)
  
      switch (event) {
      case I2C_START_SEND_ASYNC:
@@ -349,7 +349,7 @@ index 27afcae..50bb70f 100644
  {
      BusState *qbus = qdev_get_parent_bus(DEVICE(slave));
      AspeedI2CBus *bus = ASPEED_I2C_BUS(qbus->parent);
-@@ -1472,10 +1615,50 @@ static void aspeed_i2c_bus_slave_send_async(I2CSlave *slave, uint8_t data)
+@@ -1576,10 +1719,50 @@ static void aspeed_i2c_bus_slave_send_async(I2CSlave *slave, uint8_t data)
          return aspeed_i2c_bus_new_slave_send_async(bus, data);
      }
  
@@ -400,7 +400,7 @@ index 27afcae..50bb70f 100644
  }
  
  static void aspeed_i2c_bus_slave_class_init(ObjectClass *klass,
-@@ -1488,6 +1671,8 @@ static void aspeed_i2c_bus_slave_class_init(ObjectClass *klass,
+@@ -1592,6 +1775,8 @@ static void aspeed_i2c_bus_slave_class_init(ObjectClass *klass,
  
      sc->event = aspeed_i2c_bus_slave_event;
      sc->send_async = aspeed_i2c_bus_slave_send_async;
@@ -409,7 +409,7 @@ index 27afcae..50bb70f 100644
  }
  
  static void aspeed_i2c_bus_reset_hold(Object *obj, ResetType type)
-@@ -1496,6 +1681,10 @@ static void aspeed_i2c_bus_reset_hold(Object *obj, ResetType type)
+@@ -1600,6 +1785,10 @@ static void aspeed_i2c_bus_reset_hold(Object *obj, ResetType type)
  
      memset(s->regs, 0, sizeof(s->regs));
      s->pending_intr_sts = 0;
@@ -418,8 +418,8 @@ index 27afcae..50bb70f 100644
 +    s->slave_start = false;
 +    s->slave_stop = false;
      i2c_end_transfer(s->bus);
- }
- 
+     /*
+      * I2CC_VERSION_CTRL resets to all-ones. FUNC_CFG_DMA_EN is therefore set,
 diff --git a/hw/i2c/core.c b/hw/i2c/core.c
 index 54f6bdc..2fa57c6 100644
 --- a/hw/i2c/core.c
@@ -497,10 +497,10 @@ index 54f6bdc..2fa57c6 100644
  }
  
 diff --git a/include/hw/i2c/aspeed_i2c.h b/include/hw/i2c/aspeed_i2c.h
-index 156998e..1f09906 100644
+index 480c641..0bcb496 100644
 --- a/include/hw/i2c/aspeed_i2c.h
 +++ b/include/hw/i2c/aspeed_i2c.h
-@@ -254,6 +254,19 @@ struct AspeedI2CBus {
+@@ -258,6 +258,19 @@ struct AspeedI2CBus {
  
      uint32_t regs[ASPEED_I2C_NEW_NUM_REG];
      uint32_t pending_intr_sts;
@@ -520,7 +520,7 @@ index 156998e..1f09906 100644
      uint8_t pool[ASPEED_I2C_BUS_POOL_SIZE];
      uint64_t dma_dram_offset;
  };
-@@ -386,6 +399,12 @@ static inline bool aspeed_i2c_bus_is_master(AspeedI2CBus *bus)
+@@ -391,6 +404,12 @@ static inline bool aspeed_i2c_bus_is_master(AspeedI2CBus *bus)
                                     MASTER_EN);
  }
  

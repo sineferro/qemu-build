@@ -27,10 +27,10 @@ DMA on ast2500-evb.
  6 files changed, 97 insertions(+), 9 deletions(-)
 
 diff --git a/docs/system/arm/aspeed.rst b/docs/system/arm/aspeed.rst
-index 7524873..d076e5c 100644
+index 423f1a4..a4ae9f4 100644
 --- a/docs/system/arm/aspeed.rst
 +++ b/docs/system/arm/aspeed.rst
-@@ -50,7 +50,7 @@ Supported devices
+@@ -52,7 +52,7 @@ Supported devices
   * Static Memory Controller (SMC or FMC) - Only SPI Flash support
   * SPI Memory Controller
   * USB 2.0 Controller
@@ -39,7 +39,7 @@ index 7524873..d076e5c 100644
   * SD/MMC storage controllers
   * SDRAM controller (dummy interface for basic settings and training)
   * Watchdog Controller
-@@ -87,11 +87,11 @@ USB virtual hub
+@@ -89,11 +89,11 @@ USB virtual hub
  
  The virtual hub (``aspeed.vhub``) is the device side of the SoC's first USB
  port. The guest's ``aspeed-vhub`` driver presents a hub on it, with one
@@ -57,10 +57,10 @@ index 7524873..d076e5c 100644
  .. code-block:: bash
  
 diff --git a/hw/arm/aspeed_ast2400.c b/hw/arm/aspeed_ast2400.c
-index 79a653f..b3947cf 100644
+index fa2782d..9213ae4 100644
 --- a/hw/arm/aspeed_ast2400.c
 +++ b/hw/arm/aspeed_ast2400.c
-@@ -68,6 +68,7 @@ static const hwaddr aspeed_soc_ast2500_memmap[] = {
+@@ -66,6 +66,7 @@ static const hwaddr aspeed_soc_ast2500_memmap[] = {
      [ASPEED_DEV_SPI2]   = 0x1E631000,
      [ASPEED_DEV_EHCI1]  = 0x1E6A1000,
      [ASPEED_DEV_EHCI2]  = 0x1E6A3000,
@@ -68,7 +68,7 @@ index 79a653f..b3947cf 100644
      [ASPEED_DEV_VIC]    = 0x1E6C0000,
      [ASPEED_DEV_SDMC]   = 0x1E6E0000,
      [ASPEED_DEV_SCU]    = 0x1E6E2000,
-@@ -199,6 +200,13 @@ static void aspeed_ast2400_soc_init(Object *obj)
+@@ -203,6 +204,13 @@ static void aspeed_ast2400_soc_init(Object *obj)
                                  TYPE_PLATFORM_EHCI);
      }
  
@@ -82,7 +82,7 @@ index 79a653f..b3947cf 100644
      snprintf(typename, sizeof(typename), "aspeed.sdmc-%s", socname);
      object_initialize_child(obj, "sdmc", &s->sdmc, typename);
      object_property_add_alias(obj, "ram-size", OBJECT(&s->sdmc),
-@@ -250,6 +258,7 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
+@@ -251,6 +259,7 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
      Aspeed2400SoCState *a = ASPEED2400_SOC(dev);
      AspeedSoCState *s = ASPEED_SOC(dev);
      AspeedSoCClass *sc = ASPEED_SOC_GET_CLASS(s);
@@ -90,7 +90,7 @@ index 79a653f..b3947cf 100644
      g_autofree char *sram_name = NULL;
      int uart;
  
-@@ -397,6 +406,15 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
+@@ -390,6 +399,15 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
                          ASPEED_SMC_GET_CLASS(&s->spi[i])->flash_window_base);
      }
  
@@ -106,7 +106,7 @@ index 79a653f..b3947cf 100644
      /* EHCI */
      for (i = 0; i < sc->ehcis_num; i++) {
          if (!sysbus_realize(SYS_BUS_DEVICE(&s->ehci[i]), errp)) {
-@@ -404,9 +422,22 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
+@@ -397,9 +415,22 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
          }
          aspeed_mmio_map(s->memory, SYS_BUS_DEVICE(&s->ehci[i]), 0,
                          sc->memmap[ASPEED_DEV_EHCI1 + i]);
@@ -166,10 +166,10 @@ index f728684..e26c689 100644
          .name          = TYPE_ASPEED_VHUB_AST2600,
          .parent        = TYPE_ASPEED_VHUB,
 diff --git a/include/hw/arm/aspeed_soc.h b/include/hw/arm/aspeed_soc.h
-index 13143da..7afed40 100644
+index 0a27d3c..2cd666e 100644
 --- a/include/hw/arm/aspeed_soc.h
 +++ b/include/hw/arm/aspeed_soc.h
-@@ -131,6 +131,8 @@ struct Aspeed2400SoCState {
+@@ -123,6 +123,8 @@ struct Aspeed2400SoCState {
  
      ARMCPU cpu[ASPEED_CPUS_NUM];
      AspeedVICState vic;

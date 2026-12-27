@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 26 Dec 2026 18:37:54 -0500
+Subject: [PATCH] pc-bios: install the variable store of the x86_64 OVMF
+
+QEMU 11.2.0 drops the 32-bit builds of edk2, and edk2-i386-vars.fd with
+them.  That file is no 32-bit firmware, though: it is the empty variable
+store for the x86_64 builds too, which had none of their own.  Their
+descriptors still name it, so a program that picks its firmware by them,
+or by the file names of earlier releases, does not find it.
+
+Install it again.  The file is added to pc-bios/ by build.sh, unchanged
+from 11.1.4, as a patch in text cannot carry it.  The size of the store
+and the format of its headers are the same in the new edk2.
+
+The smoke test boots the x86_64 OVMF with it.
+---
+ pc-bios/meson.build | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/pc-bios/meson.build b/pc-bios/meson.build
+index 05cb2d4..202e59b 100644
+--- a/pc-bios/meson.build
++++ b/pc-bios/meson.build
+@@ -3,6 +3,7 @@ if unpack_edk2_blobs
+   fds = [
+     'edk2-aarch64-code.fd',
+     'edk2-aarch64-vars.fd',
++    'edk2-i386-vars.fd',
+     'edk2-riscv64-code.fd',
+     'edk2-riscv64-vars.fd',
+     'edk2-x86_64-code.fd',

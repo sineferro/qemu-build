@@ -17,16 +17,17 @@ Reviewed-by: John Levon <john.levon@nutanix.com>
 
 [ Posted to qemu-devel, not merged:
   https://lore.kernel.org/qemu-devel/20260911140710.2348139-8-hugo.komatsu@nutanix.com/
-  The code applies to 11.1.3 as it was posted. ]
+  On 11.2.0 the table of io_ops, which has another order and one more
+  entry, was merged by hand. ]
 ---
- hw/vfio-user/device.c     | 118 +++++++++++++++++++++++++++++++++++++-
- hw/vfio-user/protocol.h   |  19 ++++++
+ hw/vfio-user/device.c     | 113 ++++++++++++++++++++++++++++++++++++++
+ hw/vfio-user/protocol.h   |  19 +++++++
  hw/vfio-user/trace-events |   2 +
  hw/vfio/migration.c       |   6 +-
- 4 files changed, 140 insertions(+), 5 deletions(-)
+ 4 files changed, 138 insertions(+), 2 deletions(-)
 
 diff --git a/hw/vfio-user/device.c b/hw/vfio-user/device.c
-index 078fd8f..6b767e9 100644
+index 8c2833e..2b10aae 100644
 --- a/hw/vfio-user/device.c
 +++ b/hw/vfio-user/device.c
 @@ -11,6 +11,7 @@
@@ -37,7 +38,7 @@ index 078fd8f..6b767e9 100644
  
  #include "hw/vfio-user/device.h"
  #include "hw/vfio-user/trace.h"
-@@ -592,15 +593,126 @@ static int vfio_user_device_io_region_write(VFIODevice *vbasedev, uint8_t index,
+@@ -622,6 +623,114 @@ static int vfio_user_device_io_region_write(VFIODevice *vbasedev, uint8_t index,
      return ret;
  }
  
@@ -152,26 +153,20 @@ index 078fd8f..6b767e9 100644
  /*
   * Socket-based io_ops
   */
- VFIODeviceIOOps vfio_user_device_io_ops_sock = {
-     .device_feature = vfio_user_device_io_device_feature,
-     .get_region_info = vfio_user_device_io_get_region_info,
--    .get_irq_info = vfio_user_device_io_get_irq_info,
--    .set_irqs = vfio_user_device_io_set_irqs,
+@@ -715,4 +824,8 @@ VFIODeviceIOOps vfio_user_device_io_ops_sock = {
+     .set_irqs = vfio_user_device_io_set_irqs,
      .region_read = vfio_user_device_io_region_read,
      .region_write = vfio_user_device_io_region_write,
--
-+    .get_irq_info = vfio_user_device_io_get_irq_info,
-+    .set_irqs = vfio_user_device_io_set_irqs,
 +    .device_reset = vfio_user_device_io_device_reset,
 +    .get_precopy_info = vfio_user_device_io_get_precopy_info,
 +    .mig_data_read = vfio_user_device_io_mig_data_read,
 +    .mig_data_write_from_file = vfio_user_device_io_mig_data_write_from_file,
  };
 diff --git a/hw/vfio-user/protocol.h b/hw/vfio-user/protocol.h
-index c478d13..ed32d73 100644
+index b5d258c..632c6b3 100644
 --- a/hw/vfio-user/protocol.h
 +++ b/hw/vfio-user/protocol.h
-@@ -41,6 +41,9 @@ enum vfio_user_command {
+@@ -43,6 +43,9 @@ enum vfio_user_command {
      VFIO_USER_DIRTY_PAGES               = 14,
      VFIO_USER_REGION_WRITE_MULTI        = 15,
      VFIO_USER_DEVICE_FEATURE            = 16,
@@ -181,7 +176,7 @@ index c478d13..ed32d73 100644
      VFIO_USER_MAX,
  };
  
-@@ -251,4 +254,20 @@ typedef struct {
+@@ -278,4 +281,20 @@ typedef struct {
      char data[];
  } VFIOUserDeviceFeature;
  
@@ -216,10 +211,10 @@ index 3534199..51abd4d 100644
  # proxy.c
  vfio_user_recv_hdr(const char *name, uint16_t id, uint16_t cmd, uint32_t size, uint32_t flags) " (%s) id 0x%x cmd 0x%x size 0x%x flags 0x%x"
 diff --git a/hw/vfio/migration.c b/hw/vfio/migration.c
-index 257f925..adf451b 100644
+index 70ab912..2351581 100644
 --- a/hw/vfio/migration.c
 +++ b/hw/vfio/migration.c
-@@ -313,8 +313,10 @@ static void vfio_migration_cleanup(VFIODevice *vbasedev)
+@@ -332,8 +332,10 @@ static void vfio_migration_cleanup(VFIODevice *vbasedev)
  {
      VFIOMigration *migration = vbasedev->migration;
  
