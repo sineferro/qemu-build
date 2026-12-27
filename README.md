@@ -61,6 +61,7 @@ message says what it changes and why. A number that is missing is that of a patc
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 | `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
 | `slirp/0004` | libslirp: a guest forwarding rule (`guestfwd=tcp:...`) may name an address outside of the user network. The guest then reaches the rule there and nothing else at that address, as with a cloud's metadata address. See "Closing an address to the guest" |
+| `slirp/0005` | libslirp: a guest's connection that is led to a unix socket whose listener hangs, with its queue full, stopped QEMU until the listener took it; the connection is now closed |
 
 ### Migrating vfio-user devices
 
@@ -366,7 +367,7 @@ To close it, name a port that nobody uses:
 
 To put a service there, name its port and the unix socket that the service listens on. Each connection of the guest gets
 its own connection to the socket, also when several are open at once. The socket need not be there when QEMU starts: while
-nobody listens, the guest's connection is closed as soon as it is made.
+nobody listens, or the service hangs with its queue full, the guest's connection is closed as soon as it is made.
 
 ```
 -netdev 'user,id=net0,guestfwd=tcp:169.254.169.254:80-connect:/run/metadata.sock'

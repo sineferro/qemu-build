@@ -16,14 +16,15 @@ connection is there, so where nobody listens at the path the guest is
 connected and the connection is closed at once.
 
 The new qtest is the guest, over a hub and a pair of datagram sockets.  Two
-connections that are open at once each get their own stream, and one to a
-path where nobody listens is closed.
+connections that are open at once each get their own stream.  One to a path
+where nobody listens is closed, and so is one to a listener whose queue is
+full, which without libslirp's patch for that stops QEMU.
 ---
  net/slirp.c                         |  14 ++
  qemu-options.hx                     |   9 +-
- tests/qtest/guestfwd-connect-test.c | 231 ++++++++++++++++++++++++++++
+ tests/qtest/guestfwd-connect-test.c | 266 ++++++++++++++++++++++++++++
  tests/qtest/meson.build             |   3 +
- 4 files changed, 253 insertions(+), 4 deletions(-)
+ 4 files changed, 288 insertions(+), 4 deletions(-)
  create mode 100644 tests/qtest/guestfwd-connect-test.c
 
 diff --git a/net/slirp.c b/net/slirp.c
@@ -74,10 +75,10 @@ index 39f74db..b369ba6 100644
          throughout QEMU's lifetime, like in the following example:
 diff --git a/tests/qtest/guestfwd-connect-test.c b/tests/qtest/guestfwd-connect-test.c
 new file mode 100644
-index 0000000..bbd104f
+index 0000000..c9e764b
 --- /dev/null
 +++ b/tests/qtest/guestfwd-connect-test.c
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,266 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +
 +/*
@@ -89,6 +90,7 @@ index 0000000..bbd104f
 + */
 +
 +#include "qemu/osdep.h"
++#include <fcntl.h>
 +#include <poll.h>
 +#include <sys/un.h>
 +#include "qemu/bswap.h"
@@ -97,6 +99,7 @@ index 0000000..bbd104f
 +#define SERVER 0xa9fea9fe /* 169.254.169.254, outside of the network */
 +#define SERVED 80
 +#define UNSERVED 81
++#define FULL 82
 +#define GUEST 0x0a00020f
 +
 +#define TH_FIN 0x01
@@ -118,6 +121,26 @@ index 0000000..bbd104f
 +    g_assert_cmpint(fd, >=, 0);
 +    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s/%s", dir, name);
 +    g_assert_cmpint(bind(fd, (struct sockaddr *)&sa, sizeof(sa)), ==, 0);
++    return fd;
++}
++
++/* A listener that takes nobody, with as many waiting as fit */
++static int full(const char *name, int waits[8])
++{
++    struct sockaddr_un sa = { .sun_family = AF_UNIX };
++    int fd = bound(name, SOCK_STREAM), n = 0;
++
++    g_assert_cmpint(listen(fd, 1), ==, 0);
++    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s/%s", dir, name);
++    do {
++        g_assert_cmpint(n, <, 8);
++        waits[n] = socket(AF_UNIX, SOCK_STREAM, 0);
++        g_assert_cmpint(fcntl(waits[n], F_SETFL, O_NONBLOCK), ==, 0);
++    } while (connect(waits[n++], (struct sockaddr *)&sa, sizeof(sa)) == 0);
++    g_assert_cmpint(errno, ==, EAGAIN);
++    while (n < 8) {
++        waits[n++] = -1;
++    }
 +    return fd;
 +}
 +
@@ -240,8 +263,9 @@ index 0000000..bbd104f
 +
 +static void connects(void)
 +{
-+    int served = bound("served", SOCK_STREAM), peer[2];
-+    g_autofree char *none = NULL;
++    int served = bound("served", SOCK_STREAM), peer[2], waits[8];
++    int busy = full("busy", waits);
++    g_autofree char *none = NULL, *late = NULL;
 +    QTestState *qts;
 +
 +    g_assert_cmpint(listen(served, 2), ==, 0);
@@ -250,12 +274,13 @@ index 0000000..bbd104f
 +        "-M none -nodefaults "
 +        "-netdev user,id=u,ipv6=off"
 +        ",guestfwd=tcp:169.254.169.254:%d-connect:%s/served"
-+        ",guestfwd=tcp:169.254.169.254:%d-connect:%s/nobody "
++        ",guestfwd=tcp:169.254.169.254:%d-connect:%s/nobody"
++        ",guestfwd=tcp:169.254.169.254:%d-connect:%s/busy "
 +        "-netdev dgram,id=d,local.type=unix,local.path=%s/qemu"
 +        ",remote.type=unix,remote.path=%s/guest "
 +        "-netdev hubport,id=h0,hubid=0,netdev=u "
 +        "-netdev hubport,id=h1,hubid=0,netdev=d",
-+        SERVED, dir, UNSERVED, dir, dir, dir);
++        SERVED, dir, UNSERVED, dir, FULL, dir, dir, dir);
 +    guest_arps();
 +
 +    /* Both are open at once, and each has a stream of its own */
@@ -279,21 +304,32 @@ index 0000000..bbd104f
 +        g_assert_cmpstr(told, ==, tell);
 +    }
 +
-+    /* Where nobody listens the connection is closed, and QEMU goes on */
++    /*
++     * Where nobody listens, or nobody takes the connection, it is closed and
++     * QEMU goes on
++     */
 +    guest_connects(0, UNSERVED);
 +    none = guest_gets(0, TH_FIN);
++    guest_connects(1, FULL);
++    late = guest_gets(1, TH_FIN);
 +    qtest_qmp_assert_success(qts, "{'execute': 'query-status'}");
 +
 +    qtest_quit(qts);
 +    close(peer[0]);
 +    close(peer[1]);
 +    close(served);
++    close(busy);
++    for (int i = 0; i < 8; i++) {
++        if (waits[i] >= 0) {
++            close(waits[i]);
++        }
++    }
 +    close(wire);
 +}
 +
 +int main(int argc, char **argv)
 +{
-+    static const char *const files[] = { "served", "guest", "qemu" };
++    static const char *const files[] = { "served", "busy", "guest", "qemu" };
 +    int ret;
 +
 +    g_test_init(&argc, &argv, NULL);

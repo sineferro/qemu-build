@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sun, 27 Dec 2026 11:05:10 -0500
+Subject: [PATCH] open_unix: do not wait for the listener
+
+connect() to a unix socket waits while the queue of the listener is full.
+open_unix() calls it on the thread that runs the virtual machine, so a
+service that hangs, with a few connections of the guest waiting, stops
+the machine as well.
+
+Make the socket non-blocking before the call rather than after it.  A
+unix socket is connected at once or not at all: with a full queue
+connect() fails with EAGAIN, and the guest's connection is closed as it
+is where nobody listens.
+---
+ src/misc.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/misc.c b/src/misc.c
+index 0cf1b6a..5f94a16 100644
+--- a/src/misc.c
++++ b/src/misc.c
+@@ -280,6 +280,8 @@ int open_unix(struct socket *so, const char *unixpath)
+         return 0;
+     }
+ 
++    /* A listener whose queue is full must not stop the caller */
++    slirp_set_nonblock(s);
+     if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+         g_critical("open_unix(): %s", g_strerror(errno));
+         closesocket(s);
+@@ -287,7 +289,6 @@ int open_unix(struct socket *so, const char *unixpath)
+     }
+ 
+     so->s = s;
+-    slirp_set_nonblock(so->s);
+     slirp_register_poll_socket(so);
+ 
+     return 1;
