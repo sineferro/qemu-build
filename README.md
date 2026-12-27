@@ -288,6 +288,7 @@ dropping the feature.
 | `--enable-tools` | `qemu-img` for flash and disk overlays, plus `qemu-nbd` and `qemu-storage-daemon` |
 | `--enable-trace-backends=log` | Tracepoints via `-trace` / `-d trace:...`. This is the default, made explicit because tracepoint patches depend on it |
 | `--enable-usb-redir` | `usb-redir`, the usbredir USB device, and the USB export patches that build on libusbredirparser. Configure fails if the library is missing, and `configure` checks the summary says `usb_redir: enabled` |
+| `--enable-vvfat` | A directory as a small FAT disk (`file.driver=vvfat`), such as the seed that cloud-init reads from a disk labelled `CIDATA`, with no tool to make an image |
 | `--disable-docs --disable-rust --disable-werror` | No sphinx, no pinned Rust toolchain, and a host gcc may be newer than the release |
 
 These need no flag, because they are built in on Linux: the `vfio-user-pci` client,
