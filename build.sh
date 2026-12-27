@@ -166,6 +166,7 @@ configure_flags() {
 		--enable-tools \
 		--enable-trace-backends=log \
 		--enable-usb-redir \
+		--enable-vvfat \
 		--disable-docs \
 		--disable-rust \
 		--disable-werror
@@ -416,9 +417,10 @@ do_configure() {
 	rm -rf "$BLD"
 	mkdir -p "$BLD"
 	configure_flags >"$BLD/configure-flags"
+	# libslirp asks git for its version, and would take this repository's changes for its own.
 	# --static would make the C library static too, so pkg-config is asked for static flags instead.
 	# shellcheck disable=SC2046
-	(cd "$BLD" && env -u PKG_CONFIG_PATH PKG_CONFIG_LIBDIR="$DP/lib/pkgconfig" PKG_CONFIG="pkg-config --static" \
+	(cd "$BLD" && GIT_CEILING_DIRECTORIES=$(dirname "$TREE") env -u PKG_CONFIG_PATH PKG_CONFIG_LIBDIR="$DP/lib/pkgconfig" PKG_CONFIG="pkg-config --static" \
 		"$TREE/configure" $(cat configure-flags)) >"$LOGS/configure-$TAG.log" 2>&1 ||
 		die "configure failed, see logs/configure-$TAG.log"
 	# The venv sees system site-packages, so a host meson could win over the wheel.
@@ -658,6 +660,15 @@ no_shared_slirp() {
 	done
 }
 
+# qemu-img reads the disk that vvfat makes of a directory, as a guest would.
+vvfat_shows_a_directory() {
+	mkdir -p "$ST/seed"
+	echo 'instance-id: smoke' >"$ST/seed/meta-data"
+	"$OUT/bin/qemu-img" convert -O raw \
+		"json:{\"driver\":\"vvfat\",\"dir\":\"$ST/seed\",\"label\":\"CIDATA\"}" "$ST/seed.raw" &&
+		grep -aq 'CIDATA' "$ST/seed.raw" && grep -aq 'instance-id: smoke' "$ST/seed.raw"
+}
+
 version_is() { "$1" --version | head -n 1 | grep -q "version $QEMU_VERSION"; }
 
 arm_runs() {
@@ -731,6 +742,7 @@ do_smoke() {
 		for b in qemu-system-x86_64 qemu-system-aarch64 qemu-system-arm qemu-img; do
 			check "$b reports $QEMU_VERSION" version_is "$OUT/bin/$b"
 		done
+		check "vvfat shows a directory as a disk" vvfat_shows_a_directory
 		"$OUT/bin/qemu-system-x86_64" -device help >"$ST/x86-dev" 2>&1
 		"$OUT/bin/qemu-system-x86_64" -M help >"$ST/x86-mach" 2>&1
 		"$OUT/bin/qemu-system-aarch64" -device help >"$ST/a64-dev" 2>&1
@@ -791,8 +803,10 @@ do_smoke() {
 		check "qtest x86_64 xio3130-test" qtest x86_64 x86_64 xio3130-test
 		check "qtest aarch64 smbios-ep-test" qtest aarch64 aarch64 smbios-ep-test
 		check "qtest aarch64 smbios-ipmi-test" qtest aarch64 aarch64 smbios-ipmi-test
+		check "qtest x86_64 guestfwd-connect-test" qtest x86_64 x86_64 guestfwd-connect-test
 		check "libslirp restrictedudptest" slirp_test restrictedudptest
 		check "libslirp hostfwdeoftest" slirp_test hostfwdeoftest
+		check "libslirp guestfwdoutsidetest" slirp_test guestfwdoutsidetest
 	} | tee "$OUT/SMOKE"
 	rm -rf "$ST" "$QT"
 	! grep -q '^FAIL' "$OUT/SMOKE" || die "smoke test failed, see logs/smoke-$TAG.log"
