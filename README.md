@@ -56,6 +56,7 @@ message says what it changes and why. A number that is missing is that of a patc
 | `0055` | The variable store of the x86_64 OVMF, `edk2-i386-vars.fd`, which 11.2.0 dropped with the 32-bit firmware though its own firmware descriptors still name it. The file itself is in `firmware/` |
 | `0056` | The CPR modes of migration (`cpr-reboot`, `cpr-transfer`, `cpr-exec`) stay blocked for `vfio-user-pci` devices, as in 11.2.0, though `0050` lets the normal mode through |
 | `0057` | `pcie-root-port` takes `x-speed` and `x-width`, the names before 11.2.0, as well as `speed` and `width` |
+| `0058` | A guest forwarding rule can lead to a unix socket, with a connection of its own for each connection of the guest: `guestfwd=tcp:ADDRESS:PORT-connect:PATH`. QEMU starts nothing for it, so it works under `-sandbox on,spawn=deny`, where `cmd:` does not |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 | `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
@@ -363,12 +364,16 @@ To close it, name a port that nobody uses:
 -netdev 'user,id=net0,guestfwd=tcp:169.254.169.254:9-cmd:false'
 ```
 
-To put a service there, name its port. `cmd:` starts the command for each connection, with the
-connection as its stdin, stdout and stderr, so connections one after the other and at once all work:
+To put a service there, name its port and the unix socket that the service listens on. Each connection of the guest gets
+its own connection to the socket, also when several are open at once. The socket need not be there when QEMU starts: while
+nobody listens, the guest's connection is closed as soon as it is made.
 
 ```
--netdev 'user,id=net0,guestfwd=tcp:169.254.169.254:80-cmd:socat - UNIX-CONNECT:/run/metadata.sock'
+-netdev 'user,id=net0,guestfwd=tcp:169.254.169.254:80-connect:/run/metadata.sock'
 ```
+
+`cmd:` in place of `connect:` starts a command for each connection, with the connection as its stdin, stdout and stderr. It
+fails under `-sandbox on,spawn=deny`.
 
 - TCP to any other port of the address is reset, and UDP and ICMP echo are answered with an ICMP port
   unreachable, so a guest that asks at boot goes on at once. Nothing leaves the host, with or without
@@ -460,6 +465,7 @@ details go to `logs/smoke-<tag>.log`. It checks:
   added by the I2C target patch), `aspeed-i2c-extern-controller-test` (arm, added by the I2C
   controller patch), `aspeed-flash-drive-test` (arm, added by the flash drive unit patch) and
   `aspeed-secondary-start-test` (arm, added by the AST2600 start, `SEV` and TLB flush patches);
+- `guestfwd-connect-test` (x86_64, added by the patch for `connect:`);
 - libslirp's `restrictedudptest`, `hostfwdeoftest` and `guestfwdoutsidetest`, added by the libslirp
   patches `slirp/0001`, `slirp/0002` and `slirp/0004`; `slirp/0003` adds two cases to the second. They
   drive libslirp through its API, with no QEMU.
