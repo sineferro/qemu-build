@@ -546,7 +546,7 @@ index e761afb..b4124de 100644
  }
  
 diff --git a/hw/usb/trace-events b/hw/usb/trace-events
-index 1043efd..fa4bf75 100644
+index 26ecace..7f8c8df 100644
 --- a/hw/usb/trace-events
 +++ b/hw/usb/trace-events
 @@ -417,6 +417,11 @@ usb_export_xfer_done(uint8_t addr, uint8_t ep, int status, int len) "addr %u ep

@@ -25,19 +25,21 @@ Reviewed-by: John Levon <john.levon@nutanix.com>
 
 [ Posted to qemu-devel, not merged:
   https://lore.kernel.org/qemu-devel/20260911140710.2348139-9-hugo.komatsu@nutanix.com/
-  The code applies to 11.1.3 as it was posted. ]
+  On 11.2.0 the declarations in hw/vfio/pci.h were placed by hand.
+  11.2.0 blocks every mode of migration for vfio-user devices; that
+  blocker is taken out here. ]
 ---
  hw/vfio-user/device.c | 11 +++++++++++
- hw/vfio-user/pci.c    | 13 ++++++++++---
+ hw/vfio-user/pci.c    | 21 ++++++++++-----------
  hw/vfio/pci.c         | 27 +++++++++++++++++----------
  hw/vfio/pci.h         |  3 +++
- 4 files changed, 41 insertions(+), 13 deletions(-)
+ 4 files changed, 41 insertions(+), 21 deletions(-)
 
 diff --git a/hw/vfio-user/device.c b/hw/vfio-user/device.c
-index 6b767e9..a0c23e1 100644
+index 2b10aae..9a4ad4f 100644
 --- a/hw/vfio-user/device.c
 +++ b/hw/vfio-user/device.c
-@@ -197,6 +197,17 @@ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
+@@ -199,6 +199,17 @@ vfio_user_device_io_device_feature(VFIODevice *vbasedev,
  
      memcpy(feature, &msgp->argsz, feature->argsz);
  
@@ -56,10 +58,14 @@ index 6b767e9..a0c23e1 100644
  
      return 0;
 diff --git a/hw/vfio-user/pci.c b/hw/vfio-user/pci.c
-index feb34de..92fe2af 100644
+index f6a0567..d85fcac 100644
 --- a/hw/vfio-user/pci.c
 +++ b/hw/vfio-user/pci.c
-@@ -13,6 +13,7 @@
+@@ -11,10 +11,10 @@
+ #include "qapi/qapi-type-infos-sockets.h"
+ #include "qapi-visit-sockets.h"
+ #include "qemu/error-report.h"
+-#include "migration/blocker.h"
  
  #include "hw/core/qdev-properties.h"
  #include "hw/vfio/pci.h"
@@ -67,7 +73,7 @@ index feb34de..92fe2af 100644
  #include "hw/vfio-user/device.h"
  #include "hw/vfio-user/proxy.h"
  
-@@ -233,9 +234,8 @@ static VFIODeviceOps vfio_user_pci_ops = {
+@@ -235,9 +235,8 @@ static VFIODeviceOps vfio_user_pci_ops = {
      .vfio_compute_needs_reset = vfio_user_compute_needs_reset,
      .vfio_eoi = vfio_pci_intx_eoi,
      .vfio_get_object = vfio_user_pci_get_object,
@@ -79,7 +85,20 @@ index feb34de..92fe2af 100644
  };
  
  static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
-@@ -337,6 +337,11 @@ static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
+@@ -280,12 +279,6 @@ static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
+     }
+     vbasedev->proxy = proxy;
+ 
+-    error_setg(&vbasedev->migration_blocker,
+-               "%s: migration is not supported", vbasedev->name);
+-    if (migrate_add_blocker(&vbasedev->migration_blocker, errp) < 0) {
+-        goto error;
+-    }
+-
+     vfio_user_set_handler(vbasedev, vfio_user_pci_process_req, vdev);
+ 
+     if (udev->send_queued) {
+@@ -351,6 +344,11 @@ static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
          goto out_teardown;
      }
  
@@ -91,7 +110,15 @@ index feb34de..92fe2af 100644
      vfio_pci_register_err_notifier(vdev);
      vfio_pci_register_req_notifier(vdev);
  
-@@ -420,6 +425,8 @@ static const Property vfio_user_pci_properties[] = {
+@@ -360,7 +358,6 @@ out_teardown:
+     vfio_pci_teardown_msi(vdev);
+     vfio_pci_bars_exit(vdev);
+ error:
+-    migrate_del_blocker(&vbasedev->migration_blocker);
+     error_prepend(errp, VFIO_MSG_PREFIX, vdev->vbasedev.name);
+     vfio_pci_put_device(vdev);
+ }
+@@ -435,6 +432,8 @@ static const Property vfio_user_pci_properties[] = {
      DEFINE_PROP_BOOL("x-send-queued", VFIOUserPCIDevice, send_queued, false),
      DEFINE_PROP_UINT32("x-msg-timeout", VFIOUserPCIDevice, wait_time, 5000),
      DEFINE_PROP_BOOL("x-no-posted-writes", VFIOUserPCIDevice, no_post, false),
@@ -101,10 +128,10 @@ index feb34de..92fe2af 100644
  
  static void vfio_user_pci_set_socket(Object *obj, Visitor *v, const char *name,
 diff --git a/hw/vfio/pci.c b/hw/vfio/pci.c
-index 73b4a93..838bdeb 100644
+index da600e8..887eebd 100644
 --- a/hw/vfio/pci.c
 +++ b/hw/vfio/pci.c
-@@ -2996,7 +2996,7 @@ static const VMStateDescription vmstate_vfio_pci_config = {
+@@ -3001,7 +3001,7 @@ static const VMStateDescription vmstate_vfio_pci_config = {
      }
  };
  
@@ -113,7 +140,7 @@ index 73b4a93..838bdeb 100644
  {
      VFIOPCIDevice *vdev = container_of(vbasedev, VFIOPCIDevice, vbasedev);
  
-@@ -3004,7 +3004,7 @@ static int vfio_pci_save_config(VFIODevice *vbasedev, QEMUFile *f, Error **errp)
+@@ -3009,7 +3009,7 @@ static int vfio_pci_save_config(VFIODevice *vbasedev, QEMUFile *f, Error **errp)
                                errp);
  }
  
@@ -122,7 +149,7 @@ index 73b4a93..838bdeb 100644
  {
      VFIOPCIDevice *vdev = container_of(vbasedev, VFIOPCIDevice, vbasedev);
      PCIDevice *pdev = PCI_DEVICE(vdev);
-@@ -3570,6 +3570,20 @@ bool vfio_pci_interrupt_setup(VFIOPCIDevice *vdev, Error **errp)
+@@ -3575,6 +3575,20 @@ bool vfio_pci_interrupt_setup(VFIOPCIDevice *vdev, Error **errp)
      return true;
  }
  
@@ -143,7 +170,7 @@ index 73b4a93..838bdeb 100644
  static void vfio_pci_realize(PCIDevice *pdev, Error **errp)
  {
      ERRP_GUARD();
-@@ -3745,14 +3759,7 @@ static void vfio_exitfn(PCIDevice *pdev)
+@@ -3752,14 +3766,7 @@ static void vfio_exitfn(PCIDevice *pdev)
      vfio_display_exit(vdev);
      vfio_unregister_req_notifier(vdev);
      vfio_unregister_err_notifier(vdev);
@@ -160,23 +187,20 @@ index 73b4a93..838bdeb 100644
      vfio_pci_disable_rp_atomics(vdev);
      vfio_pci_bars_exit(vdev);
 diff --git a/hw/vfio/pci.h b/hw/vfio/pci.h
-index c9ab949..9298e0e 100644
+index 7ff52e9..fb1013d 100644
 --- a/hw/vfio/pci.h
 +++ b/hw/vfio/pci.h
-@@ -221,6 +221,8 @@ bool vfio_pci_intx_enable(VFIOPCIDevice *vdev, Error **errp);
- void vfio_pci_intx_set_handler(VFIOPCIDevice *vdev, bool enable);
+@@ -222,10 +222,13 @@ void vfio_pci_intx_set_handler(VFIOPCIDevice *vdev, bool enable);
  void vfio_pci_msix_set_notifiers(VFIOPCIDevice *vdev);
  void vfio_pci_msi_set_handler(VFIOPCIDevice *vdev, int nr, bool enable);
-+int vfio_pci_save_config(VFIODevice *vbasedev, QEMUFile *f, Error **errp);
-+int vfio_pci_load_config(VFIODevice *vbasedev, QEMUFile *f);
- 
- uint32_t vfio_pci_read_config(PCIDevice *pdev, uint32_t addr, int len);
- void vfio_pci_write_config(PCIDevice *pdev,
-@@ -284,6 +286,7 @@ bool vfio_pci_add_capabilities(VFIOPCIDevice *vdev, Error **errp);
- void vfio_pci_config_register_vga(VFIOPCIDevice *vdev);
- bool vfio_pci_config_setup(VFIOPCIDevice *vdev, Error **errp);
  bool vfio_pci_interrupt_setup(VFIOPCIDevice *vdev, Error **errp);
 +void vfio_pci_interrupt_teardown(VFIOPCIDevice *vdev);
  void vfio_pci_intx_eoi(VFIODevice *vbasedev);
- void vfio_pci_put_device(VFIOPCIDevice *vdev);
- bool vfio_pci_populate_device(VFIOPCIDevice *vdev, Error **errp);
+ void vfio_pci_teardown_msi(VFIOPCIDevice *vdev);
+ 
+ /* Config space */
++int vfio_pci_save_config(VFIODevice *vbasedev, QEMUFile *f, Error **errp);
++int vfio_pci_load_config(VFIODevice *vbasedev, QEMUFile *f);
+ uint32_t vfio_pci_read_config(PCIDevice *pdev, uint32_t addr, int len);
+ void vfio_pci_write_config(PCIDevice *pdev,
+                            uint32_t addr, uint32_t val, int len);

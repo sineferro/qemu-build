@@ -345,14 +345,14 @@ index 0000000..2ec7835
 +    return g_test_run();
 +}
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index c28e38b..1bbf01b 100644
+index a100fd4..cfc73e9 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -256,6 +256,7 @@ qtests_arm = \
+@@ -276,6 +276,7 @@ qtests_arm = \
    (config_all_devices.has_key('CONFIG_ASPEED_SOC') ? qtests_aspeed : []) + \
    (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
     config_all_devices.has_key('CONFIG_USB_NETWORK') ? ['usb-net-test'] : []) + \
 +  (config_all_devices.has_key('CONFIG_ASPEED_UDC') ? ['aspeed-udc-test'] : []) + \
    (config_all_devices.has_key('CONFIG_NPCM7XX') ? qtests_npcm7xx : []) + \
+   (config_all_devices.has_key('CONFIG_ZYNQ') ? ['xilinx-zynq-sdhci-test'] : []) + \
    (config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['hexloader-test'] : []) + \
-   (config_all_devices.has_key('CONFIG_TPM_TIS_I2C') ? ['tpm-tis-i2c-test', 'tpm-tis-i2c-swtpm-test'] : []) + \

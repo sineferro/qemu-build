@@ -247,10 +247,10 @@ index 0000000..f09bc7a
 +    return g_test_run();
 +}
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index a50dc00..49c66f0 100644
+index bd40738..ec1b6d4 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -258,6 +258,8 @@ qtests_arm = \
+@@ -278,6 +278,8 @@ qtests_arm = \
    (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
     config_all_devices.has_key('CONFIG_USB_NETWORK') ? ['usb-net-test'] : []) + \
    (config_all_devices.has_key('CONFIG_ASPEED_UDC') ? ['aspeed-udc-test'] : []) + \

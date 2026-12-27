@@ -36,10 +36,10 @@ change.
  create mode 100644 tests/qtest/pcie-sriov-test.c
 
 diff --git a/MAINTAINERS b/MAINTAINERS
-index 9792140..ace8e6f 100644
+index 12b25e5..16968dc 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -2228,6 +2228,7 @@ F: qapi/pci.json
+@@ -2314,6 +2314,7 @@ F: qapi/pci.json
  F: docs/pci*
  F: docs/specs/*pci*
  F: docs/system/sriov.rst
@@ -48,10 +48,10 @@ index 9792140..ace8e6f 100644
  
  ARM PCI Hotplug
 diff --git a/hw/pci/pci.c b/hw/pci/pci.c
-index 6242204..95cf825 100644
+index 5707259..9a07eba 100644
 --- a/hw/pci/pci.c
 +++ b/hw/pci/pci.c
-@@ -3448,16 +3448,21 @@ void pci_set_power(PCIDevice *d, bool state)
+@@ -3471,16 +3471,21 @@ void pci_set_power(PCIDevice *d, bool state)
      }
  }
  
@@ -78,7 +78,7 @@ index 6242204..95cf825 100644
          pci_device_reset(d);
      }
 diff --git a/hw/pci/pcie_sriov.c b/hw/pci/pcie_sriov.c
-index 7111f2f..6ae70b4 100644
+index 9ba14d4..27db24d 100644
 --- a/hw/pci/pcie_sriov.c
 +++ b/hw/pci/pcie_sriov.c
 @@ -32,7 +32,7 @@ static void unparent_vfs(PCIDevice *dev, uint16_t total_vfs)
@@ -119,7 +119,7 @@ index 7111f2f..6ae70b4 100644
      } else {
          uint8_t *wmask = dev->wmask + dev->exp.sriov_cap;
          uint16_t num_vfs = pci_get_word(cfg + PCI_SRIOV_NUM_VF);
-@@ -444,13 +449,13 @@ void pcie_sriov_config_write(PCIDevice *dev, uint32_t address,
+@@ -445,13 +450,13 @@ void pcie_sriov_config_write(PCIDevice *dev, uint32_t address,
      trace_sriov_config_write(dev->name, PCI_SLOT(dev->devfn),
                               PCI_FUNC(dev->devfn), off, val, len);
  
@@ -136,10 +136,10 @@ index 7111f2f..6ae70b4 100644
  }
  
 diff --git a/include/hw/pci/pci.h b/include/hw/pci/pci.h
-index f2448e9..f424172 100644
+index 3593311..f1a741b 100644
 --- a/include/hw/pci/pci.h
 +++ b/include/hw/pci/pci.h
-@@ -1114,6 +1114,7 @@ static inline void pci_irq_deassert(PCIDevice *pci_dev)
+@@ -1128,6 +1128,7 @@ static inline void pci_irq_deassert(PCIDevice *pci_dev)
  
  MSIMessage pci_get_msi_message(PCIDevice *dev, int vector);
  void pci_set_enabled(PCIDevice *pci_dev, bool state);
@@ -148,10 +148,10 @@ index f2448e9..f424172 100644
  int pci_pm_init(PCIDevice *pci_dev, uint8_t offset, Error **errp);
  
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 0f1e651..36d39c9 100644
+index 14b9dd0..80c8710 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -55,6 +55,10 @@ qtests_i386 = \
+@@ -61,6 +61,10 @@ qtests_i386 = \
    qtests_filter + \
    (config_all_devices.has_key('CONFIG_ACPI_VMGENID') ? ['vmgenid-test'] : []) +             \
    (config_all_devices.has_key('CONFIG_PCIE_PLACEHOLDER') ? ['pcie-placeholder-test'] : []) +   \

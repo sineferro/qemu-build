@@ -138,13 +138,13 @@ index 0000000..66eee2d
 +    return g_test_run();
 +}
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 5c3e37f..1fc0d65 100644
+index 5e196f9..066ac91 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -227,6 +227,7 @@ qtests_npcm8xx = \
- qtests_aspeed = \
-   ['aspeed_gpio-test',
+@@ -241,6 +241,7 @@ qtests_aspeed = \
+   ['aspeed-acry-test',
     'aspeed-emmc-test',
+    'aspeed_gpio-test',
 +   'aspeed-ftgmac100-test',
     'aspeed-vhub-test',
     'aspeed_hace-test',

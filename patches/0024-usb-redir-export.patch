@@ -52,10 +52,10 @@ peer restart resetting the gadget and the pull-up dropping the device.
  create mode 100644 hw/usb/redirect-export.c
 
 diff --git a/hw/usb/meson.build b/hw/usb/meson.build
-index 823b109..7d17546 100644
+index 8e3baad..779ec4e 100644
 --- a/hw/usb/meson.build
 +++ b/hw/usb/meson.build
-@@ -80,6 +80,8 @@ if usbredir.found()
+@@ -81,6 +81,8 @@ if usbredir.found()
    usbredir_ss = ss.source_set()
    usbredir_ss.add(when: 'CONFIG_USB',
                    if_true: [usbredir, files('redirect.c', 'quirks.c')])
@@ -1596,7 +1596,7 @@ index 0000000..e761afb
 +
 +type_init(usb_redir_export_register_types)
 diff --git a/hw/usb/trace-events b/hw/usb/trace-events
-index 16074dd..1043efd 100644
+index 5cc8ca8..26ecace 100644
 --- a/hw/usb/trace-events
 +++ b/hw/usb/trace-events
 @@ -418,3 +418,12 @@ usb_export_reset(const char *path) "port %s"
@@ -1613,10 +1613,10 @@ index 16074dd..1043efd 100644
 +usb_redir_export_protocol_error(const char *port) "port %s"
 +usb_redir_export_parser_log(const char *port, int level) "port %s level %d"
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 933ce2a..a50dc00 100644
+index ac2b671..bd40738 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -259,7 +259,8 @@ qtests_arm = \
+@@ -279,7 +279,8 @@ qtests_arm = \
     config_all_devices.has_key('CONFIG_USB_NETWORK') ? ['usb-net-test'] : []) + \
    (config_all_devices.has_key('CONFIG_ASPEED_UDC') ? ['aspeed-udc-test'] : []) + \
    (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
@@ -1624,8 +1624,8 @@ index 933ce2a..a50dc00 100644
 +   config_all_devices.has_key('CONFIG_USB_EXPORT') and
 +   usbredir.found() ? ['usb-export-test'] : []) + \
    (config_all_devices.has_key('CONFIG_NPCM7XX') ? qtests_npcm7xx : []) + \
+   (config_all_devices.has_key('CONFIG_ZYNQ') ? ['xilinx-zynq-sdhci-test'] : []) + \
    (config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['hexloader-test'] : []) + \
-   (config_all_devices.has_key('CONFIG_TPM_TIS_I2C') ? ['tpm-tis-i2c-test', 'tpm-tis-i2c-swtpm-test'] : []) + \
 diff --git a/tests/qtest/usb-export-test.c b/tests/qtest/usb-export-test.c
 index b61dbfd..aaa894b 100644
 --- a/tests/qtest/usb-export-test.c

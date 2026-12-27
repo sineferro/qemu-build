@@ -335,18 +335,18 @@ index 568a6ff..bea70d0 100644
      uc->handle_control = usb_net_handle_control;
      uc->handle_data    = usb_net_handle_data;
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index c2ab768..ee52411 100644
+index a93eaa0..8d8f923 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -248,6 +248,8 @@ qtests_arm = \
-   (config_all_devices.has_key('CONFIG_PFLASH_CFI02') and
-    config_all_devices.has_key('CONFIG_MUSICPAL') ? ['pflash-cfi02-test'] : []) + \
+@@ -268,6 +268,8 @@ qtests_arm = \
+   (config_all_devices.has_key('CONFIG_STELLARIS') or
+    config_all_devices.has_key('CONFIG_MPS2') ? ['cmsdk-apb-watchdog-test'] : []) + \
    (config_all_devices.has_key('CONFIG_ASPEED_SOC') ? qtests_aspeed : []) + \
 +  (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
 +   config_all_devices.has_key('CONFIG_USB_NETWORK') ? ['usb-net-test'] : []) + \
    (config_all_devices.has_key('CONFIG_NPCM7XX') ? qtests_npcm7xx : []) + \
+   (config_all_devices.has_key('CONFIG_ZYNQ') ? ['xilinx-zynq-sdhci-test'] : []) + \
    (config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['hexloader-test'] : []) + \
-   (config_all_devices.has_key('CONFIG_TPM_TIS_I2C') ? ['tpm-tis-i2c-test', 'tpm-tis-i2c-swtpm-test'] : []) + \
 diff --git a/tests/qtest/usb-net-test.c b/tests/qtest/usb-net-test.c
 new file mode 100644
 index 0000000..13c9421

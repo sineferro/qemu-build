@@ -9,7 +9,7 @@ Open an issue before a large change. `README.md` describes how to add a patch an
 - A fix that upstream QEMU would take belongs there first, if it meets QEMU's contribution policy (see `README.md`).
   Backports keep the upstream author, trailers and commit hash.
 - Tests use generic QEMU machines and publicly released firmware only, such as OpenBMC images, fetched by hash. Firmware
-  images are not committed.
+  images are not committed, except the empty variable store in `firmware/`, which QEMU 11.2.0 lacks (see `README.md`).
 - `make all` and `make functional` pass before you open a pull request, on glibc 2.34, such as in the Rocky Linux 9
   container (see `README.md`, "Build").
 

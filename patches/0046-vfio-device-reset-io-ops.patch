@@ -17,7 +17,7 @@ Signed-off-by: Hugo Komatsu <hugo.komatsu@nutanix.com>
 
 [ Posted to qemu-devel, not merged:
   https://lore.kernel.org/qemu-devel/20260911140710.2348139-5-hugo.komatsu@nutanix.com/
-  The code applies to 11.1.3 as it was posted. ]
+  The code applies to 11.2.0 as it was posted. ]
 ---
  hw/vfio/ap.c                  |  4 ++--
  hw/vfio/ccw.c                 |  2 +-
@@ -28,7 +28,7 @@ Signed-off-by: Hugo Komatsu <hugo.komatsu@nutanix.com>
  6 files changed, 40 insertions(+), 9 deletions(-)
 
 diff --git a/hw/vfio/ap.c b/hw/vfio/ap.c
-index 2926e04..fb1d52d 100644
+index 45d67b8..c23fa05 100644
 --- a/hw/vfio/ap.c
 +++ b/hw/vfio/ap.c
 @@ -292,10 +292,10 @@ static void vfio_ap_reset(DeviceState *dev)
@@ -45,7 +45,7 @@ index 2926e04..fb1d52d 100644
  }
  
 diff --git a/hw/vfio/ccw.c b/hw/vfio/ccw.c
-index c3dc7c1..054121b 100644
+index 6d71e19..44c9797 100644
 --- a/hw/vfio/ccw.c
 +++ b/hw/vfio/ccw.c
 @@ -241,7 +241,7 @@ static void vfio_ccw_reset(DeviceState *dev)
@@ -58,7 +58,7 @@ index c3dc7c1..054121b 100644
  
  static void vfio_ccw_crw_read(VFIOCCWDevice *vcdev)
 diff --git a/hw/vfio/device.c b/hw/vfio/device.c
-index 1a7f808..fe2c9fa 100644
+index 339c724..720d187 100644
 --- a/hw/vfio/device.c
 +++ b/hw/vfio/device.c
 @@ -568,6 +568,14 @@ bool vfio_device_get_host_iommu_quirk_bypass_ro(VFIODevice *vbasedev,
@@ -103,9 +103,9 @@ index 1a7f808..fe2c9fa 100644
 +    .device_reset = vfio_device_io_device_reset,
      .device_feature = vfio_device_io_device_feature,
      .get_region_info = vfio_device_io_get_region_info,
-     .get_irq_info = vfio_device_io_get_irq_info,
+     .setup_sparse_mmaps = vfio_region_setup_sparse_mmaps,
 diff --git a/hw/vfio/migration.c b/hw/vfio/migration.c
-index 6db4c2a..25acb6d 100644
+index 47bed99..b44d12d 100644
 --- a/hw/vfio/migration.c
 +++ b/hw/vfio/migration.c
 @@ -142,7 +142,7 @@ int vfio_migration_set_state(VFIODevice *vbasedev,
@@ -131,10 +131,10 @@ index 6db4c2a..25acb6d 100644
  
      vfio_migration_set_device_state(vbasedev, VFIO_DEVICE_STATE_RUNNING);
 diff --git a/hw/vfio/pci.c b/hw/vfio/pci.c
-index 428ab2f..73b4a93 100644
+index cb7cc01..da600e8 100644
 --- a/hw/vfio/pci.c
 +++ b/hw/vfio/pci.c
-@@ -3785,7 +3785,7 @@ static void vfio_pci_reset(DeviceState *dev)
+@@ -3792,7 +3792,7 @@ static void vfio_pci_reset(DeviceState *dev)
  
      if (vdev->vbasedev.reset_works &&
          (vdev->has_flr || !vdev->has_pm_reset) &&
@@ -143,7 +143,7 @@ index 428ab2f..73b4a93 100644
          trace_vfio_pci_reset_flr(vdev->vbasedev.name);
          goto post_reset;
      }
-@@ -3797,7 +3797,7 @@ static void vfio_pci_reset(DeviceState *dev)
+@@ -3804,7 +3804,7 @@ static void vfio_pci_reset(DeviceState *dev)
  
      /* If nothing else works and the device supports PM reset, use it */
      if (vdev->vbasedev.reset_works && vdev->has_pm_reset &&
@@ -153,10 +153,10 @@ index 428ab2f..73b4a93 100644
          goto post_reset;
      }
 diff --git a/include/hw/vfio/vfio-device.h b/include/hw/vfio/vfio-device.h
-index 8472420..6dc596c 100644
+index 3136e15..a3a7c8a 100644
 --- a/include/hw/vfio/vfio-device.h
 +++ b/include/hw/vfio/vfio-device.h
-@@ -191,6 +191,17 @@ struct VFIODeviceIOOps {
+@@ -192,6 +192,17 @@ struct VFIODeviceIOOps {
       */
      uint64_t capabilities;
  
@@ -174,7 +174,7 @@ index 8472420..6dc596c 100644
      /**
       * @device_feature
       *
-@@ -287,6 +298,7 @@ bool vfio_device_get_host_iommu_quirk_bypass_ro(VFIODevice *vbasedev,
+@@ -303,6 +314,7 @@ bool vfio_device_get_host_iommu_quirk_bypass_ro(VFIODevice *vbasedev,
                                                  uint32_t type, void *caps,
                                                  uint32_t size);
  

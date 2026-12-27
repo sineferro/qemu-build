@@ -3,7 +3,7 @@
 # Build a pinned QEMU release with the patch queue in patches/series.
 #
 # Usage: ./build.sh <step>...   (see usage below; no argument prints it)
-# Environment: JOBS (default 8).
+# Environment: JOBS (default 8), PYTHON (default: the first python3 that QEMU takes).
 set -eu
 # shellcheck disable=SC3040
 (set -o pipefail) 2>/dev/null && set -o pipefail
@@ -15,6 +15,19 @@ cd "$ROOT"
 JOBS=${JOBS:-8}
 PATH=$ROOT/tools/bin:$PATH
 export PATH
+
+# QEMU needs Python 3.12, and the oldest system built on has an older python3 beside it. Exported for QEMU's configure.
+python_ok() { "$1" -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; }
+if [ -z "${PYTHON-}" ]; then
+	PYTHON=python3
+	for p in python3 python3.15 python3.14 python3.13 python3.12; do
+		if python_ok "$p"; then
+			PYTHON=$p
+			break
+		fi
+	done
+fi
+export PYTHON
 
 die() { echo "build.sh: $*" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
@@ -83,17 +96,24 @@ devices() {
 	return 0
 }
 
+# Files in firmware/ are added to QEMU's pc-bios/, which a patch in text cannot do.
+firmware() {
+	for f in firmware/*; do [ -f "$f" ] && basename "$f"; done
+	return 0
+}
+
 # dep <library> <field>: the manifest's <LIBRARY>_<FIELD> for one of STATIC_DEPS.
 dep() { eval "printf '%s' \"\${$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')_$2}\""; }
 dep_tarball() { printf '%s' "$ROOT/dl/$1-$(dep "$1" VERSION)/$(basename "$(dep "$1" URL)")"; }
 
-# Everything that changes the build beyond the QEMU version: the patches, the device sets,
+# Everything that changes the build beyond the QEMU version: the patches, the device sets, the firmware added,
 # libslirp and the static libraries, which are pinned apart from QEMU.
 input_hash() {
 	{
 		for p in $(series); do printf '%s %s\n' "$p" "$(sha "patches/$p")"; done
 		for p in $(series "$SLIRP_SERIES"); do printf 'slirp/%s %s\n' "$p" "$(sha "patches/slirp/$p")"; done
 		for d in $(devices); do printf 'devices/%s.mak %s\n' "$d" "$(sha "devices/$d.mak")"; done
+		for f in $(firmware); do printf 'firmware/%s %s\n' "$f" "$(sha "firmware/$f")"; done
 		printf 'libslirp %s\n' "$LIBSLIRP_SHA256"
 		for d in $STATIC_DEPS; do printf '%s %s\n' "$d" "$(dep "$d" SHA256)"; done
 	} | sha256sum | cut -c1-12
@@ -133,6 +153,8 @@ configure_flags() {
 	esac
 	printf '%s\n' \
 		--enable-tcg \
+		--enable-hmp \
+		--enable-tests \
 		--enable-slirp \
 		-Dforce_fallback_for=slirp \
 		-Dslirp:default_library=static \
@@ -215,6 +237,7 @@ do_fetch() {
 }
 
 do_tools() {
+	python_ok "$PYTHON" || die "QEMU $QEMU_VERSION needs Python 3.12 or newer; set PYTHON to one"
 	tools_ninja
 	tools_meson
 }
@@ -227,7 +250,7 @@ tools_ninja() {
 	rm -rf tools/src
 	mkdir -p tools/src tools/bin
 	tar -xzf "$NDL/ninja-$NINJA_VERSION.tar.gz" -C tools/src
-	(cd "tools/src/ninja-$NINJA_VERSION" && python3 -I configure.py --bootstrap) >"$LOGS/ninja-bootstrap.log" 2>&1 ||
+	(cd "tools/src/ninja-$NINJA_VERSION" && "$PYTHON" -I configure.py --bootstrap) >"$LOGS/ninja-bootstrap.log" 2>&1 ||
 		die "ninja bootstrap failed, see logs/ninja-bootstrap.log"
 	install -m 755 "tools/src/ninja-$NINJA_VERSION/ninja" tools/bin/ninja
 	[ "$(tools/bin/ninja --version)" = "$NINJA_VERSION" ] || die "bootstrapped ninja reports the wrong version"
@@ -244,7 +267,7 @@ tools_meson() {
 	mkdir -p tools/wheel
 	tar -xJf "$QDL/qemu-$QEMU_VERSION.tar.xz" -C tools/wheel --strip-components=1 "qemu-$QEMU_VERSION/$MESON_WHEEL"
 	check_sha "tools/wheel/$MESON_WHEEL" "$MESON_WHEEL_SHA256"
-	{ python3 -m venv tools/meson && tools/meson/bin/pip install --no-index --no-deps "tools/wheel/$MESON_WHEEL"; } \
+	{ "$PYTHON" -m venv tools/meson && tools/meson/bin/pip install --no-index --no-deps "tools/wheel/$MESON_WHEEL"; } \
 		>"$LOGS/meson-venv.log" 2>&1 || die "meson venv failed, see logs/meson-venv.log"
 	rm -rf tools/wheel
 	[ "$("$MESON" --version)" = "$want" ] || die "the meson venv reports the wrong version"
@@ -290,6 +313,10 @@ do_prepare() {
 	for d in $(devices); do
 		[ -d "$TREE/configs/devices/$d" ] || die "devices/$d.mak names a target QEMU does not have"
 		cp "devices/$d.mak" "$TREE/configs/devices/$d/qemu-build.mak"
+	done
+	for f in $(firmware); do
+		[ ! -e "$TREE/pc-bios/$f" ] || die "qemu-$QEMU_VERSION has its own $f; drop firmware/$f"
+		cp "firmware/$f" "$TREE/pc-bios/"
 	done
 	log=$LOGS/patch-$TAG.log
 	: >"$log"
@@ -467,10 +494,10 @@ write_record() {
 		;;
 	esac
 	echo "cc: $(cc --version | head -n 1)"
-	echo "python: $(python3 --version)"
+	echo "python: $("$PYTHON" --version)"
 	echo "configure: $TREE/configure $(tr '\n' ' ' <"$BLD/configure-flags")"
 	echo "build seconds: $(cat "$BLD/build-seconds") (-j$JOBS)"
-	echo "input hash: $(input_hash) (patches, device sets, libslirp and the static libraries)"
+	echo "input hash: $(input_hash) (patches, device sets, added firmware, libslirp and the static libraries)"
 	echo "device sets:"
 	for d in $(devices); do echo "  devices/$d.mak $(sha "devices/$d.mak")"; done
 	echo "patches:"
@@ -494,7 +521,7 @@ write_record() {
 	for f in "$OUT"/share/qemu/edk2-*; do echo "  $(basename "$f") $(sha "$f")"; done
 	for f in "$TREE"/pc-bios/edk2-*.bz2; do echo "  $(basename "$f") $(sha "$f")"; done
 	echo "edk2 network modules (scripts/edk2-modules.py):"
-	python3 -I scripts/edk2-modules.py "$OUT/share/qemu/edk2-x86_64-code.fd" \
+	"$PYTHON" -I scripts/edk2-modules.py "$OUT/share/qemu/edk2-x86_64-code.fd" \
 		"$OUT/share/qemu/edk2-x86_64-secure-code.fd" "$OUT/share/qemu/edk2-aarch64-code.fd" | sed 's/^/  /'
 	echo "disk: src $(du -sh "$SRC" | cut -f1), build $(du -sh "$BLD" | cut -f1), out $(du -sh "$OUT" | cut -f1)"
 }
@@ -935,7 +962,7 @@ usage() {
 		  functional package (optional, after smoke; see README.md)
 		  all = fetch tools prepare deps configure build install smoke
 		  ./build.sh pin|rebase|rebase-export <version>
-		environment: JOBS (default 8)
+		environment: JOBS (default 8), PYTHON (3.12 or newer)
 	EOF
 	exit 2
 }

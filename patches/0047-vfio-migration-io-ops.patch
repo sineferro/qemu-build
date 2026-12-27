@@ -21,7 +21,7 @@ Signed-off-by: Hugo Komatsu <hugo.komatsu@nutanix.com>
 
 [ Posted to qemu-devel, not merged:
   https://lore.kernel.org/qemu-devel/20260911140710.2348139-6-hugo.komatsu@nutanix.com/
-  The code applies to 11.1.3 as it was posted. ]
+  The code applies to 11.2.0 as it was posted. ]
 ---
  hw/vfio/device.c              | 64 +++++++++++++++++++++++++++++++++++
  hw/vfio/migration.c           | 37 ++++++++++----------
@@ -29,7 +29,7 @@ Signed-off-by: Hugo Komatsu <hugo.komatsu@nutanix.com>
  3 files changed, 127 insertions(+), 19 deletions(-)
 
 diff --git a/hw/vfio/device.c b/hw/vfio/device.c
-index fe2c9fa..d702cf4 100644
+index 720d187..5e28ebc 100644
 --- a/hw/vfio/device.c
 +++ b/hw/vfio/device.c
 @@ -30,8 +30,10 @@
@@ -125,12 +125,12 @@ index fe2c9fa..d702cf4 100644
 +    .get_precopy_info = vfio_device_io_get_precopy_info,
      .device_feature = vfio_device_io_device_feature,
      .get_region_info = vfio_device_io_get_region_info,
-     .get_irq_info = vfio_device_io_get_irq_info,
+     .setup_sparse_mmaps = vfio_region_setup_sparse_mmaps,
 diff --git a/hw/vfio/migration.c b/hw/vfio/migration.c
-index 25acb6d..257f925 100644
+index b44d12d..70ab912 100644
 --- a/hw/vfio/migration.c
 +++ b/hw/vfio/migration.c
-@@ -247,10 +247,9 @@ vfio_migration_set_state_or_reset(VFIODevice *vbasedev,
+@@ -266,10 +266,9 @@ vfio_migration_set_state_or_recover(VFIODevice *vbasedev,
  static int vfio_load_buffer(QEMUFile *f, VFIODevice *vbasedev,
                              uint64_t data_size)
  {
@@ -142,7 +142,7 @@ index 25acb6d..257f925 100644
      trace_vfio_load_state_device_data(vbasedev->name, data_size, ret);
  
      return ret;
-@@ -369,20 +368,20 @@ static int vfio_query_stop_copy_size(VFIODevice *vbasedev)
+@@ -388,20 +387,20 @@ static int vfio_query_stop_copy_size(VFIODevice *vbasedev)
      return ret;
  }
  
@@ -168,7 +168,7 @@ index 25acb6d..257f925 100644
                           "failed (%d)", vbasedev->name, ret);
      } else {
          bool overflow;
-@@ -425,18 +424,20 @@ static int vfio_query_precopy_size(VFIOMigration *migration)
+@@ -444,18 +443,20 @@ static int vfio_query_precopy_size(VFIOMigration *migration)
  }
  
  /* Returns the size of saved data on success and -errno on error */
@@ -193,7 +193,7 @@ index 25acb6d..257f925 100644
              if (!migration->event_precopy_empty_hit) {
                  trace_vfio_save_block_precopy_empty_hit(migration->vbasedev->name);
                  migration->event_precopy_empty_hit = true;
-@@ -444,7 +445,7 @@ static ssize_t vfio_save_block(QEMUFile *f, VFIOMigration *migration)
+@@ -463,7 +464,7 @@ static ssize_t vfio_save_block(QEMUFile *f, VFIOMigration *migration)
              return 0;
          }
  
@@ -202,7 +202,7 @@ index 25acb6d..257f925 100644
      }
      if (data_size == 0) {
          return 0;
-@@ -599,7 +600,7 @@ static int vfio_save_setup(QEMUFile *f, void *opaque, Error **errp)
+@@ -618,7 +619,7 @@ static int vfio_save_setup(QEMUFile *f, void *opaque, Error **errp)
                  return ret;
              }
  
@@ -211,7 +211,7 @@ index 25acb6d..257f925 100644
              if (migrate_switchover_ack() && !migrate_switchover_ack_legacy()) {
                  migration->request_switchover_ack = true;
              }
-@@ -662,12 +663,10 @@ static void vfio_save_cleanup(void *opaque)
+@@ -681,12 +682,10 @@ static void vfio_save_cleanup(void *opaque)
  
  static void vfio_state_pending_sync(VFIODevice *vbasedev)
  {
@@ -225,7 +225,7 @@ index 25acb6d..257f925 100644
      }
  }
  
-@@ -738,7 +737,7 @@ static int vfio_save_iterate(QEMUFile *f, void *opaque)
+@@ -757,7 +756,7 @@ static int vfio_save_iterate(QEMUFile *f, void *opaque)
          migration->event_save_iterate_started = true;
      }
  
@@ -234,7 +234,7 @@ index 25acb6d..257f925 100644
      if (data_size < 0) {
          return data_size;
      }
-@@ -778,7 +777,7 @@ static int vfio_save_complete_precopy(QEMUFile *f, void *opaque)
+@@ -804,7 +803,7 @@ static int vfio_save_complete_precopy(QEMUFile *f, void *opaque)
      }
  
      do {
@@ -243,7 +243,7 @@ index 25acb6d..257f925 100644
          if (data_size < 0) {
              return data_size;
          }
-@@ -975,7 +974,7 @@ static void vfio_final_precopy_reinit_check(VFIODevice *vbasedev)
+@@ -1001,7 +1000,7 @@ static void vfio_final_precopy_reinit_check(VFIODevice *vbasedev)
          return;
      }
  
@@ -253,10 +253,10 @@ index 25acb6d..257f925 100644
          error_report("%s: Final precopy reinit check failed (err: %d)",
                       vbasedev->name, ret);
 diff --git a/include/hw/vfio/vfio-device.h b/include/hw/vfio/vfio-device.h
-index 6dc596c..f0add3f 100644
+index a3a7c8a..32d9a88 100644
 --- a/include/hw/vfio/vfio-device.h
 +++ b/include/hw/vfio/vfio-device.h
-@@ -202,6 +202,18 @@ struct VFIODeviceIOOps {
+@@ -203,6 +203,18 @@ struct VFIODeviceIOOps {
       */
      int (*device_reset)(VFIODevice *vdev);
  
@@ -275,7 +275,7 @@ index 6dc596c..f0add3f 100644
      /**
       * @device_feature
       *
-@@ -268,6 +280,33 @@ struct VFIODeviceIOOps {
+@@ -284,6 +296,33 @@ struct VFIODeviceIOOps {
      int (*region_read)(VFIODevice *vdev, uint8_t nr, off_t off, uint32_t size,
                         void *data);
  
@@ -309,7 +309,7 @@ index 6dc596c..f0add3f 100644
      /**
       * @region_write
       *
-@@ -299,6 +338,12 @@ bool vfio_device_get_host_iommu_quirk_bypass_ro(VFIODevice *vbasedev,
+@@ -315,6 +354,12 @@ bool vfio_device_get_host_iommu_quirk_bypass_ro(VFIODevice *vbasedev,
                                                  uint32_t size);
  
  int vfio_device_reset(VFIODevice *vbasedev);

@@ -3,17 +3,12 @@
 0001-aspeed-lpc-kcs-cmd-data.patch
 0002-pcie-placeholder.patch
 0003-usb-net-high-speed.patch
-0004-pcie-sriov-reset-overflow.patch
 0005-pcie-placeholder-sriov-reset-test.patch
 0006-usb-net-identity.patch
 0007-smbios-entry-point-version.patch
 0008-smbios-ipmi-pci-kcs.patch
 0009-xio3130-link-properties.patch
 0010-pcie-placeholder-current-link.patch
-0011-aspeed-udc-controller.patch
-0012-aspeed-udc-gadget.patch
-0013-aspeed-udc-ep-dma.patch
-0014-aspeed-ast2600-udc-wiring.patch
 0015-aspeed-udc-narrow-access.patch
 0016-qtest-ehci-mini.patch
 0017-aspeed-udc-pool-irq.patch
@@ -30,7 +25,6 @@
 0028-usb-export-int-pacing.patch
 0029-aspeed-pcie-intx-unmask.patch
 0030-usb-export-functional.patch
-0031-sdhci-sdma-resume.patch
 0032-emmc-enhanced-user-area.patch
 0033-ftgmac100-soft-reset-mdio.patch
 0034-i2c-extern.patch
@@ -40,7 +34,7 @@
 0038-aspeed-spi2-drive-unit.patch
 0039-aspeed-ast2600-secondary-start.patch
 0040-ftgmac100-rx-status.patch
-0041-arm-sev-wakes-rr.patch
+0041-arm-sev-spin-rr.patch
 0042-tcg-rr-synced-tlb-flush.patch
 0043-ftgmac100-rx-span.patch
 0044-vfio-user-unplug.patch
@@ -54,3 +48,6 @@
 0052-pcie-sriov-load.patch
 0053-vfio-user-sriov.patch
 0054-vfio-user-server-answers.patch
+0055-ovmf-vars.patch
+0056-vfio-user-block-cpr.patch
+0057-pcie-root-port-old-names.patch

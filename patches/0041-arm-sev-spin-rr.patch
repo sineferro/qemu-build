@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 26 Dec 2026 18:46:16 -0500
+Subject: [PATCH] target/arm: keep a single-threaded TCG slice when SEV wakes
+ no core
+
+SEV sets every core's event register and kicks the other cores.  With
+one TCG thread for all cores that kick, since 11.2.0, ends the time slice
+of the core that sends the event, so a core that waits in WFE runs next,
+much as it resumes at once on hardware.
+
+The slice also ends if no core waits in WFE.  Linux for Armv7 sends an
+event with each spin unlock.  If the other core spins meanwhile, it runs
+for a whole slice, up to 100 ms, after each of them.  An AST2600 with
+-accel tcg,thread=single does not get through the start of its kernel in
+100 seconds; it reaches the login prompt in 60 with this change.
+
+Kick a core on the sender's own thread only if it is halted in WFE.  Its
+event register is set either way, so a WFE that comes later does not
+wait.  Record and replay recordings made before and after this change
+diverge, as the cores interleave differently.
+
+Two new cases in the AST2600 secondary-start qtest: a core that waits in
+WFE for a flag must run soon after the event, and 64 events while the
+other core spins must take well under 10 ms of virtual time.  The second
+fails without this change.
+---
+ target/arm/tcg/op_helper.c                |   9 +-
+ tests/qtest/aspeed-secondary-start-test.c | 153 ++++++++++++++++++++++
+ 2 files changed, 161 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/op_helper.c b/target/arm/tcg/op_helper.c
+index c2fdad7..0564c39 100644
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -477,7 +477,14 @@ void HELPER(sev)(CPUARMState *env)
+     CPU_FOREACH(cs) {
+         ARMCPU *target_cpu = ARM_CPU(cs);
+         target_cpu->env.event_register = true;
+-        if (cs != self) {
++        /*
++         * If one TCG thread runs all vCPUs, a kick ends our time slice. Do
++         * that only for a vCPU that the event wakes: the others get nothing
++         * from it, and one that spins would run for a whole slice.
++         */
++        if (cs != self &&
++            (!qemu_cpu_is_self(cs) ||
++             (cs->halted && target_cpu->env.halt_reason == HALT_WFE))) {
+             qemu_cpu_kick(cs);
+         }
+     }
+diff --git a/tests/qtest/aspeed-secondary-start-test.c b/tests/qtest/aspeed-secondary-start-test.c
+index e62ad65..2aef922 100644
+--- a/tests/qtest/aspeed-secondary-start-test.c
++++ b/tests/qtest/aspeed-secondary-start-test.c
+@@ -37,6 +37,19 @@
+ #define START_VCT (SRAM + 8)
+ #define START_FRQ (SRAM + 16)
+ #define LOADER_ADDR (SRAM + 0x1000)
++#define SEV_FLAG 0x20
++#define SEV_WORD 0x24
++#define SEV_SEEN 0x28
++#define SEV_ARMED 0x2c
++#define SPIN_T0 0x30
++#define SPIN_T1 0x34
++#define SPIN_FRQ 0x38
++#define SPIN_DONE 0x3c
++#define MARK_SPIN 0x600d0004
++#define SPIN_COUNT 64
++#define WORD_EARLY 0x1111
++#define WORD_LATE 0x2222
++#define SEV_LOOPS 0x40000
+ 
+ #define MOVW(rd, v) (0xe3000000 | (((v) & 0xf000) << 4) | ((rd) << 12) | \
+                      ((v) & 0xfff))
+@@ -54,6 +67,7 @@
+ #define MRC_CNTFRQ_R9 0xee1e9f10
+ #define MRRC_CNTVCT_R7_R8 0xec587f1e
+ #define ANDS_R0_FF 0xe21000ff
++#define SUBS_R4_1 0xe2544001
+ #define DSB 0xf57ff04f
+ #define WFE 0xe320f002
+ #define WFI 0xe320f003
+@@ -132,6 +146,88 @@ static const uint32_t parked_prog[] = {
+     /* 10 */ B(10, 9),
+ };
+ 
++/*
++ * The secondary core waits in WFE for a flag, and marks itself armed in
++ * the block that ends in the WFE, so the primary core sees the mark
++ * only once it is halted there. The primary core then sets a word and
++ * the flag, sends an event, and changes the word only after a delay of
++ * half a million instructions; on hardware the secondary core reads the
++ * word long before. r1 = SCU, r2 = 1, r4 = delay, r5 scratch, r6 = SRAM
++ */
++static const uint32_t sev_prog[] = {
++    /* 0 */  MRC_MPIDR_R0,
++    /* 1 */  ANDS_R0_FF,
++    /* 2 */  MOVW(1, SCU_BASE),
++    /* 3 */  MOVT(1, SCU_BASE),
++    /* 4 */  MOVW(6, SRAM),
++    /* 5 */  MOVT(6, SRAM),
++    /* 6 */  MOVW(2, 1),
++    /* 7 */  BEQ(7, 19),
++    /* secondary: its first mailbox access releases the primary core */
++    /* 8 */  LDR(5, 1, MBOX_READY),
++    /* 9 */  LDR(5, 6, SEV_FLAG),
++    /* 10 */ CMP(5, 2),
++    /* 11 */ BEQ(11, 15),
++    /* 12 */ STR(2, 6, SEV_ARMED),
++    /* 13 */ WFE,
++    /* 14 */ B(14, 9),
++    /* 15 */ LDR(5, 6, SEV_WORD),
++    /* 16 */ STR(5, 6, SEV_SEEN),
++    /* 17 */ WFI,
++    /* 18 */ B(18, 17),
++    /* primary */
++    /* 19 */ LDR(5, 6, SEV_ARMED),
++    /* 20 */ CMP(5, 2),
++    /* 21 */ BNE(21, 19),
++    /* 22 */ MOVW(5, WORD_EARLY),
++    /* 23 */ STR(5, 6, SEV_WORD),
++    /* 24 */ STR(2, 6, SEV_FLAG),
++    /* 25 */ DSB,
++    /* 26 */ SEV,
++    /* 27 */ MOVW(4, SEV_LOOPS),
++    /* 28 */ MOVT(4, SEV_LOOPS),
++    /* 29 */ SUBS_R4_1,
++    /* 30 */ BNE(30, 29),
++    /* 31 */ MOVW(5, WORD_LATE),
++    /* 32 */ STR(5, 6, SEV_WORD),
++    /* 33 */ B(33, 33),
++};
++
++/*
++ * The secondary core spins without waiting for an event while the
++ * primary core repeats one instruction, which the test puts at SPIN_OP;
++ * the primary core records the virtual counter around it. r1 = SCU,
++ * r4 = count, r5 scratch, r6 = SRAM, r7:r8 = counter, r9 = frequency
++ */
++#define SPIN_OP 12
++static const uint32_t spin_prog[] = {
++    /* 0 */  MRC_MPIDR_R0,
++    /* 1 */  ANDS_R0_FF,
++    /* 2 */  MOVW(1, SCU_BASE),
++    /* 3 */  MOVT(1, SCU_BASE),
++    /* 4 */  MOVW(6, SRAM),
++    /* 5 */  MOVT(6, SRAM),
++    /* 6 */  BEQ(6, 9),
++    /* secondary */
++    /* 7 */  LDR(5, 1, MBOX_READY),
++    /* 8 */  B(8, 8),
++    /* primary */
++    /* 9 */  MRRC_CNTVCT_R7_R8,
++    /* 10 */ STR(7, 6, SPIN_T0),
++    /* 11 */ MOVW(4, SPIN_COUNT),
++    /* 12 */ 0,
++    /* 13 */ SUBS_R4_1,
++    /* 14 */ BNE(14, 12),
++    /* 15 */ MRRC_CNTVCT_R7_R8,
++    /* 16 */ STR(7, 6, SPIN_T1),
++    /* 17 */ MRC_CNTFRQ_R9,
++    /* 18 */ STR(9, 6, SPIN_FRQ),
++    /* 19 */ MOVW(5, MARK_SPIN),
++    /* 20 */ MOVT(5, MARK_SPIN),
++    /* 21 */ STR(5, 6, SPIN_DONE),
++    /* 22 */ B(22, 22),
++};
++
+ /* Loaded into SRAM with the primary core's PC set to it */
+ static const uint32_t loader_prog[] = {
+     /* 0 */ MOVW(6, SRAM),
+@@ -253,11 +349,68 @@ static void test_loader(void)
+     g_free(blob);
+ }
+ 
++/*
++ * One TCG thread runs both cores: an event that wakes the secondary core
++ * from WFE must let it run before the primary core's time slice ends.
++ */
++static void test_sev(void)
++{
++    char *path;
++    QTestState *s = start(sev_prog, ARRAY_SIZE(sev_prog), &path,
++                          "-icount shift=0,sleep=off");
++    gint64 end = g_get_monotonic_time() + WAIT_MS * 1000;
++    uint32_t seen;
++
++    while (!(seen = qtest_readl(s, SRAM + SEV_SEEN)) &&
++           g_get_monotonic_time() < end) {
++        g_usleep(10 * 1000);
++    }
++    g_assert_cmphex(seen, ==, WORD_EARLY);
++
++    qtest_quit(s);
++    unlink(path);
++    g_free(path);
++}
++
++/*
++ * One TCG thread runs both cores: an instruction that needs nothing of the
++ * spinning core must not hand it the rest of the time slice each time,
++ * which on hardware would cost nothing.
++ */
++static void test_spin(const void *opaque)
++{
++    uint32_t prog[ARRAY_SIZE(spin_prog)];
++    char *path;
++    QTestState *s;
++    uint32_t frq;
++
++    memcpy(prog, spin_prog, sizeof(prog));
++    prog[SPIN_OP] = GPOINTER_TO_UINT(opaque);
++    s = start(prog, ARRAY_SIZE(prog), &path, "-icount shift=0,sleep=off");
++
++    if (!wait_mark(s, SRAM + SPIN_DONE, MARK_SPIN)) {
++        g_test_message("the primary core did not finish");
++        g_test_fail();
++    } else {
++        frq = qtest_readl(s, SRAM + SPIN_FRQ);
++        g_assert_cmpuint(frq, !=, 0);
++        g_assert_cmpuint(qtest_readl(s, SRAM + SPIN_T1) -
++                         qtest_readl(s, SRAM + SPIN_T0), <, frq / 100);
++    }
++
++    qtest_quit(s);
++    unlink(path);
++    g_free(path);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+     qtest_add_func("/ast2600/secondary-start/mailbox", test_mailbox);
+     qtest_add_func("/ast2600/secondary-start/parked", test_parked);
+     qtest_add_func("/ast2600/secondary-start/loader", test_loader);
++    qtest_add_func("/ast2600/secondary-start/sev", test_sev);
++    qtest_add_data_func("/ast2600/secondary-start/sev-spin",
++                        GUINT_TO_POINTER(SEV), test_spin);
+     return g_test_run();
+ }

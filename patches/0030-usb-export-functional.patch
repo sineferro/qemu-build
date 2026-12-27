@@ -22,18 +22,18 @@ the gadget).
  create mode 100755 tests/functional/arm/test_usb_export.py
 
 diff --git a/tests/functional/arm/meson.build b/tests/functional/arm/meson.build
-index 61b0093..9f06535 100644
+index 72c7afc..e3df4ba 100644
 --- a/tests/functional/arm/meson.build
 +++ b/tests/functional/arm/meson.build
-@@ -26,6 +26,7 @@ test_arm_timeouts = {
-   'replay' : 240,
+@@ -28,6 +28,7 @@ test_arm_timeouts = {
+   'sabrelite' : 240,
    'tuxrun' : 240,
    'sx1' : 360,
 +  'usb_export' : 600,
  }
  
  tests_arm_system_quick = [
-@@ -68,6 +69,7 @@ tests_arm_system_thorough = [
+@@ -73,6 +74,7 @@ tests_arm_system_thorough = [
    'smdkc210',
    'stellaris',
    'sx1',

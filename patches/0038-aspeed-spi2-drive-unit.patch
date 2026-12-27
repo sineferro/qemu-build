@@ -29,10 +29,10 @@ A new qtest starts gb200nvl-bmc with four images, each marked at offset
  create mode 100644 tests/qtest/aspeed-flash-drive-test.c
 
 diff --git a/hw/arm/aspeed.c b/hw/arm/aspeed.c
-index 9244ce2..a54dc39 100644
+index 6e7ce14..238d405 100644
 --- a/hw/arm/aspeed.c
 +++ b/hw/arm/aspeed.c
-@@ -196,7 +196,8 @@ static void aspeed_machine_init(MachineState *machine)
+@@ -191,7 +191,8 @@ static void aspeed_machine_init(MachineState *machine)
                                bmc->spi_model ? bmc->spi_model : amc->spi_model,
                                1, amc->num_cs);
          aspeed_board_init_flashes(&bmc->soc->spi[1],
@@ -130,13 +130,13 @@ index 0000000..9c6806e
 +    return g_test_run();
 +}
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index c53da59..373b070 100644
+index 3716f76..7a72482 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -227,6 +227,7 @@ qtests_npcm8xx = \
- qtests_aspeed = \
-   ['aspeed_gpio-test',
+@@ -241,6 +241,7 @@ qtests_aspeed = \
+   ['aspeed-acry-test',
     'aspeed-emmc-test',
+    'aspeed_gpio-test',
 +   'aspeed-flash-drive-test',
     'aspeed-ftgmac100-test',
     'aspeed-i2c-extern-test',

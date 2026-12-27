@@ -4,26 +4,29 @@ Date: Sat, 28 Nov 2026 09:10:38 -0500
 Subject: [PATCH] hw/pci-bridge/xio3130: add x-speed and x-width to the switch
  ports
 
-pcie-root-port takes x-speed and x-width to set the link it advertises,
-but the TI X3130 switch ports, the only PCIe switch in QEMU outside CXL,
-have no such properties. The upstream port always reports 2.5GT/s x1 in
-LnkCap and LnkSta. The downstream port never fills its PCIESlot speed
-and width, so pcie_cap_init() writes zeros into LnkCap: no supported
-speed and width x0, which lspci prints as "unknown" and "x0" with the
-LnkSta it reflects from the device below marked "overdriven".
+pcie-root-port takes speed and width to set the link it advertises, and
+so do pcie-upstream-port and pcie-downstream-port, the switch of 11.2.0
+with IDs of Red Hat's. The TI X3130 switch ports, the only PCIe switch
+in QEMU outside CXL that has the IDs of a real one, have no such
+properties. The upstream port always reports 2.5GT/s x1 in LnkCap and
+LnkSta. The downstream port never fills its PCIESlot speed and width, so
+pcie_cap_init() writes zeros into LnkCap: no supported speed and width
+x0, which lspci prints as "unknown" and "x0" with the LnkSta it reflects
+from the device below marked "overdriven".
 
 A root port's LnkSta mirrors the upstream port below it, so every
 endpoint behind a switch sits under a 2.5GT/s x1 link whatever the root
 port and endpoint advertise, and Linux logs "limited by 2.5 GT/s PCIe
 x1 link" for each of them. The stock build cannot present a faster
-link through a switch at all.
+link through a switch with these IDs.
 
-Add x-speed and x-width to both ports, with the property types and
-names of pcie-root-port. The upstream port fills LnkCap, LnkCap2 and
-LnkSta like an endpoint (pcie_cap_fill_link_ep_usp(), as
-cxl-upstream does). The downstream port uses the PCIESlot fields, so
-pcie_cap_init() fills LnkCap and LnkCap2, and LnkSta keeps following
-the device below, clamped to the port's capability.
+Add x-speed and x-width to both ports, with the property types of pcie-
+root-port and the names it had before 11.2.0, which the CXL ports still
+have. The upstream port fills LnkCap, LnkCap2 and LnkSta like an
+endpoint (pcie_cap_fill_link_ep_usp(), as cxl-upstream does). The
+downstream port uses the PCIESlot fields, so pcie_cap_init() fills
+LnkCap and LnkCap2, and LnkSta keeps following the device below, clamped
+to the port's capability.
 
 Defaults are 2.5GT/s x1. For the upstream port that is the current
 behaviour, byte for byte. For the downstream port it replaces the
@@ -51,19 +54,19 @@ refused.
  create mode 100644 tests/qtest/xio3130-test.c
 
 diff --git a/MAINTAINERS b/MAINTAINERS
-index af39c82..bdf1a6b 100644
+index 0227a99..6c7d0bb 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -2228,6 +2228,7 @@ F: qapi/pci.json
+@@ -2314,6 +2314,7 @@ F: qapi/pci.json
  F: docs/pci*
  F: docs/specs/*pci*
  F: docs/system/sriov.rst
 +F: tests/qtest/xio3130-test.c
  
  ARM PCI Hotplug
- M: Gustavo Romero <gustavo.romero@linaro.org>
+ M: Gustavo Romero <gromero@redhat.com>
 diff --git a/hw/pci-bridge/xio3130_downstream.c b/hw/pci-bridge/xio3130_downstream.c
-index 0c3fed3..4b9763f 100644
+index ded948e..1739b05 100644
 --- a/hw/pci-bridge/xio3130_downstream.c
 +++ b/hw/pci-bridge/xio3130_downstream.c
 @@ -25,6 +25,7 @@
@@ -86,7 +89,7 @@ index 0c3fed3..4b9763f 100644
  
  static const VMStateDescription vmstate_xio3130_downstream = {
 diff --git a/hw/pci-bridge/xio3130_upstream.c b/hw/pci-bridge/xio3130_upstream.c
-index 40057b7..9165189 100644
+index 9d58105..4dd7954 100644
 --- a/hw/pci-bridge/xio3130_upstream.c
 +++ b/hw/pci-bridge/xio3130_upstream.c
 @@ -24,6 +24,8 @@
@@ -159,13 +162,13 @@ index 40057b7..9165189 100644
      .parent        = TYPE_PCIE_PORT,
 +    .instance_size = sizeof(XIO3130UpstreamState),
      .class_init    = xio3130_upstream_class_init,
+     .secure        = true,
      .interfaces = (const InterfaceInfo[]) {
-         { INTERFACE_PCIE_DEVICE },
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 91e334c..572054e 100644
+index 8ec0ffd..95bf138 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -81,6 +81,7 @@ qtests_i386 = \
+@@ -89,6 +89,7 @@ qtests_i386 = \
    (config_all_devices.has_key('CONFIG_HDA') ? ['intel-hda-test'] : []) +                    \
    (config_all_devices.has_key('CONFIG_I82801B11') ? ['i82801b11-test'] : []) +             \
    (config_all_devices.has_key('CONFIG_IOH3420') ? ['ioh3420-test'] : []) +                  \
@@ -175,7 +178,7 @@ index 91e334c..572054e 100644
    (config_all_devices.has_key('CONFIG_USB_UHCI') ? ['usb-hcd-uhci-test'] : []) +            \
 diff --git a/tests/qtest/xio3130-test.c b/tests/qtest/xio3130-test.c
 new file mode 100644
-index 0000000..a991fe0
+index 0000000..31b2ab9
 --- /dev/null
 +++ b/tests/qtest/xio3130-test.c
 @@ -0,0 +1,195 @@
@@ -264,7 +267,7 @@ index 0000000..a991fe0
 +
 +static void test_set(void)
 +{
-+    QTestState *qts = start(",x-speed=32,x-width=16",
++    QTestState *qts = start(",speed=32,width=16",
 +                            ",x-speed=32,x-width=16",
 +                            ",x-speed=16,x-width=8", "");
 +
@@ -294,7 +297,7 @@ index 0000000..a991fe0
 +
 +static void test_default(void)
 +{
-+    QTestState *qts = start(",x-speed=32,x-width=16", "", "", "");
++    QTestState *qts = start(",speed=32,width=16", "", "", "");
 +
 +    /* The upstream port is unchanged: 2.5GT/s x1. */
 +    g_assert_cmphex(lnkcap(qts, USP) & LNK_MASK, ==,

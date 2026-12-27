@@ -42,10 +42,10 @@ the layouts that are refused, with and without VFs.
  3 files changed, 265 insertions(+)
 
 diff --git a/hw/vfio-user/pci.c b/hw/vfio-user/pci.c
-index dd0b823..27abc91 100644
+index df8ec65..382638e 100644
 --- a/hw/vfio-user/pci.c
 +++ b/hw/vfio-user/pci.c
-@@ -20,6 +20,9 @@
+@@ -21,6 +21,9 @@
  #define TYPE_VFIO_USER_PCI "vfio-user-pci"
  OBJECT_DECLARE_SIMPLE_TYPE(VFIOUserPCIDevice, VFIO_USER_PCI)
  
@@ -55,7 +55,7 @@ index dd0b823..27abc91 100644
  struct VFIOUserPCIDevice {
      VFIOPCIDevice parent_obj;
  
-@@ -238,6 +241,40 @@ static VFIODeviceOps vfio_user_pci_ops = {
+@@ -239,6 +242,40 @@ static VFIODeviceOps vfio_user_pci_ops = {
      .vfio_load_config = vfio_pci_load_config,
  };
  
@@ -96,7 +96,7 @@ index dd0b823..27abc91 100644
  static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
  {
      ERRP_GUARD();
-@@ -245,6 +282,7 @@ static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
+@@ -246,6 +283,7 @@ static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
      VFIOPCIDevice *vdev = VFIO_PCI_DEVICE(pdev);
      VFIODevice *vbasedev = &vdev->vbasedev;
      const char *sock_name;
@@ -104,7 +104,7 @@ index dd0b823..27abc91 100644
  
      AddressSpace *as;
      SocketAddress addr;
-@@ -325,10 +363,21 @@ static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
+@@ -332,10 +370,21 @@ static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
       * use out_teardown
       */
  
@@ -126,7 +126,7 @@ index dd0b823..27abc91 100644
      if (vdev->msix != NULL) {
          vfio_user_msix_setup(vdev);
      }
-@@ -348,6 +397,7 @@ static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
+@@ -355,6 +404,7 @@ static void vfio_user_pci_realize(PCIDevice *pdev, Error **errp)
      return;
  
  out_teardown:
@@ -134,7 +134,7 @@ index dd0b823..27abc91 100644
      vfio_pci_teardown_msi(vdev);
      vfio_pci_bars_exit(vdev);
  error:
-@@ -472,6 +522,7 @@ static void vfio_user_pci_class_init(ObjectClass *klass, const void *data)
+@@ -480,6 +530,7 @@ static void vfio_user_pci_class_init(ObjectClass *klass, const void *data)
                                            "SocketAddress (UNIX sockets only)");
  
      dc->desc = "VFIO over socket PCI device assignment";
@@ -143,7 +143,7 @@ index dd0b823..27abc91 100644
  }
  
 diff --git a/hw/vfio/pci.c b/hw/vfio/pci.c
-index 838bdeb..b067321 100644
+index 887eebd..eeaa05e 100644
 --- a/hw/vfio/pci.c
 +++ b/hw/vfio/pci.c
 @@ -27,6 +27,7 @@
@@ -154,7 +154,7 @@ index 838bdeb..b067321 100644
  #include "hw/core/qdev-properties.h"
  #include "hw/core/qdev-properties-system.h"
  #include "hw/vfio/vfio-cpr.h"
-@@ -3756,6 +3757,8 @@ static void vfio_exitfn(PCIDevice *pdev)
+@@ -3763,6 +3764,8 @@ static void vfio_exitfn(PCIDevice *pdev)
      VFIOPCIDevice *vdev = VFIO_PCI_DEVICE(pdev);
      VFIODevice *vbasedev = &vdev->vbasedev;
  

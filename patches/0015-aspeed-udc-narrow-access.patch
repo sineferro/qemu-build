@@ -226,12 +226,12 @@ index 0000000..73344cb
 +    return g_test_run();
 +}
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 572054e..31a0f7d 100644
+index 95bf138..1551752 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -229,7 +229,8 @@ qtests_aspeed = \
-    'aspeed_hace-test',
+@@ -244,7 +244,8 @@ qtests_aspeed = \
     'aspeed_lpc-test',
+    'aspeed-sbc-test',
     'aspeed_scu-test',
 -   'aspeed_smc-test']
 +   'aspeed_smc-test',
