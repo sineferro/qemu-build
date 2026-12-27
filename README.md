@@ -59,6 +59,7 @@ message says what it changes and why. A number that is missing is that of a patc
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 | `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
+| `slirp/0004` | libslirp: a guest forwarding rule (`guestfwd=tcp:...`) may name an address outside of the user network. The guest then reaches the rule there and nothing else at that address, as with a cloud's metadata address. See "Closing an address to the guest" |
 
 ### Migrating vfio-user devices
 
@@ -348,6 +349,48 @@ answered, and with two UDP rules to the same guest port only one rule's peer can
 bound to `0.0.0.0` makes any sender on the network, spoofed ones included, the peer the guest
 may answer, so bind UDP forwards to the loopback (`hostfwd=udp:127.0.0.1:...`).
 
+#### Closing an address to the guest
+
+A guest on `-netdev user` reaches what the host reaches. On a cloud instance that includes the
+metadata address, `169.254.169.254`, and with it the instance's credentials. With `slirp/0004`,
+a guest forwarding rule that names an address outside of the user network closes that address:
+only its rules are left there.
+
+To close it, name a port that nobody uses:
+
+```
+-netdev 'user,id=net0,guestfwd=tcp:169.254.169.254:9-cmd:false'
+```
+
+To put a service there, name its port. `cmd:` starts the command for each connection, with the
+connection as its stdin, stdout and stderr, so connections one after the other and at once all work:
+
+```
+-netdev 'user,id=net0,guestfwd=tcp:169.254.169.254:80-cmd:socat - UNIX-CONNECT:/run/metadata.sock'
+```
+
+- TCP to any other port of the address is reset, and UDP and ICMP echo are answered with an ICMP port
+  unreachable, so a guest that asks at boot goes on at once. Nothing leaves the host, with or without
+  `restrict=on`. The unused port of the first example takes a connection and closes it.
+- `cmd:false` rather than a `null` character device: that never closes a connection, and only one
+  network of a machine can have it on a given port.
+- A character device in place of `cmd:` (`...:80-unix:/path`) is opened once, when QEMU starts, and all of the
+  guest's connections share it with nothing to tell them apart, so it does not suit HTTP.
+- Other addresses stay open, as they are without a rule. More `guestfwd=` options close more of them. A rule for an
+  address of the user network closes nothing.
+- Rules are IPv4 only. The IPv4-mapped IPv6 form of the address is closed with it, but a metadata address of
+  IPv6's own, such as `fd00:ec2::254`, stays open: turn IPv6 off with `ipv6=off`.
+- A DNS query to the user network's name server (`10.0.2.3`) still goes to the host's resolver, even one at the
+  closed address.
+
+A QEMU without the patch refuses the option and does not start: "Conflicting/invalid host:port in guest
+forwarding rule". To ask beforehand, which exits with 0 if the QEMU has the patch and with 1 if not:
+
+```
+echo quit | qemu-system-x86_64 -M none -nodefaults -display none -monitor stdio \
+  -netdev user,id=probe,guestfwd=tcp:169.254.169.254:9-cmd:false
+```
+
 Left off: TPM (nothing relies on it yet; it has no dependency, so it can be added
 with `--enable-tpm`), VNC, GTK and SDL (headless), vhost-user, io_uring and Linux AIO,
 zstd, gnutls (QEMU itself does no TLS; HTTPS boot is in the firmware), capstone,
@@ -416,9 +459,9 @@ details go to `logs/smoke-<tag>.log`. It checks:
   added by the I2C target patch), `aspeed-i2c-extern-controller-test` (arm, added by the I2C
   controller patch), `aspeed-flash-drive-test` (arm, added by the flash drive unit patch) and
   `aspeed-secondary-start-test` (arm, added by the AST2600 start, `SEV` and TLB flush patches);
-- libslirp's `restrictedudptest` and `hostfwdeoftest`, added by the libslirp patches
-  `slirp/0001` and `slirp/0002`; `slirp/0003` adds two cases to the second. They drive libslirp
-  through its API, with no QEMU.
+- libslirp's `restrictedudptest`, `hostfwdeoftest` and `guestfwdoutsidetest`, added by the libslirp
+  patches `slirp/0001`, `slirp/0002` and `slirp/0004`; `slirp/0003` adds two cases to the second. They
+  drive libslirp through its API, with no QEMU.
 
 ### Functional tests
 

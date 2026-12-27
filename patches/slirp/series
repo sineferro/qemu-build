@@ -3,3 +3,4 @@
 0001-udp-restricted-hostfwd-reply.patch
 0002-tcp-hostfwd-peer-hangup.patch
 0003-tcp-hostfwd-full-hangup.patch
+0004-guestfwd-outside-network.patch

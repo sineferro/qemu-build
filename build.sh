@@ -793,6 +793,7 @@ do_smoke() {
 		check "qtest aarch64 smbios-ipmi-test" qtest aarch64 aarch64 smbios-ipmi-test
 		check "libslirp restrictedudptest" slirp_test restrictedudptest
 		check "libslirp hostfwdeoftest" slirp_test hostfwdeoftest
+		check "libslirp guestfwdoutsidetest" slirp_test guestfwdoutsidetest
 	} | tee "$OUT/SMOKE"
 	rm -rf "$ST" "$QT"
 	! grep -q '^FAIL' "$OUT/SMOKE" || die "smoke test failed, see logs/smoke-$TAG.log"

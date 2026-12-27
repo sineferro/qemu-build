@@ -1,0 +1,794 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Sat, 26 Dec 2026 22:26:57 -0500
+Subject: [PATCH] guestfwd: take an address outside of the network
+
+A guest on an unrestricted user network reaches whatever its host does.
+On a cloud instance that includes the metadata address, 169.254.169.254,
+which hands out the instance's credentials.  The program that starts the
+guest can neither close that address nor put a service of its own there:
+restricted mode closes everything, and slirp_add_guestfwd(),
+slirp_add_exec() and slirp_add_unix() take only an address of the virtual
+network.
+
+Take any address that a guest can send to, except multicast and broadcast
+ones, which are more than one host's.  An address outside of the network
+that a rule names is then the rule's alone: the guest reaches its rules
+there, and nothing else that it sends to that address leaves the host.  A
+TCP connection to another port is reset, and any other packet is answered
+with an ICMP port unreachable, so that a guest that asks need not wait for
+a timeout.  To close the address without serving anything there, name a
+port that nobody uses.  ARP requests for the address are answered, for a
+guest that has a link-local route and takes it for a neighbor.
+
+Without such a rule nothing changes, and an address of the network is not
+closed by its rules, as before.
+
+The host would send to the IPv4-mapped form of the address, as an IPv6
+destination, over IPv4, so that is dropped too.  Other IPv6 addresses stay
+open: guest forwarding rules have no IPv6.  A DNS query to the virtual name
+server still goes to the host's resolver, wherever that is.
+
+slirp_state_load() need not check the network: it looks for the
+connection's rule, which slirp_add_guestfwd() has checked.
+
+The new test replaces connect() and sendto() by its own, which note where
+libslirp would send and send nothing.  With no rule, TCP, UDP, fragmented
+UDP and a ping to the address leave, the first two in the mapped form too.
+With one they do not, are answered at once, and the rule is served, in
+restricted mode too; a neighboring address, an IPv6 one and an address of
+the network stay as they were.  A saved connection to the rule is loaded.
+---
+ meson.build                |  10 +
+ src/ip6_input.c            |   4 +-
+ src/ip_input.c             |   7 +
+ src/libslirp.h             |   5 +
+ src/slirp.c                |  32 ++-
+ src/slirp.h                |   6 +
+ src/state.c                |   5 -
+ src/tcp_input.c            |   7 +-
+ test/guestfwdoutsidetest.c | 552 +++++++++++++++++++++++++++++++++++++
+ 9 files changed, 614 insertions(+), 14 deletions(-)
+ create mode 100644 test/guestfwdoutsidetest.c
+
+diff --git a/meson.build b/meson.build
+index 7de8974..c66c21a 100644
+--- a/meson.build
++++ b/meson.build
+@@ -268,6 +268,16 @@ hostfwdeoftest = executable('hostfwdeoftest', 'test/hostfwdeoftest.c',
+ 
+ test('hostfwdeof', hostfwdeoftest)
+ 
++guestfwdoutsidetest = executable('guestfwdoutsidetest', 'test/guestfwdoutsidetest.c',
++  link_with: [lib],
++  c_args : cargs,
++  link_args : vflag,
++  include_directories: ['src'],
++  dependencies: libslirp_deps
++)
++
++test('guestfwdoutside', guestfwdoutsidetest)
++
+ if install_devel
+   install_headers(['src/libslirp.h'], subdir : 'slirp')
+ 
+diff --git a/src/ip6_input.c b/src/ip6_input.c
+index 13292e2..bdeb5eb 100644
+--- a/src/ip6_input.c
++++ b/src/ip6_input.c
+@@ -90,7 +90,9 @@ void ip6_input(struct mbuf *m)
+      || IN6_IS_ADDR_V4COMPAT(&ip6->ip_dst)) {
+         struct in_addr ip4_dst;
+         memcpy(&ip4_dst, &ip6->ip_dst.s6_addr[12], 4);
+-        if (in_martian_destination(ntohl(ip4_dst.s_addr))) {
++        /* The host would send to a mapped address over IPv4 */
++        if (in_martian_destination(ntohl(ip4_dst.s_addr)) ||
++            guestfwd_closes(slirp, ip4_dst)) {
+             goto bad;
+         }
+     }
+diff --git a/src/ip_input.c b/src/ip_input.c
+index c7a00da..6133d17 100644
+--- a/src/ip_input.c
++++ b/src/ip_input.c
+@@ -199,6 +199,13 @@ void ip_input(struct mbuf *m)
+     } else
+         ip->ip_len -= hlen;
+ 
++    /* tcp_input() knows the forwarding rules, and resets what has none */
++    if (ip->ip_p != IPPROTO_TCP && guestfwd_closes(slirp, ip->ip_dst)) {
++        ip->ip_len += hlen;
++        icmp_send_error(m, ICMP_UNREACH, ICMP_UNREACH_PORT, 0, NULL);
++        goto bad;
++    }
++
+     /*
+      * Switch out to protocol's input routine.
+      */
+diff --git a/src/libslirp.h b/src/libslirp.h
+index 240dfe8..532b4dc 100644
+--- a/src/libslirp.h
++++ b/src/libslirp.h
+@@ -329,6 +329,11 @@ int slirp_remove_hostxfwd(Slirp *slirp,
+                           const struct sockaddr *haddr, socklen_t haddrlen,
+                           int flags);
+ 
++/* The guest address of the three kinds of rules below may be outside of the
++ * guest network. Such an address is then closed to the guest but for its rules:
++ * a TCP connection to another port is reset, and anything else is answered with
++ * an ICMP error. A rule for a port that nobody uses closes the address whole. */
++
+ /* Set up port forwarding between a port in the guest network and a
+  * command running on the host */
+ SLIRP_EXPORT
+diff --git a/src/slirp.c b/src/slirp.c
+index 9b7526a..3ff8081 100644
+--- a/src/slirp.c
++++ b/src/slirp.c
+@@ -1233,7 +1233,8 @@ static void arp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len)
+         }
+ 
+         if ((ah->ar_tip & slirp->vnetwork_mask.s_addr) ==
+-            slirp->vnetwork_addr.s_addr) {
++                slirp->vnetwork_addr.s_addr ||
++            guestfwd_closes(slirp, (struct in_addr){ .s_addr = ah->ar_tip })) {
+             if (ah->ar_tip == slirp->vnameserver_addr.s_addr ||
+                 ah->ar_tip == slirp->vhost_addr.s_addr)
+                 goto arp_ok;
+@@ -1571,6 +1572,24 @@ int slirp_add_hostxfwd(Slirp *slirp,
+     return 0;
+ }
+ 
++static bool in_vnetwork(const Slirp *slirp, struct in_addr addr)
++{
++    return (addr.s_addr & slirp->vnetwork_mask.s_addr) ==
++           slirp->vnetwork_addr.s_addr;
++}
++
++bool guestfwd_closes(const Slirp *slirp, struct in_addr addr)
++{
++    const struct gfwd_list *ex_ptr;
++
++    for (ex_ptr = slirp->guestfwd_list; ex_ptr; ex_ptr = ex_ptr->ex_next) {
++        if (ex_ptr->ex_addr.s_addr == addr.s_addr) {
++            return !in_vnetwork(slirp, addr);
++        }
++    }
++    return false;
++}
++
+ /* TODO: IPv6 */
+ static bool check_guestfwd(Slirp *slirp, struct in_addr *guest_addr,
+                            int guest_port)
+@@ -1581,9 +1600,14 @@ static bool check_guestfwd(Slirp *slirp, struct in_addr *guest_addr,
+         guest_addr->s_addr = slirp->vnetwork_addr.s_addr |
+                              (htonl(0x0204) & ~slirp->vnetwork_mask.s_addr);
+     }
+-    if ((guest_addr->s_addr & slirp->vnetwork_mask.s_addr) !=
+-            slirp->vnetwork_addr.s_addr) {
+-        return false;
++    if (!in_vnetwork(slirp, *guest_addr)) {
++        uint32_t addr = ntohl(guest_addr->s_addr);
++
++        /* Closing the broadcast address would take DHCP from the guest */
++        if (in_martian_destination(addr) || IN_MULTICAST(addr) ||
++            addr == INADDR_BROADCAST) {
++            return false;
++        }
+     }
+     if (!slirp->disable_dns &&
+         guest_addr->s_addr == slirp->vnameserver_addr.s_addr &&
+diff --git a/src/slirp.h b/src/slirp.h
+index 6333031..36471d2 100644
+--- a/src/slirp.h
++++ b/src/slirp.h
+@@ -393,4 +393,10 @@ void slirp_register_poll_socket(struct socket *so);
+ /* Call slirp->cb->unregister_poll_socket (or unregister_poll_fd for compatibility) */
+ void slirp_unregister_poll_socket(struct socket *so);
+ 
++/*
++ * Whether addr is outside of the virtual network and a guest forwarding rule
++ * names it: the guest then reaches its rules there, and nothing else
++ */
++bool guestfwd_closes(const Slirp *slirp, struct in_addr addr);
++
+ #endif
+diff --git a/src/state.c b/src/state.c
+index 1749ad9..bec4ca1 100644
+--- a/src/state.c
++++ b/src/state.c
+@@ -355,11 +355,6 @@ int slirp_state_load(Slirp *slirp, int version_id, SlirpReadCb read_cb,
+             return ret;
+         }
+ 
+-        if ((so->so_faddr.s_addr & slirp->vnetwork_mask.s_addr) !=
+-            slirp->vnetwork_addr.s_addr) {
+-            sofree(so);
+-            return -EINVAL;
+-        }
+         for (ex_ptr = slirp->guestfwd_list; ex_ptr; ex_ptr = ex_ptr->ex_next) {
+             if (ex_ptr->write_cb &&
+                 so->so_faddr.s_addr == ex_ptr->ex_addr.s_addr &&
+diff --git a/src/tcp_input.c b/src/tcp_input.c
+index 866ae7b..79d8a71 100644
+--- a/src/tcp_input.c
++++ b/src/tcp_input.c
+@@ -380,7 +380,8 @@ findso:
+      */
+     if (so == NULL) {
+         /* TODO: IPv6 */
+-        if (slirp->restricted) {
++        if (slirp->restricted ||
++            (af == AF_INET && guestfwd_closes(slirp, ti->ti_dst))) {
+             /* Any hostfwds will have an existing socket, so we only get here
+              * for non-hostfwd connections. These should be dropped, unless it
+              * happens to be a guestfwd.
+@@ -597,9 +598,7 @@ findso:
+          * tcp_ctl once connected, otherwise connect
+          */
+         /* TODO: IPv6 */
+-        if (af == AF_INET &&
+-            (so->so_faddr.s_addr & slirp->vnetwork_mask.s_addr) ==
+-                slirp->vnetwork_addr.s_addr) {
++        if (af == AF_INET) {
+             /* May be an add exec */
+             for (ex_ptr = slirp->guestfwd_list; ex_ptr;
+                  ex_ptr = ex_ptr->ex_next) {
+diff --git a/test/guestfwdoutsidetest.c b/test/guestfwdoutsidetest.c
+new file mode 100644
+index 0000000..de79a9f
+--- /dev/null
++++ b/test/guestfwdoutsidetest.c
+@@ -0,0 +1,552 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++/*
++ * A guest forwarding rule for an address outside of the virtual network: the
++ * guest reaches the rule, and nothing else that it sends to that address
++ * leaves the host, while every other address stays as it was.
++ *
++ * connect() and sendto() are this file's own, for libslirp too. They note
++ * where libslirp would send and send nothing, so no packet leaves the machine
++ * that runs the test.
++ */
++
++#include <errno.h>
++#include <poll.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++
++#include "libslirp.h"
++
++#define TH_SYN 0x02
++#define TH_RST 0x04
++#define TH_ACK 0x10
++
++#define NAMED "169.254.169.254"
++#define NEIGHBOR "169.254.169.253"
++#define INSIDE "10.0.2.100"
++
++static const uint8_t guest_mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
++static const uint8_t host_mac[6] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
++static const uint8_t guest_ip[4] = { 10, 0, 2, 15 };
++
++static Slirp *slirp;
++
++/* Where libslirp last tried to send, and how often it did */
++static unsigned sent;
++static struct sockaddr_storage sent_to;
++
++/* What the guest got from the last frame it sent */
++static struct {
++    uint8_t tcp_flags;
++    uint32_t seq;
++    char data[64];
++    int icmp_type, icmp_code;
++    size_t icmp_quotes; /* the length in the IP header that an error quotes */
++    bool arp_reply;
++} got;
++
++/* What the guest sent to the rule */
++static char served[64];
++
++static void expect(bool ok, const char *what, const char *where)
++{
++    if (!ok) {
++        fprintf(stderr, "guestfwdoutsidetest: %s: %s\n", where, what);
++        exit(1);
++    }
++}
++
++static int note(const struct sockaddr *to, socklen_t len)
++{
++    memset(&sent_to, 0, sizeof(sent_to));
++    memcpy(&sent_to, to, len);
++    sent++;
++    errno = ENETUNREACH;
++    return -1;
++}
++
++int connect(int fd, const struct sockaddr *to, socklen_t len)
++{
++    return note(to, len);
++}
++
++ssize_t sendto(int fd, const void *buf, size_t n, int flags,
++               const struct sockaddr *to, socklen_t len)
++{
++    return note(to, len);
++}
++
++static uint32_t sum16(const uint8_t *p, size_t len, uint32_t sum)
++{
++    size_t i;
++
++    for (i = 0; i + 1 < len; i += 2) {
++        sum += (p[i] << 8) | p[i + 1];
++    }
++    if (i < len) {
++        sum += p[i] << 8;
++    }
++    return sum;
++}
++
++static void put16(uint8_t *at, uint16_t v)
++{
++    at[0] = v >> 8;
++    at[1] = v;
++}
++
++static void put32(uint8_t *at, uint32_t v)
++{
++    put16(at, v >> 16);
++    put16(at + 2, v);
++}
++
++static uint32_t get32(const uint8_t *at)
++{
++    return ((uint32_t)at[0] << 24) | (at[1] << 16) | (at[2] << 8) | at[3];
++}
++
++static void put_cksum(uint8_t *at, uint32_t sum)
++{
++    while (sum >> 16) {
++        sum = (sum & 0xffff) + (sum >> 16);
++    }
++    put16(at, ~sum);
++}
++
++static size_t eth_header(uint8_t *f, uint16_t type)
++{
++    memcpy(f, host_mac, 6);
++    memcpy(f + 6, guest_mac, 6);
++    put16(f + 12, type);
++    return 14;
++}
++
++static void guest_sends(const uint8_t *f, size_t len)
++{
++    memset(&got, 0, sizeof(got));
++    sent = 0;
++    slirp_input(slirp, f, len);
++}
++
++static void guest_arp(const char *target)
++{
++    uint8_t f[42] = { 0 };
++    size_t o = eth_header(f, 0x0806);
++
++    put16(f + o, 1);
++    put16(f + o + 2, 0x0800);
++    f[o + 4] = 6;
++    f[o + 5] = 4;
++    put16(f + o + 6, 1);
++    memcpy(f + o + 8, guest_mac, 6);
++    memcpy(f + o + 14, guest_ip, 4);
++    inet_pton(AF_INET, target, f + o + 24);
++    guest_sends(f, sizeof(f));
++}
++
++/* An IPv4 packet, or an IPv6 one if dst is an IPv6 address */
++static void guest_ip_packet(const char *dst, uint8_t proto, uint16_t frag,
++                            uint8_t *l4, size_t n, int cksum_at)
++{
++    uint8_t f[14 + 40 + 128] = { 0 };
++    bool v6 = strchr(dst, ':') != NULL;
++    size_t o = eth_header(f, v6 ? 0x86dd : 0x0800), addrs, hl;
++    uint32_t sum = 0;
++
++    if (v6) {
++        f[o] = 0x60;
++        put16(f + o + 4, n);
++        f[o + 6] = proto;
++        f[o + 7] = 64;
++        inet_pton(AF_INET6, "fec0::15", f + o + 8);
++        inet_pton(AF_INET6, dst, f + o + 24);
++        addrs = o + 8;
++        hl = 40;
++    } else {
++        f[o] = 0x45;
++        put16(f + o + 2, 20 + n);
++        put16(f + o + 4, 7);
++        put16(f + o + 6, frag);
++        f[o + 8] = 64;
++        f[o + 9] = proto;
++        memcpy(f + o + 12, guest_ip, 4);
++        inet_pton(AF_INET, dst, f + o + 16);
++        put_cksum(f + o + 10, sum16(f + o, 20, 0));
++        addrs = o + 12;
++        hl = 20;
++    }
++    if (cksum_at >= 0) {
++        if (proto != IPPROTO_ICMP) {
++            sum = sum16(f + addrs, v6 ? 32 : 8, proto + n);
++        }
++        put_cksum(l4 + cksum_at, sum16(l4, n, sum));
++    }
++    memcpy(f + o + hl, l4, n);
++    guest_sends(f, o + hl + n);
++}
++
++static void guest_tcp(const char *dst, uint16_t sport, uint16_t dport,
++                      uint8_t flags, uint32_t seq, uint32_t ack,
++                      const char *data)
++{
++    uint8_t t[20 + 64] = { 0 };
++
++    put16(t, sport);
++    put16(t + 2, dport);
++    put32(t + 4, seq);
++    put32(t + 8, ack);
++    t[12] = 5 << 4;
++    t[13] = flags;
++    put16(t + 14, 65535);
++    memcpy(t + 20, data, strlen(data));
++    guest_ip_packet(dst, IPPROTO_TCP, 0, t, 20 + strlen(data), 16);
++}
++
++static void guest_syn(const char *dst, uint16_t dport)
++{
++    static uint16_t sport = 40000;
++
++    guest_tcp(dst, sport++, dport, TH_SYN, 1000, 0, "");
++}
++
++static void guest_udp(const char *dst, uint16_t sport, uint16_t dport)
++{
++    uint8_t u[12] = { 0 };
++
++    put16(u, sport);
++    put16(u + 2, dport);
++    put16(u + 4, sizeof(u));
++    guest_ip_packet(dst, IPPROTO_UDP, 0, u, sizeof(u), 6);
++}
++
++/* The same in two fragments. The checksum is left out, as UDP allows */
++static void guest_udp_fragments(const char *dst)
++{
++    uint8_t u[16] = { 0 };
++
++    put16(u, 6000);
++    put16(u + 2, 123);
++    put16(u + 4, sizeof(u));
++    guest_ip_packet(dst, IPPROTO_UDP, 0x2000, u, 8, -1);
++    guest_ip_packet(dst, IPPROTO_UDP, 1, u + 8, 8, -1);
++}
++
++static void guest_ping(const char *dst)
++{
++    uint8_t p[16] = { 8 };
++
++    guest_ip_packet(dst, IPPROTO_ICMP, 0, p, sizeof(p), 2);
++}
++
++static slirp_ssize_t send_packet(const void *buf, size_t len, void *opaque)
++{
++    const uint8_t *f = buf, *t = f + 14 + (f[14] & 0xf) * 4;
++
++    if (f[12] == 0x08 && f[13] == 0x06) {
++        got.arp_reply = f[21] == 2;
++    } else if (f[12] == 0x08 && f[13] == 0x00 && f[23] == IPPROTO_ICMP) {
++        got.icmp_type = t[0];
++        got.icmp_code = t[1];
++        got.icmp_quotes = (t[10] << 8) | t[11];
++    } else if (f[12] == 0x08 && f[13] == 0x00 && f[23] == IPPROTO_TCP) {
++        size_t hl = (t[12] >> 4) * 4, n = ((f[16] << 8) | f[17]) - 20 - hl;
++
++        got.tcp_flags = t[13];
++        got.seq = get32(t + 4);
++        if (n && n < sizeof(got.data)) {
++            memcpy(got.data, t + hl, n);
++        }
++    }
++    return len;
++}
++
++static void guest_error(const char *msg, void *opaque)
++{
++}
++
++static int64_t clock_get_ns(void *opaque)
++{
++    struct timespec ts;
++
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
++static void *timer_new_opaque(SlirpTimerId id, void *cb_opaque, void *opaque)
++{
++    return malloc(1);
++}
++
++static void timer_free(void *timer, void *opaque)
++{
++    free(timer);
++}
++
++static void timer_mod(void *timer, int64_t expire_time, void *opaque)
++{
++}
++
++static void poll_socket(slirp_os_socket fd, void *opaque)
++{
++}
++
++static void notify(void *opaque)
++{
++}
++
++static const SlirpCb callbacks = {
++    .send_packet = send_packet,
++    .guest_error = guest_error,
++    .clock_get_ns = clock_get_ns,
++    .timer_new_opaque = timer_new_opaque,
++    .timer_free = timer_free,
++    .timer_mod = timer_mod,
++    .register_poll_socket = poll_socket,
++    .unregister_poll_socket = poll_socket,
++    .notify = notify,
++};
++
++static void start(bool restricted)
++{
++    SlirpConfig config = {
++        .version = SLIRP_CONFIG_VERSION_MAX,
++        .restricted = restricted,
++        .in_enabled = true,
++        .in6_enabled = true,
++        .vprefix_len = 64,
++        .disable_dns = true,
++    };
++
++    inet_pton(AF_INET, "10.0.2.0", &config.vnetwork);
++    inet_pton(AF_INET, "255.255.255.0", &config.vnetmask);
++    inet_pton(AF_INET, "10.0.2.2", &config.vhost);
++    inet_pton(AF_INET, "10.0.2.15", &config.vdhcp_start);
++    inet_pton(AF_INET, "10.0.2.3", &config.vnameserver);
++    inet_pton(AF_INET6, "fec0::", &config.vprefix_addr6);
++    inet_pton(AF_INET6, "fec0::2", &config.vhost6);
++    inet_pton(AF_INET6, "fec0::3", &config.vnameserver6);
++    slirp = slirp_new(&config, &callbacks, NULL);
++    expect(slirp != NULL, "slirp_new", "start");
++    guest_arp("10.0.2.2");
++}
++
++static slirp_ssize_t serve(const void *buf, size_t len, void *opaque)
++{
++    expect(len < sizeof(served), "too much data", "serve");
++    memset(served, 0, sizeof(served));
++    memcpy(served, buf, len);
++    return len;
++}
++
++static bool add_rule(const char *addr, int port)
++{
++    struct in_addr in;
++
++    inet_pton(AF_INET, addr, &in);
++    return slirp_add_guestfwd(slirp, serve, NULL, &in, port) == 0;
++}
++
++static bool went_to(const char *dst)
++{
++    uint8_t want[16] = { 0 };
++
++    if (sent == 0) {
++        return false;
++    }
++    if (strchr(dst, ':')) {
++        inet_pton(AF_INET6, dst, want);
++        return sent_to.ss_family == AF_INET6 &&
++               !memcmp(&((struct sockaddr_in6 *)&sent_to)->sin6_addr, want, 16);
++    }
++    inet_pton(AF_INET, dst, want);
++    return sent_to.ss_family == AF_INET &&
++           !memcmp(&((struct sockaddr_in *)&sent_to)->sin_addr, want, 4);
++}
++
++static void expect_open(const char *dst, uint16_t port, const char *where)
++{
++    guest_syn(dst, port);
++    expect(went_to(dst), "TCP does not leave", where);
++    guest_udp(dst, 5000, 123);
++    expect(went_to(dst), "UDP does not leave", where);
++    if (!strchr(dst, ':')) {
++        guest_udp_fragments(dst);
++        expect(went_to(dst), "fragmented UDP does not leave", where);
++        guest_ping(dst);
++        expect(went_to(dst), "a ping does not leave", where);
++    }
++}
++
++/* n is the size of the payload that the guest sent over IP */
++static bool unreachable(size_t n)
++{
++    return sent == 0 && got.icmp_type == 3 && got.icmp_code == 3 &&
++           got.icmp_quotes == 20 + n;
++}
++
++/* Every try ends at once, with an answer */
++static void expect_closed(const char *dst, uint16_t port, const char *where)
++{
++    guest_syn(dst, port);
++    expect(sent == 0, "TCP leaves", where);
++    expect(got.tcp_flags & TH_RST, "TCP is not reset", where);
++    guest_udp(dst, 5001, 123);
++    expect(unreachable(12), "UDP is not refused", where);
++    guest_udp_fragments(dst);
++    expect(unreachable(16), "fragmented UDP is not refused", where);
++    guest_ping(dst);
++    expect(unreachable(16), "a ping is not refused", where);
++}
++
++/* A connection to the rule, up to the guest's request; returns slirp's seq */
++static uint32_t request(const char *dst, uint16_t sport, const char *where)
++{
++    uint32_t seq;
++
++    guest_tcp(dst, sport, 80, TH_SYN, 1000, 0, "");
++    expect(got.tcp_flags == (TH_SYN | TH_ACK), "no connection", where);
++    seq = got.seq + 1;
++    served[0] = '\0';
++    guest_tcp(dst, sport, 80, TH_ACK, 1001, seq, "");
++    guest_tcp(dst, sport, 80, TH_ACK, 1001, seq, "GET");
++    expect(!strcmp(served, "GET"), "the request is not served", where);
++    expect(sent == 0, "the request leaves", where);
++    return seq;
++}
++
++static void expect_led(const char *dst, uint16_t sport, const char *where)
++{
++    struct in_addr in;
++
++    request(dst, sport, where);
++    inet_pton(AF_INET, dst, &in);
++    expect(slirp_socket_can_recv(slirp, in, 80) > 0, "no room", where);
++    slirp_socket_recv(slirp, in, 80, (const uint8_t *)"200", 3);
++    expect(!strcmp(got.data, "200"), "no answer from the rule", where);
++}
++
++static void test_rules(void)
++{
++    static const char *const refused[] = { "127.0.0.1", "224.0.0.1", "240.0.0.1",
++                                           "255.255.255.255" };
++    size_t i;
++
++    start(false);
++    expect(add_rule(NAMED, 80), "a rule is refused", "rules");
++    expect(!add_rule(NAMED, 80), "a second rule for a port", "rules");
++    expect(add_rule(NAMED, 81), "a rule for another port is refused", "rules");
++    for (i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
++        expect(!add_rule(refused[i], 80), "a rule is accepted", refused[i]);
++    }
++    slirp_cleanup(slirp);
++}
++
++static void test_no_rule(void)
++{
++    start(false);
++    expect_open(NAMED, 80, "no rule");
++    expect_open("::ffff:" NAMED, 80, "no rule, mapped");
++    guest_arp(NAMED);
++    expect(!got.arp_reply, "ARP is answered", "no rule");
++    slirp_cleanup(slirp);
++}
++
++static void test_outside(bool restricted, const char *where)
++{
++    struct in_addr in;
++
++    start(restricted);
++    add_rule(NAMED, 80);
++    expect_led(NAMED, 7000, where);
++    expect_closed(NAMED, 81, where);
++    guest_arp(NAMED);
++    expect(got.arp_reply, "ARP is not answered", where);
++    guest_arp(NEIGHBOR);
++    expect(!got.arp_reply, "a neighbor's ARP is answered", where);
++    if (!restricted) {
++        /* The rule's port too: IPv6 has no guest forwarding rules */
++        guest_syn("::ffff:" NAMED, 80);
++        expect(sent == 0, "mapped TCP leaves", where);
++        guest_udp("::ffff:" NAMED, 5002, 123);
++        expect(sent == 0, "mapped UDP leaves", where);
++
++        expect_open(NEIGHBOR, 80, "a neighbor");
++        expect_open("::ffff:" NEIGHBOR, 80, "a neighbor, mapped");
++        expect_open("fd00:ec2::254", 80, "IPv6");
++        /* From the port that a socket for the neighbor now holds */
++        guest_udp(NAMED, 5000, 123);
++        expect(unreachable(12), "UDP from a used port is not refused", where);
++
++        inet_pton(AF_INET, NAMED, &in);
++        slirp_remove_guestfwd(slirp, in, 80);
++        expect_open(NAMED, 81, "the rule is gone");
++    }
++    slirp_cleanup(slirp);
++}
++
++/* An address of the network is not closed by its rules, as ever */
++static void test_inside(void)
++{
++    start(false);
++    add_rule(INSIDE, 80);
++    expect_led(INSIDE, 7000, "inside");
++    expect_open(INSIDE, 81, "inside");
++    slirp_cleanup(slirp);
++}
++
++static struct {
++    uint8_t data[1 << 20];
++    size_t len, at;
++} state;
++
++static slirp_ssize_t state_write(const void *buf, size_t len, void *opaque)
++{
++    expect(state.len + len <= sizeof(state.data), "too large", "state");
++    memcpy(state.data + state.len, buf, len);
++    state.len += len;
++    return len;
++}
++
++static slirp_ssize_t state_read(void *buf, size_t len, void *opaque)
++{
++    expect(state.at + len <= state.len, "too short", "state");
++    memcpy(buf, state.data + state.at, len);
++    state.at += len;
++    return len;
++}
++
++static void test_state(void)
++{
++    uint32_t seq;
++
++    start(false);
++    add_rule(NAMED, 80);
++    seq = request(NAMED, 7000, "before the save");
++    expect(slirp_state_save(slirp, state_write, NULL) == 0, "save", "state");
++    slirp_cleanup(slirp);
++
++    start(false);
++    add_rule(NAMED, 80);
++    expect(slirp_state_load(slirp, slirp_state_version(), state_read, NULL) == 0,
++           "a connection to the rule is refused", "state");
++    guest_tcp(NAMED, 7000, 80, TH_ACK, 1004, seq, "more");
++    expect(!strcmp(served, "more"), "the connection is lost", "state");
++    slirp_cleanup(slirp);
++}
++
++int main(void)
++{
++    test_rules();
++    test_no_rule();
++    test_outside(false, "outside");
++    test_outside(true, "outside, restricted");
++    test_inside();
++    test_state();
++    return 0;
++}
