@@ -58,3 +58,4 @@
 0072-vfio-user-end-requests.patch
 0073-vfio-user-half-reply.patch
 0074-vfio-user-memory-change.patch
+0075-migration-object-release.patch
