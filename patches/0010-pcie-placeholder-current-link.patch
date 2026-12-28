@@ -20,25 +20,27 @@ capability.
 Add link-speed-current and link-width-current. They set LnkSta only;
 LnkCap and LnkCap2 still follow link-speed and link-width. Unset, each
 equals its capability, so existing command lines are unchanged. A
-current value above the capability is refused. A downstream port above
-the placeholder reflects the degraded LnkSta through
-pcie_sync_bridge_lnk(), as it would on hardware.
+current value above the capability is refused, but for 64GT/s and x32,
+which stand for unset. A downstream port above the placeholder reflects
+the degraded LnkSta through pcie_sync_bridge_lnk(), as it would on
+hardware.
 
-The properties have no default and 0 stands for unset; realize resolves
-it before the PF and VF paths split, because the link property getters
-abort on 0 and the VFs are instances of the same type.
+Those two are the properties' defaults, as 0 cannot stand for unset: the
+link property getters abort on 0, and QEMU's own qom-test reads the
+properties of every type before realize. Realize resolves them before
+the PF and VF paths split, as the VFs are instances of the same type.
 
 The qtest checks the set, unset and width-only cases, reads the
-property back, reads the properties of every instance with VFs enabled,
-and refuses a current speed or width above the capability and a value
-outside the enum.
+property back, reads the properties of all types before realize and of
+every instance with VFs enabled, and refuses a current speed or width
+above the capability and a value outside the enum.
 ---
- hw/misc/pcie-placeholder.c          | 25 +++++++++++
- tests/qtest/pcie-placeholder-test.c | 67 +++++++++++++++++++++++++++++
- 2 files changed, 92 insertions(+)
+ hw/misc/pcie-placeholder.c          | 23 +++++++++
+ tests/qtest/pcie-placeholder-test.c | 77 +++++++++++++++++++++++++++++
+ 2 files changed, 100 insertions(+)
 
 diff --git a/hw/misc/pcie-placeholder.c b/hw/misc/pcie-placeholder.c
-index 2a5c055..ad811e4 100644
+index 2a5c055..5ae4c1f 100644
 --- a/hw/misc/pcie-placeholder.c
 +++ b/hw/misc/pcie-placeholder.c
 @@ -49,6 +49,8 @@ struct PCIePlaceholderState {
@@ -78,34 +80,32 @@ index 2a5c055..ad811e4 100644
  {
      PCIePlaceholderState *s = PCIE_PLACEHOLDER(dev);
  
-+    /* Unset (0) means the capability. The property getters reject 0. */
-+    if (!s->cur_speed) {
++    /* Unset, which is the highest value, means the capability. */
++    if (s->cur_speed == QEMU_PCI_EXP_LNK_64GT) {
 +        s->cur_speed = s->speed;
 +    }
-+    if (!s->cur_width) {
++    if (s->cur_width == QEMU_PCI_EXP_LNK_X32) {
 +        s->cur_width = s->width;
 +    }
      if (pci_is_vf(dev)) {
          placeholder_realize_vf(dev, errp);
      } else if (!placeholder_realize_pf(dev, errp)) {
-@@ -283,6 +302,12 @@ static const Property placeholder_properties[] = {
+@@ -283,6 +302,10 @@ static const Property placeholder_properties[] = {
                                  PCIE_LINK_SPEED_2_5),
      DEFINE_PROP_PCIE_LINK_WIDTH("link-width", PCIePlaceholderState, width,
                                  PCIE_LINK_WIDTH_1),
-+    DEFINE_PROP_SIGNED_NODEFAULT("link-speed-current", PCIePlaceholderState,
-+                                 cur_speed, qdev_prop_pcie_link_speed,
-+                                 PCIExpLinkSpeed),
-+    DEFINE_PROP_SIGNED_NODEFAULT("link-width-current", PCIePlaceholderState,
-+                                 cur_width, qdev_prop_pcie_link_width,
-+                                 PCIExpLinkWidth),
++    DEFINE_PROP_PCIE_LINK_SPEED("link-speed-current", PCIePlaceholderState,
++                                cur_speed, PCIE_LINK_SPEED_64),
++    DEFINE_PROP_PCIE_LINK_WIDTH("link-width-current", PCIePlaceholderState,
++                                cur_width, PCIE_LINK_WIDTH_32),
      DEFINE_PROP_UINT16("sriov-total-vfs", PCIePlaceholderState, total_vfs, 0),
      DEFINE_PROP_UINT16("sriov-vf-device-id", PCIePlaceholderState,
                         vf_device_id, 0),
 diff --git a/tests/qtest/pcie-placeholder-test.c b/tests/qtest/pcie-placeholder-test.c
-index e662924..8f8368e 100644
+index e662924..1058efe 100644
 --- a/tests/qtest/pcie-placeholder-test.c
 +++ b/tests/qtest/pcie-placeholder-test.c
-@@ -134,6 +134,44 @@ static void test_identity(void)
+@@ -134,6 +134,53 @@ static void test_identity(void)
      unlink(path);
  }
  
@@ -147,10 +147,19 @@ index e662924..8f8368e 100644
 +    qtest_quit(qts);
 +}
 +
++/* Any type can be asked for its properties before it is realized. */
++static void test_unrealized(void)
++{
++    QTestState *qts = qtest_init("-machine none");
++
++    qtest_qom_tests(qts);
++    qtest_quit(qts);
++}
++
  static void test_bare(void)
  {
      QTestState *qts = start("");
-@@ -177,6 +215,24 @@ static uint32_t vf_class(QTestState *qts, int n)
+@@ -177,6 +224,24 @@ static uint32_t vf_class(QTestState *qts, int n)
      return qtest_readl(qts, ecam(PF + n, PCI_CLASS_REVISION));
  }
  
@@ -175,7 +184,7 @@ index e662924..8f8368e 100644
  static void test_sriov(void)
  {
      QTestState *qts = start(",class-code=0x020000,revision=0x05,"
-@@ -294,12 +350,23 @@ static void test_bad_properties(void)
+@@ -294,12 +359,24 @@ static void test_bad_properties(void)
      plug_fails("{" IDS ", 'bar0-size': 100}", "bar0-size");
      plug_fails("{" IDS ", 'class-code': 16777216}", "class-code");
      plug_fails("{" IDS ", 'vpd-file': '/nonexistent'}", "vpd-file");
@@ -196,6 +205,7 @@ index e662924..8f8368e 100644
      qtest_add_func("/pcie-placeholder/identity", test_identity);
 +    qtest_add_func("/pcie-placeholder/link-current", test_link_current);
 +    qtest_add_func("/pcie-placeholder/link-current-vf", test_link_current_vf);
++    qtest_add_func("/pcie-placeholder/unrealized", test_unrealized);
      qtest_add_func("/pcie-placeholder/bare", test_bare);
      qtest_add_func("/pcie-placeholder/bar0", test_bar0);
      qtest_add_func("/pcie-placeholder/sriov", test_sriov);
