@@ -52,3 +52,4 @@
 0056-vfio-user-block-cpr.patch
 0057-pcie-root-port-old-names.patch
 0058-guestfwd-connect.patch
+0059-aspeed-lpc-snoop.patch

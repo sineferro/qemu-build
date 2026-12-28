@@ -57,6 +57,7 @@ message says what it changes and why. A number that is missing is that of a patc
 | `0056` | The CPR modes of migration (`cpr-reboot`, `cpr-transfer`, `cpr-exec`) stay blocked for `vfio-user-pci` devices, as in 11.2.0, though `0050` lets the normal mode through |
 | `0057` | `pcie-root-port` takes `x-speed` and `x-width`, the names before 11.2.0, as well as `speed` and `width` |
 | `0058` | A guest forwarding rule can lead to a unix socket, with a connection of its own for each connection of the guest: `guestfwd=tcp:ADDRESS:PORT-connect:PATH`. QEMU starts nothing for it, so it works under `-sandbox on,spawn=deny`, where `cmd:` does not |
+| `0059` | The snoop channels of the Aspeed LPC block: a BMC gets its host's POST codes from a program outside QEMU, which writes each byte to the property `snoop0` or `snoop1` of the block (`/machine/soc/lpc`) over QMP. The property reads 1 until the firmware has taken the byte; only then may the next one be written |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 | `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
@@ -451,7 +452,7 @@ details go to `logs/smoke-<tag>.log`. It checks:
 - x86_64 OVMF on q35 with a virtio-net NIC, a virtio-rng device, and IPv4 and IPv6
   PXE turned off reaches HTTP boot (`>>Start HTTP Boot over IPv4` on serial);
 - QEMU's own qtests `aspeed_gpio-test` and `aspeed_lpc-test` (arm; the latter is added
-  by the KCS patch), `ipmi-kcs-test` (x86_64), `pcie-placeholder-test` (x86_64, added by the
+  by the KCS patch and extended by the snoop patch), `ipmi-kcs-test` (x86_64), `pcie-placeholder-test` (x86_64, added by the
   PCIe placeholder patch), `xio3130-test` (x86_64, added by the switch-port link patch),
   `pcie-sriov-test` (x86_64, added by the SR-IOV load patch), `vfio-user-test` (x86_64 on Linux,
   added by the vfio-user patches, with a small server of its own),

@@ -1,0 +1,728 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Mon, 28 Dec 2026 12:37:15 -0500
+Subject: [PATCH] hw/misc/aspeed_lpc: Model the POST code snoop channels
+
+The LPC block of the Aspeed SoCs can watch two I/O ports of the host,
+usually 0x80 and 0x81, for the POST codes that its firmware writes there.
+SNPWADR holds the port numbers, SNPWDR the last byte of each, HICR5 the
+enables of the channels and of their interrupts, and HICR6 a status bit
+each, which the BMC writes with 1 to clear. On the AST2600 and AST1030
+the channels have an interrupt of their own, 144; on the AST2400 and
+AST2500 they share the one of the LPC block. Linux drives them with
+aspeed-lpc-snoop and hands each byte to user space.
+
+QEMU stores these registers and does nothing with them. No byte can
+arrive, no interrupt is raised, and a 1 written to a status bit sets it.
+
+Model the channels, and let something outside the guest play the host
+over QMP, as with the KCS registers. Two more QOM properties of the block,
+snoop0 and snoop1, stand for the host's side of a channel:
+
+- A write is the host's byte at the port that the channel watches. The
+  port number is the firmware's choice and is not looked at.
+- A read is 1 while the BMC is not done with the byte, else 0. The host
+  waits for 0 before the next byte, as it waits for IBF on a KCS channel.
+  A host on hardware does not wait. Its writes are far apart for the BMC,
+  though, which those of a program over QMP need not be.
+
+The BMC is done with a byte once it has read SNPWDR and cleared the
+status bit, in either order. Linux clears the bit first and reads second,
+so the clear alone must not let the next byte in: it would take the place
+of the one not read yet, and be seen twice. Other drivers, such as
+Aspeed's for Zephyr, read first and would clear the new byte's status.
+
+SNPWDR holds both channels' bytes and Linux reads it once for both. A
+host that uses both channels waits for both before it writes to either.
+
+HICRB bits 14 and 15, reserved on the AST2400, let the block answer the
+host's cycle. The byte is taken either way, so they stay plain storage.
+
+No public source says the following, so these are choices:
+
+- A byte to a channel that is off is lost, and the write succeeds. The
+  property of a channel that is off reads 0, even if a byte was left.
+- A byte written while another is pending takes its place, as there is
+  one latch for each channel. The BMC then sees one byte, the newer.
+- The status bit is set with the channel's interrupt disabled too, and
+  the interrupt follows if it is enabled later.
+- SNPWDR is read-only to the BMC.
+
+A reset clears all of it and lowers the interrupt. Which bytes were not
+read yet is migrated in a subsection, so a machine without one migrates
+to and from a QEMU without this patch.
+
+The AST2700 has the same registers, but QEMU has no LPC block in its
+model of that SoC, and this does not add one.
+
+The qtest plays both sides on the AST2600 and, for the shared interrupt,
+on the AST2400 and AST2500.
+---
+ hw/arm/aspeed_ast10x0.c       |   5 +
+ hw/arm/aspeed_ast2400.c       |   3 +
+ hw/arm/aspeed_ast2600.c       |   5 +
+ hw/misc/aspeed_lpc.c          | 109 +++++++++++
+ include/hw/arm/aspeed_soc.h   |   1 +
+ include/hw/misc/aspeed_lpc.h  |   7 +-
+ tests/qtest/aspeed_lpc-test.c | 326 +++++++++++++++++++++++++++++++++-
+ 7 files changed, 454 insertions(+), 2 deletions(-)
+
+diff --git a/hw/arm/aspeed_ast10x0.c b/hw/arm/aspeed_ast10x0.c
+index 0790859..f746e89 100644
+--- a/hw/arm/aspeed_ast10x0.c
++++ b/hw/arm/aspeed_ast10x0.c
+@@ -91,6 +91,7 @@ static const int aspeed_soc_ast1030_irqmap[] = {
+     [ASPEED_DEV_I3C]       = 102, /* 102 -> 105 */
+     [ASPEED_DEV_I2C]       = 110, /* 110 ~ 123 */
+     [ASPEED_DEV_KCS]       = 138, /* 138 -> 142 */
++    [ASPEED_DEV_LPC_SNOOP] = 144,
+     [ASPEED_DEV_UDC]       = 9,
+     [ASPEED_DEV_SGPIOM0]   = 51,
+     [ASPEED_DEV_JTAG0]     = 27,
+@@ -440,6 +441,10 @@ static void aspeed_soc_ast1030_realize(DeviceState *dev_soc, Error **errp)
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->lpc), 1 + aspeed_lpc_kcs_4,
+                        qdev_get_gpio_in(DEVICE(&a->armv7m),
+                                 sc->irqmap[ASPEED_DEV_KCS] + aspeed_lpc_kcs_4));
++
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->lpc), 1 + aspeed_lpc_snoop,
++                       qdev_get_gpio_in(DEVICE(&a->armv7m),
++                                        sc->irqmap[ASPEED_DEV_LPC_SNOOP]));
+ }
+ 
+ static void aspeed_soc_ast1060_realize(DeviceState *dev_soc, Error **errp)
+diff --git a/hw/arm/aspeed_ast2400.c b/hw/arm/aspeed_ast2400.c
+index 9213ae4..f9fd20d 100644
+--- a/hw/arm/aspeed_ast2400.c
++++ b/hw/arm/aspeed_ast2400.c
+@@ -530,6 +530,9 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->lpc), 1 + aspeed_lpc_kcs_4,
+                        qdev_get_gpio_in(DEVICE(&s->lpc), aspeed_lpc_kcs_4));
+ 
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->lpc), 1 + aspeed_lpc_snoop,
++                       qdev_get_gpio_in(DEVICE(&s->lpc), aspeed_lpc_snoop));
++
+     /* HACE */
+     object_property_set_link(OBJECT(&s->hace), "dram", OBJECT(s->dram_mr),
+                              &error_abort);
+diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
+index b19b409..29482cb 100644
+--- a/hw/arm/aspeed_ast2600.c
++++ b/hw/arm/aspeed_ast2600.c
+@@ -146,6 +146,7 @@ static const int aspeed_soc_ast2600_irqmap[] = {
+     [ASPEED_DEV_ETH3]      = 32,
+     [ASPEED_DEV_ETH4]      = 33,
+     [ASPEED_DEV_KCS]       = 138,   /* 138 -> 142 */
++    [ASPEED_DEV_LPC_SNOOP] = 144,
+     [ASPEED_DEV_DP]        = 62,
+     [ASPEED_DEV_FSI1]      = 100,
+     [ASPEED_DEV_FSI2]      = 101,
+@@ -843,6 +844,10 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+                        qdev_get_gpio_in(DEVICE(&a->a7mpcore),
+                                 sc->irqmap[ASPEED_DEV_KCS] + aspeed_lpc_kcs_4));
+ 
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->lpc), 1 + aspeed_lpc_snoop,
++                       qdev_get_gpio_in(DEVICE(&a->a7mpcore),
++                                        sc->irqmap[ASPEED_DEV_LPC_SNOOP]));
++
+     /* HACE */
+     object_property_set_link(OBJECT(&s->hace), "dram", OBJECT(s->dram_mr),
+                              &error_abort);
+diff --git a/hw/misc/aspeed_lpc.c b/hw/misc/aspeed_lpc.c
+index 9b39be1..84ab39f 100644
+--- a/hw/misc/aspeed_lpc.c
++++ b/hw/misc/aspeed_lpc.c
+@@ -45,9 +45,15 @@
+ #define STR2                 TO_REG(0x40)
+ #define STR3                 TO_REG(0x44)
+ #define HICR5                TO_REG(0x80)
++#define   HICR5_EN_SNPW(ch)      BIT((ch) * 2)
++#define   HICR5_ENINT_SNPW(ch)   BIT((ch) * 2 + 1)
+ #define HICR6                TO_REG(0x84)
++#define   HICR6_STR_SNPW(ch)     BIT(ch)
++#define   HICR6_STR_MASK         (HICR6_STR_SNPW(0) | HICR6_STR_SNPW(1))
+ #define HICR7                TO_REG(0x88)
+ #define HICR8                TO_REG(0x8C)
++#define SNPWADR              TO_REG(0x90)
++#define SNPWDR               TO_REG(0x94)
+ #define HICRB                TO_REG(0x100)
+ #define   HICRB_IBFIE4       BIT(1)
+ #define   HICRB_LPC4E        BIT(0)
+@@ -303,6 +309,60 @@ static void aspeed_kcs_set_register_property(Object *obj,
+     }
+ }
+ 
++static void aspeed_snoop_update_irq(AspeedLPCState *s)
++{
++    bool level = false;
++
++    for (int ch = 0; ch < ASPEED_LPC_NR_SNOOP; ch++) {
++        level |= (s->regs[HICR5] & HICR5_ENINT_SNPW(ch)) &&
++                 (s->regs[HICR6] & HICR6_STR_SNPW(ch));
++    }
++
++    qemu_set_irq(s->subdevice_irqs[aspeed_lpc_snoop], level);
++}
++
++static void aspeed_snoop_get_property(Object *obj, Visitor *v,
++                                      const char *name, void *opaque,
++                                      Error **errp)
++{
++    AspeedLPCState *s = ASPEED_LPC(obj);
++    unsigned int ch = GPOINTER_TO_UINT(opaque);
++    uint8_t val;
++
++    /*
++     * A driver may acknowledge the byte before or after it reads it.  Either
++     * way a new byte in between would be lost or taken twice, so the host has
++     * to wait for both.
++     */
++    val = (s->regs[HICR5] & HICR5_EN_SNPW(ch)) &&
++          ((s->regs[HICR6] & HICR6_STR_SNPW(ch)) ||
++           (s->snoop_unread & BIT(ch)));
++
++    visit_type_uint8(v, name, &val, errp);
++}
++
++static void aspeed_snoop_set_property(Object *obj, Visitor *v,
++                                      const char *name, void *opaque,
++                                      Error **errp)
++{
++    AspeedLPCState *s = ASPEED_LPC(obj);
++    unsigned int ch = GPOINTER_TO_UINT(opaque);
++    uint8_t val;
++
++    if (!visit_type_uint8(v, name, &val, errp)) {
++        return;
++    }
++
++    if (!(s->regs[HICR5] & HICR5_EN_SNPW(ch))) {
++        return;
++    }
++
++    s->regs[SNPWDR] = deposit32(s->regs[SNPWDR], ch * 8, 8, val);
++    s->regs[HICR6] |= HICR6_STR_SNPW(ch);
++    s->snoop_unread |= BIT(ch);
++    aspeed_snoop_update_irq(s);
++}
++
+ static void aspeed_lpc_set_irq(void *opaque, int irq, int level)
+ {
+     AspeedLPCState *s = (AspeedLPCState *)opaque;
+@@ -347,6 +407,9 @@ static uint64_t aspeed_lpc_read(void *opaque, hwaddr offset, unsigned size)
+         s->regs[channel->str] &= ~STR_IBF;
+         break;
+     }
++    case SNPWDR:
++        s->snoop_unread = 0;
++        break;
+     default:
+         break;
+     }
+@@ -375,6 +438,20 @@ static void aspeed_lpc_write(void *opaque, hwaddr offset, uint64_t data,
+     case ODR4:
+         s->regs[aspeed_kcs_get_channel_by_register(reg)->str] |= STR_OBF;
+         break;
++    case HICR5:
++        s->regs[HICR5] = data;
++        aspeed_snoop_update_irq(s);
++        return;
++    case HICR6:
++        /* The snoop status bits are write 1 to clear, the others plain */
++        s->regs[HICR6] = (data & ~HICR6_STR_MASK) |
++                         (s->regs[HICR6] & ~data & HICR6_STR_MASK);
++        aspeed_snoop_update_irq(s);
++        return;
++    case SNPWDR:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "%s: Write to read-only register SNPWDR\n", __func__);
++        return;
+     default:
+         break;
+     }
+@@ -397,10 +474,13 @@ static void aspeed_lpc_reset_hold(Object *obj, ResetType type)
+     AspeedLPCState *s = ASPEED_LPC(obj);
+ 
+     s->subdevice_irqs_pending = 0;
++    s->snoop_unread = 0;
+ 
+     memset(s->regs, 0, sizeof(s->regs));
+ 
+     s->regs[HICR7] = s->hicr7;
++
++    aspeed_snoop_update_irq(s);
+ }
+ 
+ static void aspeed_lpc_realize(DeviceState *dev, Error **errp)
+@@ -414,6 +494,7 @@ static void aspeed_lpc_realize(DeviceState *dev, Error **errp)
+     sysbus_init_irq(sbd, &s->subdevice_irqs[aspeed_lpc_kcs_3]);
+     sysbus_init_irq(sbd, &s->subdevice_irqs[aspeed_lpc_kcs_4]);
+     sysbus_init_irq(sbd, &s->subdevice_irqs[aspeed_lpc_ibt]);
++    sysbus_init_irq(sbd, &s->subdevice_irqs[aspeed_lpc_snoop]);
+ 
+     memory_region_init_io(&s->iomem, OBJECT(s), &aspeed_lpc_ops, s,
+             TYPE_ASPEED_LPC, 0x1000);
+@@ -461,8 +542,32 @@ static void aspeed_lpc_init(Object *obj)
+     object_property_add(obj, "str4", "uint32", &uint32_type_info,
+                         aspeed_kcs_get_register_property,
+                         aspeed_kcs_set_register_property, NULL, NULL);
++    object_property_add(obj, "snoop0", "uint8", &uint8_type_info,
++                        aspeed_snoop_get_property,
++                        aspeed_snoop_set_property, NULL, GUINT_TO_POINTER(0));
++    object_property_add(obj, "snoop1", "uint8", &uint8_type_info,
++                        aspeed_snoop_get_property,
++                        aspeed_snoop_set_property, NULL, GUINT_TO_POINTER(1));
+ }
+ 
++static bool aspeed_snoop_unread_needed(void *opaque)
++{
++    AspeedLPCState *s = opaque;
++
++    return s->snoop_unread;
++}
++
++static const VMStateDescription vmstate_aspeed_snoop_unread = {
++    .name = TYPE_ASPEED_LPC "/snoop-unread",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = aspeed_snoop_unread_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8(snoop_unread, AspeedLPCState),
++        VMSTATE_END_OF_LIST(),
++    }
++};
++
+ static const VMStateDescription vmstate_aspeed_lpc = {
+     .name = TYPE_ASPEED_LPC,
+     .version_id = 2,
+@@ -471,6 +576,10 @@ static const VMStateDescription vmstate_aspeed_lpc = {
+         VMSTATE_UINT32_ARRAY(regs, AspeedLPCState, ASPEED_LPC_NR_REGS),
+         VMSTATE_UINT32(subdevice_irqs_pending, AspeedLPCState),
+         VMSTATE_END_OF_LIST(),
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_aspeed_snoop_unread,
++        NULL
+     }
+ };
+ 
+diff --git a/include/hw/arm/aspeed_soc.h b/include/hw/arm/aspeed_soc.h
+index 64572a6..69d2a31 100644
+--- a/include/hw/arm/aspeed_soc.h
++++ b/include/hw/arm/aspeed_soc.h
+@@ -236,6 +236,7 @@ enum {
+     ASPEED_DEV_JTAG1,
+     ASPEED_DEV_KCS,
+     ASPEED_DEV_LPC,
++    ASPEED_DEV_LPC_SNOOP,
+     ASPEED_DEV_LTPI_CTRL1,
+     ASPEED_DEV_LTPI_CTRL2,
+     ASPEED_DEV_LTPI_IO0,
+diff --git a/include/hw/misc/aspeed_lpc.h b/include/hw/misc/aspeed_lpc.h
+index 64c1039..68cb5cb 100644
+--- a/include/hw/misc/aspeed_lpc.h
++++ b/include/hw/misc/aspeed_lpc.h
+@@ -23,9 +23,11 @@ enum aspeed_lpc_subdevice {
+     aspeed_lpc_kcs_3,
+     aspeed_lpc_kcs_4,
+     aspeed_lpc_ibt,
++    aspeed_lpc_snoop,
+ };
+ 
+-#define ASPEED_LPC_NR_SUBDEVS   5
++#define ASPEED_LPC_NR_SUBDEVS   6
++#define ASPEED_LPC_NR_SNOOP     2
+ 
+ typedef struct AspeedLPCState {
+     /* <private> */
+@@ -40,6 +42,9 @@ typedef struct AspeedLPCState {
+ 
+     uint32_t regs[ASPEED_LPC_NR_REGS];
+     uint32_t hicr7;
++
++    /* Snoop channels, one bit each, whose byte the BMC has not read */
++    uint8_t snoop_unread;
+ } AspeedLPCState;
+ 
+ #endif /* ASPEED_LPC_H */
+diff --git a/tests/qtest/aspeed_lpc-test.c b/tests/qtest/aspeed_lpc-test.c
+index 0a75890..69aacc4 100644
+--- a/tests/qtest/aspeed_lpc-test.c
++++ b/tests/qtest/aspeed_lpc-test.c
+@@ -1,5 +1,5 @@
+ /*
+- * QTest testcase for the host side of the ASPEED LPC KCS channels
++ * QTest testcase for the host side of the ASPEED LPC KCS and snoop channels
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+@@ -25,6 +25,21 @@
+ #define   STR_CMD_DATA      BIT(3)
+ #define   STR_STATE_MASK    0xc0
+ 
++#define LPC_HICR5           (LPC_BASE + 0x80)
++#define   HICR5_EN_SNP0W    BIT(0)
++#define   HICR5_ENINT_SNP0W BIT(1)
++#define   HICR5_EN_SNP1W    BIT(2)
++#define   HICR5_ENINT_SNP1W BIT(3)
++#define LPC_HICR6           (LPC_BASE + 0x84)
++#define   HICR6_STR_SNP0W   BIT(0)
++#define   HICR6_STR_SNP1W   BIT(1)
++#define   HICR6_CONFIG      (BIT(19) | BIT(20))
++#define LPC_SNPWADR         (LPC_BASE + 0x90)
++#define LPC_SNPWDR          (LPC_BASE + 0x94)
++#define LPC_HICRB           (LPC_BASE + 0x100)
++#define   HICRB_ENSNP0D     BIT(14)
++#define   HICRB_ENSNP1D     BIT(15)
++
+ #define LPC_PATH            "/machine/soc/lpc"
+ 
+ /* IPMI v2.0, section 9.10 */
+@@ -35,6 +50,8 @@
+     const char *machine;
+     const char *intc;
+     int kcs3_irq;
++    int snoop_irq;
++    bool has_hicrb;
+ } LpcSoC;
+ 
+ /* All of the LPC block shares one interrupt */
+@@ -42,18 +59,23 @@
+     .machine = "-machine palmetto-bmc",
+     .intc = "/machine/soc/vic",
+     .kcs3_irq = 8,
++    .snoop_irq = 8,
+ };
+ 
+ static const LpcSoC ast2500 = {
+     .machine = "-machine ast2500-evb",
+     .intc = "/machine/soc/vic",
+     .kcs3_irq = 8,
++    .snoop_irq = 8,
++    .has_hicrb = true,
+ };
+ 
+ static const LpcSoC ast2600 = {
+     .machine = "-machine ast2600-evb",
+     .intc = "/machine/soc/a7mpcore",
+     .kcs3_irq = 140,
++    .snoop_irq = 144,
++    .has_hicrb = true,
+ };
+ 
+ static QTestState *lpc_start(const LpcSoC *soc, const char *args)
+@@ -142,6 +164,286 @@
+     qtest_quit(s);
+ }
+ 
++/* Whether the host has to wait before it writes the next byte */
++static bool snoop_pending(QTestState *s, int ch)
++{
++    g_autofree char *prop = g_strdup_printf("snoop%d", ch);
++    QDict *r;
++    int64_t val;
++
++    r = qtest_qmp(s, "{ 'execute': 'qom-get', 'arguments': "
++                  "{ 'path': %s, 'property': %s } }", LPC_PATH, prop);
++    g_assert(qdict_haskey(r, "return"));
++    val = qdict_get_int(r, "return");
++    g_assert(val == 0 || val == 1);
++    qobject_unref(r);
++    return val;
++}
++
++static void host_post(QTestState *s, int ch, uint8_t byte)
++{
++    lpc_qom_set(s, ch ? "snoop1" : "snoop0", byte);
++}
++
++static bool snoop_irq(QTestState *s, const LpcSoC *soc)
++{
++    return qtest_get_irq(s, soc->snoop_irq);
++}
++
++/* As Linux's aspeed-lpc-snoop does it */
++static void bmc_enable(QTestState *s, const LpcSoC *soc, int ch,
++                       uint16_t port)
++{
++    uint32_t en = ch ? HICR5_EN_SNP1W | HICR5_ENINT_SNP1W
++                     : HICR5_EN_SNP0W | HICR5_ENINT_SNP0W;
++    uint32_t adr = qtest_readl(s, LPC_SNPWADR);
++
++    qtest_writel(s, LPC_HICR5, qtest_readl(s, LPC_HICR5) | en);
++    adr = deposit32(adr, ch * 16, 16, port);
++    qtest_writel(s, LPC_SNPWADR, adr);
++    g_assert_cmphex(qtest_readl(s, LPC_SNPWADR), ==, adr);
++    if (soc->has_hicrb) {
++        qtest_writel(s, LPC_HICRB, qtest_readl(s, LPC_HICRB) |
++                     (ch ? HICRB_ENSNP1D : HICRB_ENSNP0D));
++    }
++}
++
++/* The BMC is interrupted, acknowledges the byte, then reads it */
++static void bmc_take(QTestState *s, const LpcSoC *soc, int ch, uint8_t byte)
++{
++    uint32_t str = ch ? HICR6_STR_SNP1W : HICR6_STR_SNP0W;
++
++    g_assert_true(snoop_irq(s, soc));
++    g_assert_cmphex(qtest_readl(s, LPC_HICR6), ==, str);
++    qtest_writel(s, LPC_HICR6, str);
++    g_assert_cmphex(qtest_readl(s, LPC_HICR6), ==, 0);
++    g_assert_false(snoop_irq(s, soc));
++
++    /* A byte the host wrote now would take this one's place */
++    g_assert_true(snoop_pending(s, ch));
++    g_assert_cmphex(extract32(qtest_readl(s, LPC_SNPWDR), ch * 8, 8), ==,
++                    byte);
++    g_assert_false(snoop_pending(s, ch));
++}
++
++static void test_snoop_bytes(const void *opaque)
++{
++    const LpcSoC *soc = opaque;
++    QTestState *s = lpc_start(soc, "");
++
++    bmc_enable(s, soc, 0, 0x80);
++    bmc_enable(s, soc, 1, 0x81);
++    g_assert_false(snoop_pending(s, 0));
++    g_assert_false(snoop_irq(s, soc));
++
++    /* The same byte twice is two bytes */
++    host_post(s, 0, 0xa5);
++    g_assert_false(snoop_pending(s, 1));
++    bmc_take(s, soc, 0, 0xa5);
++    host_post(s, 0, 0xa5);
++    bmc_take(s, soc, 0, 0xa5);
++
++    host_post(s, 1, 0x5a);
++    g_assert_false(snoop_pending(s, 0));
++    bmc_take(s, soc, 1, 0x5a);
++
++    /* Each channel has its own latch and keeps the other's byte */
++    g_assert_cmphex(qtest_readl(s, LPC_SNPWDR), ==, 0x5aa5);
++
++    qtest_quit(s);
++}
++
++/* Channel 1 is written after the BMC looked at the status for channel 0 */
++static void test_snoop_both(const void *opaque)
++{
++    const LpcSoC *soc = opaque;
++    QTestState *s = lpc_start(soc, "");
++
++    bmc_enable(s, soc, 0, 0x80);
++    bmc_enable(s, soc, 1, 0x81);
++
++    host_post(s, 0, 0x11);
++    host_post(s, 1, 0x22);
++    qtest_writel(s, LPC_HICR6, HICR6_STR_SNP0W);
++    g_assert_cmphex(qtest_readl(s, LPC_SNPWDR), ==, 0x2211);
++
++    g_assert_false(snoop_pending(s, 0));
++    g_assert_true(snoop_pending(s, 1));
++    g_assert_true(snoop_irq(s, soc));
++    g_assert_cmphex(qtest_readl(s, LPC_HICR6), ==, HICR6_STR_SNP1W);
++
++    qtest_quit(s);
++}
++
++static void test_snoop_read_before_ack(void)
++{
++    QTestState *s = lpc_start(&ast2600, "");
++
++    bmc_enable(s, &ast2600, 0, 0x80);
++    host_post(s, 0, 0x33);
++    g_assert_cmphex(qtest_readl(s, LPC_SNPWDR), ==, 0x33);
++
++    /* The acknowledgement to come would clear the status of a new byte */
++    g_assert_true(snoop_pending(s, 0));
++    qtest_writel(s, LPC_HICR6, HICR6_STR_SNP0W);
++    g_assert_false(snoop_pending(s, 0));
++
++    qtest_quit(s);
++}
++
++static void test_snoop_overwrite(void)
++{
++    QTestState *s = lpc_start(&ast2600, "");
++
++    bmc_enable(s, &ast2600, 0, 0x80);
++    host_post(s, 0, 0x01);
++    host_post(s, 0, 0x02);
++    bmc_take(s, &ast2600, 0, 0x02);
++    g_assert_false(snoop_irq(s, &ast2600));
++
++    qtest_quit(s);
++}
++
++static void test_snoop_off(void)
++{
++    QTestState *s = lpc_start(&ast2600, "");
++
++    host_post(s, 0, 0x44);
++    g_assert_false(snoop_pending(s, 0));
++    g_assert_cmphex(qtest_readl(s, LPC_HICR6), ==, 0);
++    g_assert_cmphex(qtest_readl(s, LPC_SNPWDR), ==, 0);
++
++    /* The other channel's enable does not count, nor does the interrupt's */
++    qtest_writel(s, LPC_HICR5, HICR5_EN_SNP1W | HICR5_ENINT_SNP0W);
++    host_post(s, 0, 0x44);
++    g_assert_false(snoop_pending(s, 0));
++    g_assert_cmphex(qtest_readl(s, LPC_HICR6), ==, 0);
++    g_assert_false(snoop_irq(s, &ast2600));
++
++    /* A host does not wait for a channel that is turned off */
++    bmc_enable(s, &ast2600, 0, 0x80);
++    host_post(s, 0, 0x55);
++    g_assert_true(snoop_pending(s, 0));
++    qtest_writel(s, LPC_HICR5, 0);
++    g_assert_false(snoop_pending(s, 0));
++    g_assert_false(snoop_irq(s, &ast2600));
++
++    qtest_quit(s);
++}
++
++static void test_snoop_polled(void)
++{
++    QTestState *s = lpc_start(&ast2600, "");
++
++    qtest_writel(s, LPC_HICR5, HICR5_EN_SNP0W);
++    host_post(s, 0, 0x66);
++    g_assert_cmphex(qtest_readl(s, LPC_HICR6), ==, HICR6_STR_SNP0W);
++    g_assert_false(snoop_irq(s, &ast2600));
++
++    qtest_writel(s, LPC_HICR5, HICR5_EN_SNP0W | HICR5_ENINT_SNP0W);
++    g_assert_true(snoop_irq(s, &ast2600));
++
++    qtest_quit(s);
++}
++
++static void test_snoop_registers(void)
++{
++    QTestState *s = lpc_start(&ast2600, "");
++
++    /* The BMC can neither raise a status bit nor write the host's byte */
++    qtest_writel(s, LPC_HICR6, HICR6_CONFIG | HICR6_STR_SNP0W);
++    g_assert_cmphex(qtest_readl(s, LPC_HICR6), ==, HICR6_CONFIG);
++    qtest_writel(s, LPC_SNPWDR, 0xffff);
++    g_assert_cmphex(qtest_readl(s, LPC_SNPWDR), ==, 0);
++
++    /* A write of 0 to a status bit leaves it set */
++    bmc_enable(s, &ast2600, 0, 0x80);
++    host_post(s, 0, 0x77);
++    qtest_writel(s, LPC_HICR6, HICR6_CONFIG);
++    g_assert_cmphex(qtest_readl(s, LPC_HICR6), ==,
++                    HICR6_CONFIG | HICR6_STR_SNP0W);
++
++    qtest_quit(s);
++}
++
++static void test_snoop_reset(const void *opaque)
++{
++    const LpcSoC *soc = opaque;
++    QTestState *s = lpc_start(soc, "");
++
++    bmc_enable(s, soc, 0, 0x80);
++    host_post(s, 0, 0x88);
++    g_assert_true(snoop_irq(s, soc));
++
++    qtest_system_reset(s);
++
++    g_assert_false(snoop_irq(s, soc));
++    g_assert_false(snoop_pending(s, 0));
++    g_assert_cmphex(qtest_readl(s, LPC_HICR5), ==, 0);
++    g_assert_cmphex(qtest_readl(s, LPC_HICR6), ==, 0);
++    g_assert_cmphex(qtest_readl(s, LPC_SNPWADR), ==, 0);
++
++    /* Nothing of the byte is left once the firmware is up again */
++    bmc_enable(s, soc, 0, 0x80);
++    g_assert_false(snoop_pending(s, 0));
++    g_assert_cmphex(qtest_readl(s, LPC_SNPWDR), ==, 0);
++    host_post(s, 0, 0x99);
++    bmc_take(s, soc, 0, 0x99);
++
++    qtest_quit(s);
++}
++
++static void wait_migration(QTestState *s)
++{
++    g_autofree char *status = NULL;
++
++    do {
++        QDict *r = qtest_qmp(s, "{ 'execute': 'query-migrate' }");
++        QDict *ret = qdict_get_qdict(r, "return");
++
++        g_free(status);
++        status = g_strdup(qdict_get_try_str(ret, "status"));
++        qobject_unref(r);
++        g_assert_cmpstr(status, !=, "failed");
++        g_usleep(10 * 1000);
++    } while (g_strcmp0(status, "completed"));
++}
++
++/* Channel 0's byte is acknowledged but not read, channel 1's is neither */
++static void test_snoop_migrate(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("aspeed-lpc-XXXXXX", NULL);
++    g_autofree char *file = g_strdup_printf("%s/state", dir);
++    g_autofree char *uri = g_strdup_printf("file:%s", file);
++    QTestState *s = lpc_start(&ast2600, "");
++
++    bmc_enable(s, &ast2600, 0, 0x80);
++    bmc_enable(s, &ast2600, 1, 0x81);
++    host_post(s, 0, 0xaa);
++    qtest_writel(s, LPC_HICR6, HICR6_STR_SNP0W);
++    host_post(s, 1, 0xbb);
++    qtest_qmp_assert_success(s, "{ 'execute': 'migrate', "
++                             "'arguments': { 'uri': %s } }", uri);
++    wait_migration(s);
++    qtest_quit(s);
++
++    /* The interrupt controller saves the level of the line */
++    s = qtest_initf("%s -incoming defer", ast2600.machine);
++    qtest_qmp_assert_success(s, "{ 'execute': 'migrate-incoming', "
++                             "'arguments': { 'uri': %s } }", uri);
++    wait_migration(s);
++    g_assert_true(snoop_pending(s, 0));
++    g_assert_true(snoop_pending(s, 1));
++    g_assert_cmphex(qtest_readl(s, LPC_HICR6), ==, HICR6_STR_SNP1W);
++    g_assert_cmphex(qtest_readl(s, LPC_SNPWDR), ==, 0xbbaa);
++    g_assert_false(snoop_pending(s, 0));
++    g_assert_true(snoop_pending(s, 1));
++    qtest_quit(s);
++
++    unlink(file);
++    rmdir(dir);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -158,6 +460,28 @@
+                         test_kcs_get_device_id);
+     qtest_add_data_func("/ast2600/lpc/kcs/str_keeps_bmc_bits", &ast2600,
+                         test_kcs_str_keeps_bmc_bits);
++    qtest_add_data_func("/ast2400/lpc/snoop/bytes", &ast2400,
++                        test_snoop_bytes);
++    qtest_add_data_func("/ast2400/lpc/snoop/both", &ast2400, test_snoop_both);
++    qtest_add_data_func("/ast2400/lpc/snoop/reset", &ast2400,
++                        test_snoop_reset);
++    qtest_add_data_func("/ast2500/lpc/snoop/bytes", &ast2500,
++                        test_snoop_bytes);
++    qtest_add_data_func("/ast2500/lpc/snoop/both", &ast2500, test_snoop_both);
++    qtest_add_data_func("/ast2500/lpc/snoop/reset", &ast2500,
++                        test_snoop_reset);
++    qtest_add_data_func("/ast2600/lpc/snoop/bytes", &ast2600,
++                        test_snoop_bytes);
++    qtest_add_data_func("/ast2600/lpc/snoop/both", &ast2600, test_snoop_both);
++    qtest_add_data_func("/ast2600/lpc/snoop/reset", &ast2600,
++                        test_snoop_reset);
++    qtest_add_func("/ast2600/lpc/snoop/read_before_ack",
++                   test_snoop_read_before_ack);
++    qtest_add_func("/ast2600/lpc/snoop/overwrite", test_snoop_overwrite);
++    qtest_add_func("/ast2600/lpc/snoop/off", test_snoop_off);
++    qtest_add_func("/ast2600/lpc/snoop/polled", test_snoop_polled);
++    qtest_add_func("/ast2600/lpc/snoop/registers", test_snoop_registers);
++    qtest_add_func("/ast2600/lpc/snoop/migrate", test_snoop_migrate);
+ 
+     return g_test_run();
+ }
