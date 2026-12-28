@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Mon, 28 Dec 2026 13:40:17 -0500
+Subject: [PATCH] hw/vfio-user/proxy: do not set the error of a failed read
+ twice
+
+When the read of a message's header fails, qio_channel_readv_full() sets
+the error, and vfio_user_recv_hdr() then sets it again. The second
+error_setg_errno() aborts QEMU, by the assertion in error_setv() that no
+error is set yet.
+
+A read fails so when the server's end is closed with a part of what QEMU
+sent unread: a Unix socket gives ECONNRESET then, and not an end of
+file. A server that is ended while the guest's driver is at work thus
+takes the whole machine with it.
+
+Put the context in front of the error that is there. The other errors in
+hw/vfio-user are set once.
+
+A new case in the qtest has the server close the connection with a
+request half read, and the guest's reads fail from there on. Without
+this change QEMU aborts.
+---
+ hw/vfio-user/proxy.c         |  2 +-
+ tests/qtest/vfio-user-test.c | 58 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 59 insertions(+), 1 deletion(-)
+
+diff --git a/hw/vfio-user/proxy.c b/hw/vfio-user/proxy.c
+index ba29085..80c3f95 100644
+--- a/hw/vfio-user/proxy.c
++++ b/hw/vfio-user/proxy.c
+@@ -238,7 +238,7 @@ static int vfio_user_recv_hdr(VFIOUserProxy *proxy, Error **errp,
+     }
+ 
+     if (ret < 0) {
+-        error_setg_errno(errp, errno, "failed to read header");
++        error_prepend(errp, "failed to read header: ");
+         return -1;
+     } else if (ret == 0) {
+         error_setg(errp, "failed to read header: EOF");
+diff --git a/tests/qtest/vfio-user-test.c b/tests/qtest/vfio-user-test.c
+index 5d22880..3e1d89c 100644
+--- a/tests/qtest/vfio-user-test.c
++++ b/tests/qtest/vfio-user-test.c
+@@ -34,6 +34,12 @@
+ #define STATE_SIZE      40000
+ #define MAX_XFER        "16384"
+ 
++/* How a server ends at a request. */
++typedef enum End {
++    END_NOT,
++    END_UNREAD,     /* closed with a part of the request unread: a reset */
++} End;
++
+ /* A device that answers the client, in a thread, until the client leaves. */
+ typedef struct Server {
+     char *path;
+@@ -41,6 +47,7 @@ typedef struct Server {
+     GThread *thread;
+     uint32_t id;
+     int resets;
++    End end;
+     uint8_t config[PCIE_CONFIG_SPACE_SIZE];
+ 
+     uint64_t mig_flags;     /* 0: the server has no migration */
+@@ -229,6 +236,9 @@ static void *serve(void *opaque)
+     while (read_all(fd, hdr, sizeof(*hdr))) {
+         bool quiet = hdr->flags & VFIO_USER_NO_REPLY;
+ 
++        if (qatomic_read(&s->end) == END_UNREAD) {
++            break;
++        }
+         /* A region read's reply is larger than its request. */
+         g_assert_cmpuint(hdr->size, <=, 32 * KiB);
+         if (!read_all(fd, hdr + 1, hdr->size - sizeof(*hdr))) {
+@@ -705,6 +715,53 @@ static void test_no_migration(void)
+     rmdir(dir);
+ }
+ 
++/* A machine whose device waits for a reply as long as "timeout" says. */
++static QTestState *start_ending(Server *s, const char *dir, int timeout,
++                                bool queued)
++{
++    g_autofree char *more = g_strdup_printf(", 'x-msg-timeout': %d, "
++                                            "'x-send-queued': %s", timeout,
++                                            queued ? "true" : "false");
++    QTestState *qts;
++
++    server_start(s, dir, 0, PF_ID);
++    qts = qtest_initf("-M q35 -nodefaults "
++                      "-device pcie-root-port,id=rp,addr=04.0,chassis=1,slot=1 "
++                      "-device \"" DEVICE "\"", 0, "rp", "0.0", s->path, more);
++    enable_port(qts);
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_VENDOR_ID)), ==, PF_ID);
++    return qts;
++}
++
++/* The machine goes on without the server, and lets the device go. */
++static void stop_ending(QTestState *qts, Server *s, const char *dir)
++{
++    qtest_qmp_assert_success(qts, "{'execute': 'query-status'}");
++    unplug(qts, s);
++    qtest_quit(qts);
++    rmdir(dir);
++}
++
++/* The server ends at a read, which fails, as do those after it. */
++static void end_at_read(End end, int timeout, bool queued)
++{
++    g_autofree char *dir = g_dir_make_tmp("vfio-user-XXXXXX", NULL);
++    Server s;
++    QTestState *qts = start_ending(&s, dir, timeout, queued);
++
++    qatomic_set(&s.end, end);
++    for (int i = 0; i < 3; i++) {
++        g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_VENDOR_ID)), ==, ABSENT);
++    }
++    stop_ending(qts, &s, dir);
++}
++
++static void test_reset_by_server(void)
++{
++    end_at_read(END_UNREAD, 1000, false);
++    end_at_read(END_UNREAD, 1000, true);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -719,5 +776,6 @@ int main(int argc, char **argv)
+     qtest_add_func("/vfio-user/migrate-data-size", test_data_size);
+     qtest_add_func("/vfio-user/cpr", test_cpr);
+     qtest_add_func("/vfio-user/no-migration", test_no_migration);
++    qtest_add_func("/vfio-user/reset-by-server", test_reset_by_server);
+     return g_test_run();
+ }

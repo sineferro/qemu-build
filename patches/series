@@ -54,3 +54,4 @@
 0058-guestfwd-connect.patch
 0059-aspeed-lpc-snoop.patch
 0070-vfio-reset-handler.patch
+0071-vfio-user-error-set-twice.patch
