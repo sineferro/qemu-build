@@ -1,0 +1,2807 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Mon, 28 Dec 2026 12:43:05 -0500
+Subject: [PATCH] hw/misc: the eSPI controller of the AST2600, and espi-extern
+ as its host
+
+A server's chipset reaches its management controller over eSPI, the
+successor of LPC.  The AST2600 has the target's end of that link in a
+controller of its own.  QEMU has only an unimplemented region there, which
+reads as 0, so a driver finds a bus that never leaves reset, and nothing
+can tell the firmware that the host's power goes on or that its platform
+reset ends, nor hear of its boot, its warnings or its interrupts.
+
+Add the controller with its interrupts, the configuration registers of the
+link and the virtual wires channel, among them the 32 general purpose
+wires.  It acknowledges the reset warnings and tells the end of the boot by
+itself, which drivers leave to it.  It is reset by its line of the SCU,
+which a driver pulses at every release of the bus's reset to clear the
+controller.  The host does not see that, so what it has said is kept apart
+from the registers and outlasts the reset, and a counter tells of it.
+
+The host's end is an interface in the terms of the eSPI specification, so
+that other controllers can have it.  espi-extern gives it to a program
+outside QEMU, over a socket, in the manner of i2c-extern.  Virtual wires,
+the bus's reset and the configuration pass it as messages.  QEMU does not
+wait for the program: while it reads nothing or is not there, the wires
+hold their levels, and it is told the latest ones when it is back.
+
+The new qtest is the firmware and the host at once.  It covers the
+interrupts, the wires both ways, each of the resets, programs that leave,
+send wrong or cut messages, or do not read, and the migration of a
+controller that has no host.
+---
+ docs/system/arm/aspeed.rst            |    4 +-
+ docs/system/device-emulation.rst      |    1 +
+ docs/system/devices/espi-extern.rst   |  234 ++++++
+ hw/arm/Kconfig                        |    1 +
+ hw/arm/aspeed_ast2600.c               |   15 +
+ hw/misc/Kconfig                       |    3 +
+ hw/misc/aspeed_espi.c                 |  624 +++++++++++++++
+ hw/misc/aspeed_scu.c                  |    8 +
+ hw/misc/espi-extern.c                 |  460 +++++++++++
+ hw/misc/meson.build                   |    3 +
+ hw/misc/trace-events                  |   10 +
+ include/hw/arm/aspeed_soc.h           |    2 +
+ include/hw/misc/aspeed_espi.h         |   42 +
+ include/hw/misc/aspeed_scu.h          |    1 +
+ include/hw/misc/espi.h                |   68 ++
+ tests/qtest/aspeed-espi-extern-test.c | 1052 +++++++++++++++++++++++++
+ tests/qtest/meson.build               |    1 +
+ 17 files changed, 2528 insertions(+), 1 deletion(-)
+ create mode 100644 docs/system/devices/espi-extern.rst
+ create mode 100644 hw/misc/aspeed_espi.c
+ create mode 100644 hw/misc/espi-extern.c
+ create mode 100644 include/hw/misc/aspeed_espi.h
+ create mode 100644 include/hw/misc/espi.h
+ create mode 100644 tests/qtest/aspeed-espi-extern-test.c
+
+diff --git a/docs/system/arm/aspeed.rst b/docs/system/arm/aspeed.rst
+index a4ae9f4..dcca314 100644
+--- a/docs/system/arm/aspeed.rst
++++ b/docs/system/arm/aspeed.rst
+@@ -68,6 +68,8 @@ Supported devices
+  * PECI Controller (minimal)
+  * I3C Controller
+  * Internal Bridge Controller (SLI dummy)
++ * eSPI Controller (AST2600): virtual wires, with a host that a program outside
++   QEMU plays, see :doc:`../devices/espi-extern`
+ 
+ 
+ Missing devices
+@@ -82,7 +84,7 @@ Missing devices
+  * MCTP Controller
+  * Mailbox Controller
+  * Virtual UART
+- * eSPI Controller
++ * eSPI Controller (AST2500)
+ 
+ USB virtual hub
+ ---------------
+diff --git a/docs/system/device-emulation.rst b/docs/system/device-emulation.rst
+index f9bc925..11f8943 100644
+--- a/docs/system/device-emulation.rst
++++ b/docs/system/device-emulation.rst
+@@ -89,6 +89,7 @@ Emulated Devices
+    devices/ccid.rst
+    devices/cxl.rst
+    devices/emmc.rst
++   devices/espi-extern.rst
+    devices/i2c-extern.rst
+    devices/igb.rst
+    devices/ivshmem-flat.rst
+diff --git a/docs/system/devices/espi-extern.rst b/docs/system/devices/espi-extern.rst
+new file mode 100644
+index 0000000..3f32139
+--- /dev/null
++++ b/docs/system/devices/espi-extern.rst
+@@ -0,0 +1,234 @@
++eSPI host outside QEMU
++======================
++
++``espi-extern`` lets a program outside QEMU play the host's end of an eSPI
++link, whose other end is the eSPI controller of the machine's management
++controller (BMC). In a server that host is the chipset, which eSPI connects to
++the BMC in place of LPC.
++
++.. code-block:: console
++
++    -chardev socket,id=host0,path=host0.sock,server=on,wait=off
++    -device espi-extern,chardev=host0,target=/machine/soc/espi
++
++``target``
++    The eSPI controller, by its QOM path. On the machines with an AST2600 it is
++    ``/machine/soc/espi``. A controller has one ``espi-extern`` at most, each
++    with a socket chardev of its own. QEMU should be the server.
++
++Without the device, and until a program connects for the first time, the host is
++silent: the bus is in reset, and the firmware waits.
++
++QEMU has what is the controller's own: its registers, interrupts and memory
++accesses, and the rules of the link. What passes on the link goes over the
++socket, in the terms of the eSPI Interface Base Specification (Intel document
++841685), so that the program need not know the controller. The machine never
++waits for the program.
++
++Accesses to the BMC's I/O ports, such as KCS and POST codes, are not passed.
++They end in the controller's LPC block, which is a device of its own.
++
++Protocol
++--------
++
++This is version 1. Both ends send messages of this form, and all numbers are
++little endian:
++
++======  =====================================================
++Bytes   Meaning
++======  =====================================================
++0       Type, an ASCII letter
++1       0
++2-3     Length of the payload in bytes
++4-      Payload
++======  =====================================================
++
++====== ============= ========= ================================================
++Type   Sent by       Payload   Meaning
++====== ============= ========= ================================================
++``H``  both          4         Hello
++``S``  QEMU          20        State of the link
++``R``  the program   1         eSPI Reset#
++``C``  the program   6         Set a configuration register
++``V``  both          2 to 128  Virtual wires
++====== ============= ========= ================================================
++
++QEMU handles the messages in their order, each with all its effects before the
++next. What a message changes is told before the
++next message is handled, unless the program does not read: see `Slow programs`_.
++
++``H``: hello
++~~~~~~~~~~~~
++
++======  =====================================================
++Bytes   Meaning
++======  =====================================================
++0-3     Version of the protocol, 1
++======  =====================================================
++
++Each end sends it once, as the first message of a connection, without waiting
++for the other's. If the versions differ, the connection ends. The first four
++bytes will be the version in every version.
++
++``S``: state
++~~~~~~~~~~~~
++
++======  =====================================================
++Bytes   Meaning
++======  =====================================================
++0-3     Bit 0: Reset# is released. The other bits are 0.
++4-7     Configuration register 08h, general
++8-11    10h, peripheral channel
++12-15   20h, virtual wires channel
++16-19   Counter of the controller's resets by the BMC
++======  =====================================================
++
++The registers are what GET_CONFIGURATION reads, with the bits where the
++specification has them: what the controller is able to do, what the host has
++selected, and in bit 1 of a channel's register whether the firmware is ready
++for that channel. QEMU sends an ``S`` after the program's hello, whenever any of
++it changes, and as the answer to every ``R`` and ``C``, after it has taken
++effect. The answers to several messages may be one ``S``, if the program reads
++slowly.
++
++The counter goes up when the BMC restarts or its firmware resets the controller,
++also while no program is connected. Its value has no other meaning than that it
++differs from the last one. `Resets`_ says what such a reset does. The link does
++not show it, and a program that reads slowly would else miss it.
++
++``R``: Reset#
++~~~~~~~~~~~~~
++
++======  =====================================================
++Bytes   Meaning
++======  =====================================================
++0       0: Reset# is asserted. 1: it is released.
++======  =====================================================
++
++It is a level. Telling the level that is there already changes nothing.
++
++``C``: configuration
++~~~~~~~~~~~~~~~~~~~~
++
++======  =====================================================
++Bytes   Meaning
++======  =====================================================
++0-1     Offset of the register
++2-5     Value, as in SET_CONFIGURATION
++======  =====================================================
++
++Bits that are read-only are ignored. A value which selects something that the
++controller is not able to do changes nothing, nor does a register that is not in
++``S``, nor any while Reset# is asserted. The answer shows what is selected.
++
++As on hardware, a host first releases Reset#, reads what the controller is able
++to do, sets bit 0 of the channels it wants, and uses each once it is ready.
++
++``V``: virtual wires
++~~~~~~~~~~~~~~~~~~~~
++
++The payload is 1 to 64 groups of two bytes: the index, and the data, with the
++levels of the group's four wires in bits 3:0 and which of them are valid in bits
++7:4. The indexes and wires are those of the specification and, from 40h on, of
++the chipset.
++
++QEMU sends all the wires that the firmware drives when the channel begins to
++work, which is when Reset# is released and the channel is enabled and ready, and
++when a program connects. After that it sends the groups of which a level
++changed. A program that reads slowly also gets all of them after each reset that
++it has missed. The program sends the wires of the host in the same way. They have an
++effect while Reset# is released and the channel is enabled. An index that the
++controller does not have, or that is the firmware's, is ignored, as the
++specification asks. Index 0 and 1, the interrupts, are not sent by QEMU.
++
++These are the wires of the AST2600:
++
++===========  ===========  =====================================================
++Index        Driven by    Wires, from bit 0
++===========  ===========  =====================================================
++02h          the host     SLP_S3#, SLP_S4#, SLP_S5#
++03h          the host     SUS_STAT#, PLTRST#, OOB_RST_WARN
++04h          the BMC      OOB_RST_ACK, reserved, WAKE#, PME#
++05h          the BMC      BOOT_LOAD_DONE, ERROR_FATAL, ERROR_NONFATAL,
++                          BOOT_LOAD_STATUS
++06h          the BMC      SCI#, SMI#, RCIN#, HOST_RST_ACK
++07h          the host     HOST_RST_WARN, SMIOUT#, NMIOUT#
++40h          the BMC      SUS_ACK#
++41h          the host     SUS_WARN#
++80h-87h      either       The 32 general purpose wires, from bit 0 of 80h to bit
++                          3 of 87h. The firmware sets the direction of each.
++===========  ===========  =====================================================
++
++The indexes of the general purpose wires are an assumption: no public document
++says which ones the AST2600 uses, only that there are 32 wires. They are the
++first of those that the specification has for such wires. The firmware can let
++them lead to the chip's GPIO pins, and choose other groups; neither is modelled.
++
++The controller itself makes OOB_RST_ACK, HOST_RST_ACK and SUS_ACK# follow
++OOB_RST_WARN, HOST_RST_WARN and SUS_WARN#, also those that were there before the
++firmware was ready for the channel. It sets BOOT_LOAD_DONE and BOOT_LOAD_STATUS
++when the firmware is ready. The firmware may write all of them too.
++
++The group 07h is ignored while PLTRST# is asserted. So a program that tells all
++its wires again sends 03h, with PLTRST#, before 07h. The groups of one message
++count in their order.
++
++Resets
++------
++
++There are four, and each resets something else:
++
++=====================  ========================================================
++Reset                  What it does
++=====================  ========================================================
++Reset# asserted        The configuration and all wires go to their defaults.
++                       The firmware's settings stay. It gets an interrupt at the
++                       release.
++PLTRST# asserted       The wires of index 06h and 07h go to their defaults, and
++                       so does the configuration of the peripheral channel.
++A channel disabled     The wires keep their levels.
++The BMC restarts, or   The controller's registers and the wires that the BMC
++resets the controller  drives go to their defaults, so the channels are no
++                       longer ready. What the host has said stays: Reset#, the
++                       configuration, and the wires it drives.
++=====================  ========================================================
++
++A driver may reset the controller at each release of Reset#, so that a channel
++is ready, not ready, and ready again. The program sees each in an ``S``.
++
++The defaults of the wires are those of the specification: high for those of
++index 04h to 07h that are active when low, and low for all others. As both ends
++know them, a reset sends no wires, except that QEMU sends the group 06h after
++PLTRST#, with its levels at that time.
++
++Connections
++-----------
++
++While no program is connected nothing changes on the host's side of the link:
++the wires keep their levels, and Reset# and the configuration stay as they are.
++When a program connects, QEMU tells the state and all wires that the firmware
++drives. The program should then tell Reset#, the configuration it wants and all
++wires that it drives, 03h before 07h. All of these are levels, so saying them
++again is harmless. What a program sent before it disconnected still counts,
++except for a message that was cut.
++
++A wrong message ends the connection, with a warning, and changes nothing. That
++is one with an unknown type, with a second byte that is not 0, with a length or
++a level that is not possible, or one before the hello. The next program may
++connect at once.
++
++Slow programs
++~~~~~~~~~~~~~
++
++QEMU keeps no queue for a program that does not read. When it reads on, it gets
++the state and the levels as they are then, and changes in between are left out.
++The counter in ``S`` tells of a reset of the controller among them.
++The machine goes on meanwhile.
++
++Limits
++------
++
++A machine with ``espi-extern`` cannot be migrated or saved: what the program has
++done since is not in the saved state. A controller without it can.
++
++Memory and I/O cycles of the peripheral channel are not modelled.
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index f29e066..4905d95 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -541,6 +541,7 @@ config ASPEED_SOC
+     imply E1000E_PCI_EXPRESS
+     select ASPEED_UDC
+     select DS1338
++    select ESPI
+     select FTGMAC100
+     select I2C
+     select I3C
+diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
+index b19b409..759c3c3 100644
+--- a/hw/arm/aspeed_ast2600.c
++++ b/hw/arm/aspeed_ast2600.c
+@@ -56,6 +56,7 @@ static const hwaddr aspeed_soc_ast2600_memmap[] = {
+     [ASPEED_DEV_ADC]       = 0x1E6E9000,
+     [ASPEED_DEV_DP]        = 0x1E6EB000,
+     [ASPEED_DEV_PCIE_PHY1] = 0x1E6ED200,
++    [ASPEED_DEV_ESPI]      = 0x1E6EE000,
+     [ASPEED_DEV_SBC]       = 0x1E6F2000,
+     [ASPEED_DEV_ACRY]      = 0x1E6FA000,
+     [ASPEED_DEV_EMMC_BC]   = 0x1E6f5000,
+@@ -136,6 +137,7 @@ static const int aspeed_soc_ast2600_irqmap[] = {
+     [ASPEED_DEV_WDT]       = 24,
+     [ASPEED_DEV_PWM]       = 44,
+     [ASPEED_DEV_LPC]       = 35,
++    [ASPEED_DEV_ESPI]      = 42,
+     [ASPEED_DEV_IBT]       = 143,
+     [ASPEED_DEV_I2C]       = 110,   /* 110 -> 125 */
+     [ASPEED_DEV_PCIE0]     = 168,
+@@ -233,6 +235,7 @@ static void aspeed_soc_ast2600_init(Object *obj)
+     }
+ 
+     object_initialize_child(obj, "udc", &a->udc, TYPE_ASPEED_UDC);
++    object_initialize_child(obj, "espi", &a->espi, TYPE_ASPEED_ESPI_AST2600);
+     object_initialize_child(obj, "ehci2-udc-orgate", &a->ehci2_udc_orgate,
+                             TYPE_OR_IRQ);
+     object_initialize_child(obj, "vhub", &a->vhub, TYPE_ASPEED_VHUB_AST2600);
+@@ -867,6 +870,18 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->acry), 0,
+                        aspeed_soc_ast2600_get_irq(s, ASPEED_DEV_ACRY));
+ 
++    /* eSPI */
++    if (!sysbus_realize(SYS_BUS_DEVICE(&a->espi), errp)) {
++        return;
++    }
++    aspeed_mmio_map(s->memory, SYS_BUS_DEVICE(&a->espi), 0,
++                    sc->memmap[ASPEED_DEV_ESPI]);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&a->espi), 0,
++                       aspeed_soc_ast2600_get_irq(s, ASPEED_DEV_ESPI));
++    qdev_connect_gpio_out_named(DEVICE(&s->scu), "espi-reset", 0,
++                                qdev_get_gpio_in_named(DEVICE(&a->espi),
++                                                       "reset", 0));
++
+     /* I3C */
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->i3c), errp)) {
+         return;
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index d8ced0f..51ab6cd 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -35,6 +35,9 @@ config IOMMU_TESTDEV
+     default y if TEST_DEVICES
+     depends on PCI
+ 
++config ESPI
++    bool
++
+ config EDU
+     bool
+     default y if TEST_DEVICES
+diff --git a/hw/misc/aspeed_espi.c b/hw/misc/aspeed_espi.c
+new file mode 100644
+index 0000000..cba235c
+--- /dev/null
++++ b/hw/misc/aspeed_espi.c
+@@ -0,0 +1,624 @@
++/*
++ * ASPEED eSPI controller, of the AST2600
++ *
++ * The controller is the target of an eSPI link, whose other end is the host's
++ * chipset. Port accesses that come over the link, such as KCS and POST codes,
++ * end in the registers of the LPC block, not here.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/core/irq.h"
++#include "hw/misc/aspeed_espi.h"
++#include "migration/vmstate.h"
++#include "trace.h"
++
++#define TO_REG(offset)          ((offset) >> 2)
++
++#define CTRL                    TO_REG(0x000)
++#define   CTRL_GPIO_SOFTWARE    BIT(9)
++#define   CTRL_WIRES_RDY        BIT(3)
++#define   CTRL_PERIPHERAL_RDY   BIT(1)
++#define INT_STS                 TO_REG(0x008)
++#define   INT_RST_DEASSERT      BIT(31)
++#define   INT_SYSEVT1           BIT(22)
++#define   INT_GPIO              BIT(9)
++#define   INT_SYSEVT            BIT(8)
++#define INT_EN                  TO_REG(0x00c)
++#define SYSEVT_INT_EN           TO_REG(0x094)
++#define SYSEVT                  TO_REG(0x098)
++#define GPIO_VAL                TO_REG(0x09c)
++#define GEN_CONF                TO_REG(0x0a0)
++#define CH3_CONF2               TO_REG(0x0b4)
++#define GPIO_DIR                TO_REG(0x0c0)
++#define GPIO_GROUP              TO_REG(0x0c4)
++#define INT_EN_CLR              TO_REG(0x0fc)
++#define SYSEVT1_INT_EN          TO_REG(0x100)
++#define SYSEVT1                 TO_REG(0x104)
++#define SYSEVT_INT_T0           TO_REG(0x110)
++#define SYSEVT_INT_T1           TO_REG(0x114)
++#define SYSEVT_INT_T2           TO_REG(0x118)
++#define SYSEVT_INT_STS          TO_REG(0x11c)
++#define SYSEVT1_INT_T0          TO_REG(0x120)
++#define SYSEVT1_INT_T1          TO_REG(0x124)
++#define SYSEVT1_INT_T2          TO_REG(0x128)
++#define SYSEVT1_INT_STS         TO_REG(0x12c)
++
++/* SYSEVT */
++#define PLTRST_N                BIT(5)
++#define OOB_RST_WARN            BIT(6)
++#define HOST_RST_WARN           BIT(8)
++#define OOB_RST_ACK             BIT(16)
++#define BOOT_DONE               BIT(20)
++#define BOOT_STATUS             BIT(23)
++#define HOST_RST_ACK            BIT(27)
++/* SYSEVT1 */
++#define SUSPEND_WARN            BIT(0)
++#define SUSPEND_ACK             BIT(20)
++
++/* The wires that are inactive when high: SMIOUT#, NMIOUT#, WAKE#, PME#... */
++#define SYSEVT_DEFAULT          0x070c0600
++#define SYSEVT_BMC              0x0ffd0000
++/* Those of index 6 and 7, which PLTRST# resets */
++#define SYSEVT_PLTRST           0x0f000700
++
++typedef struct WireGroup {
++    uint8_t index;
++    uint8_t reg;
++    uint8_t shift;
++    uint8_t wires;
++} WireGroup;
++
++static const WireGroup host_groups[] = {
++    { 0x02, 0, 0, 0x7 },
++    { 0x03, 0, 4, 0x7 },
++    { 0x07, 0, 8, 0x7 },
++    { 0x41, 1, 0, 0x1 },
++};
++
++static const WireGroup bmc_groups[] = {
++    { 0x04, 0, 16, 0xd },
++    { 0x05, 0, 20, 0xf },
++    { 0x06, 0, 24, 0xf },
++    { 0x40, 1, 20, 0x1 },
++};
++
++/* The 32 general purpose wires, four to an index */
++#define GPIO_INDEX              128
++#define GPIO_GROUPS             8
++
++static const uint32_t sysevt_bmc[] = { SYSEVT_BMC, SUSPEND_ACK };
++
++/*
++ * The registers that the host configures the target with, in the order in
++ * which the firmware can read them from GEN_CONF on.
++ */
++typedef struct Conf {
++    uint16_t offset;
++    uint32_t caps;
++    uint32_t writable;
++    uint32_t reset;
++    uint32_t ready;
++} Conf;
++
++static const Conf confs[ASPEED_ESPI_NR_CONF] = {
++    /* 66 MHz, quad, an open-drain Alert#; peripheral and wires channels */
++    { ESPI_CONF_GENERAL, 0x030c0003, 0xdcf0f000, 0, 0 },
++    { ESPI_CONF_PERIPHERAL, 0x00000030, 0x00007705, 0x00001101,
++      CTRL_PERIPHERAL_RDY },
++    { ESPI_CONF_WIRES, 0x00003f00, 0x003f0001, 0, CTRL_WIRES_RDY },
++};
++
++static void aspeed_espi_update_irq(AspeedESPIState *s)
++{
++    qemu_set_irq(s->irq, !!(s->regs[INT_STS] & s->regs[INT_EN]));
++}
++
++static void aspeed_espi_raise(AspeedESPIState *s, uint32_t bits)
++{
++    s->regs[INT_STS] |= bits;
++    aspeed_espi_update_irq(s);
++}
++
++static void aspeed_espi_notify(AspeedESPIState *s)
++{
++    if (s->host) {
++        s->host->notify(s->host, NULL);
++    }
++}
++
++/* The controller acknowledges the host's warnings that changed by itself */
++static void aspeed_espi_acknowledge(AspeedESPIState *s, int n, uint32_t changed)
++{
++    static const struct {
++        int n;
++        uint32_t warn, ack;
++    } acks[] = {
++        { 0, OOB_RST_WARN, OOB_RST_ACK },
++        { 0, HOST_RST_WARN, HOST_RST_ACK },
++        { 1, SUSPEND_WARN, SUSPEND_ACK },
++    };
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(acks); i++) {
++        if (acks[i].n == n && (changed & acks[i].warn)) {
++            s->sysevt[n] = s->sysevt[n] & acks[i].warn
++                           ? s->sysevt[n] | acks[i].ack
++                           : s->sysevt[n] & ~acks[i].ack;
++        }
++    }
++}
++
++/*
++ * The firmware need not send the wires that end the boot: the controller does
++ * once the firmware takes wires. The warnings may be older than that, as a
++ * reset of the block takes the acknowledgements and not the warnings.
++ */
++static void aspeed_espi_wires_begin(AspeedESPIState *s)
++{
++    if (!s->link_reset && (s->regs[CTRL] & CTRL_WIRES_RDY)) {
++        s->sysevt[0] |= BOOT_STATUS | BOOT_DONE;
++        aspeed_espi_acknowledge(s, 0, ~0u);
++        aspeed_espi_acknowledge(s, 1, ~0u);
++    }
++}
++
++static void aspeed_espi_reset_bmc_wires(AspeedESPIState *s)
++{
++    s->gpio_out = 0;
++    s->sysevt[0] = (s->sysevt[0] & ~SYSEVT_BMC) | (SYSEVT_DEFAULT & SYSEVT_BMC);
++    s->sysevt[1] &= ~SUSPEND_ACK;
++}
++
++static void aspeed_espi_reset_link(AspeedESPIState *s)
++{
++    int i;
++
++    for (i = 0; i < ASPEED_ESPI_NR_CONF; i++) {
++        s->conf[i] = confs[i].reset;
++    }
++    s->sysevt[0] = SYSEVT_DEFAULT;
++    s->sysevt[1] = 0;
++    s->gpio_in = 0;
++    aspeed_espi_reset_bmc_wires(s);
++}
++
++/*
++ * The registers go, and what the host said stays: the host does not see the
++ * reset, and would not say it again.
++ */
++static void aspeed_espi_reset_block(AspeedESPIState *s)
++{
++    memset(s->regs, 0, sizeof(s->regs));
++    aspeed_espi_reset_bmc_wires(s);
++    s->resets++;
++    aspeed_espi_update_irq(s);
++}
++
++/* The host's end of the link */
++
++static bool aspeed_espi_attach(ESPITarget *t, Notifier *host)
++{
++    AspeedESPIState *s = ASPEED_ESPI_AST2600(t);
++
++    if (s->host) {
++        return false;
++    }
++    s->host = host;
++    return true;
++}
++
++static bool aspeed_espi_in_reset(ESPITarget *t)
++{
++    return ASPEED_ESPI_AST2600(t)->link_reset;
++}
++
++static void aspeed_espi_set_reset(ESPITarget *t, bool asserted)
++{
++    AspeedESPIState *s = ASPEED_ESPI_AST2600(t);
++
++    if (asserted == s->link_reset) {
++        return;
++    }
++    s->link_reset = asserted;
++    if (asserted) {
++        aspeed_espi_reset_link(s);
++    } else {
++        aspeed_espi_wires_begin(s);
++        aspeed_espi_raise(s, INT_RST_DEASSERT);
++    }
++    aspeed_espi_notify(s);
++}
++
++static uint32_t aspeed_espi_get_resets(ESPITarget *t)
++{
++    return ASPEED_ESPI_AST2600(t)->resets;
++}
++
++static const Conf *aspeed_espi_conf(uint32_t offset)
++{
++    int i;
++
++    for (i = 0; i < ASPEED_ESPI_NR_CONF; i++) {
++        if (confs[i].offset && confs[i].offset == offset) {
++            return &confs[i];
++        }
++    }
++    return NULL;
++}
++
++static uint32_t aspeed_espi_conf_value(AspeedESPIState *s, const Conf *c)
++{
++    uint32_t v = c->caps | s->conf[c - confs];
++
++    if (!s->link_reset && (s->regs[CTRL] & c->ready)) {
++        v |= ESPI_CONF_READY;
++    }
++    return v;
++}
++
++static uint32_t aspeed_espi_get_config(ESPITarget *t, uint32_t offset)
++{
++    const Conf *c = aspeed_espi_conf(offset);
++
++    return c ? aspeed_espi_conf_value(ASPEED_ESPI_AST2600(t), c) : 0;
++}
++
++/* Sizes are 1 for 64 bytes, 2 for 128 and so on; payloads end at 256 */
++static bool aspeed_espi_size_valid(uint32_t size, uint32_t max)
++{
++    return size >= 1 && size <= max;
++}
++
++static bool aspeed_espi_conf_valid(uint32_t offset, uint32_t v)
++{
++    switch (offset) {
++    case ESPI_CONF_GENERAL:
++        return extract32(v, 26, 2) <= 2 && extract32(v, 20, 3) <= 4;
++    case ESPI_CONF_PERIPHERAL:
++        return aspeed_espi_size_valid(extract32(v, 12, 3), 7) &&
++               aspeed_espi_size_valid(extract32(v, 8, 3), 3);
++    default:
++        return true;
++    }
++}
++
++static void aspeed_espi_set_config(ESPITarget *t, uint32_t offset, uint32_t v)
++{
++    AspeedESPIState *s = ASPEED_ESPI_AST2600(t);
++    const Conf *c = aspeed_espi_conf(offset);
++
++    if (!c || s->link_reset || !aspeed_espi_conf_valid(offset, v)) {
++        return;
++    }
++    s->conf[c - confs] = v & c->writable;
++    aspeed_espi_notify(s);
++}
++
++/*
++ * Two of the three type bits of a wire say which edge is an event: T2 both of
++ * them, else T0 the rising or the falling one. T1 makes that a level, which is
++ * taken for the edge that leads to it.
++ */
++static void aspeed_espi_sysevt_event(AspeedESPIState *s, int n,
++                                     uint32_t changed)
++{
++    static const struct {
++        int en, t0, t2, sts;
++        uint32_t irq;
++    } r[] = {
++        { SYSEVT_INT_EN, SYSEVT_INT_T0, SYSEVT_INT_T2, SYSEVT_INT_STS,
++          INT_SYSEVT },
++        { SYSEVT1_INT_EN, SYSEVT1_INT_T0, SYSEVT1_INT_T2, SYSEVT1_INT_STS,
++          INT_SYSEVT1 },
++    };
++    uint32_t events = changed & (s->regs[r[n].t2] |
++                                 ~(s->sysevt[n] ^ s->regs[r[n].t0]));
++
++    s->regs[r[n].sts] |= events;
++    if (events & s->regs[r[n].en]) {
++        aspeed_espi_raise(s, r[n].irq);
++    }
++}
++
++static void aspeed_espi_put_gpio(AspeedESPIState *s, int group, uint8_t data)
++{
++    int shift = group * 4;
++    uint32_t mask = (uint32_t)(data >> 4) << shift;
++    uint32_t new = (s->gpio_in & ~mask) | (((data & 0xfu) << shift) & mask);
++    uint32_t changed = (new ^ s->gpio_in) & ~s->regs[GPIO_DIR];
++
++    s->gpio_in = new;
++    if (changed) {
++        aspeed_espi_raise(s, INT_GPIO);
++    }
++}
++
++static void aspeed_espi_put_sysevt(AspeedESPIState *s, const WireGroup *g,
++                                   uint8_t data)
++{
++    uint32_t mask = (uint32_t)(data >> 4 & g->wires) << g->shift;
++    uint32_t old = s->sysevt[g->reg];
++    uint32_t changed;
++
++    s->sysevt[g->reg] = (old & ~mask) |
++                        (((uint32_t)data << g->shift) & mask);
++    changed = s->sysevt[g->reg] ^ old;
++
++    aspeed_espi_acknowledge(s, g->reg, changed);
++    if (g->reg == 0 && (changed & old & PLTRST_N)) {
++        s->sysevt[0] = (s->sysevt[0] & ~SYSEVT_PLTRST) |
++                       (SYSEVT_DEFAULT & SYSEVT_PLTRST);
++        s->conf[1] = confs[1].reset;
++    }
++    aspeed_espi_sysevt_event(s, g->reg, changed);
++}
++
++static void aspeed_espi_put_wires(ESPITarget *t, uint8_t index, uint8_t data)
++{
++    AspeedESPIState *s = ASPEED_ESPI_AST2600(t);
++    int i;
++
++    if (s->link_reset || !(s->conf[2] & ESPI_CONF_ENABLE)) {
++        return;
++    }
++    if (index >= GPIO_INDEX && index < GPIO_INDEX + GPIO_GROUPS) {
++        aspeed_espi_put_gpio(s, index - GPIO_INDEX, data);
++    }
++    for (i = 0; i < ARRAY_SIZE(host_groups); i++) {
++        if (host_groups[i].index != index) {
++            continue;
++        }
++        if (index == 0x07 && !(s->sysevt[0] & PLTRST_N)) {
++            /* These are in reset */
++            continue;
++        }
++        aspeed_espi_put_sysevt(s, &host_groups[i], data);
++    }
++    trace_aspeed_espi_wires(index, data, s->sysevt[0], s->sysevt[1],
++                            s->gpio_in);
++    aspeed_espi_notify(s);
++}
++
++static int aspeed_espi_get_wires(ESPITarget *t, uint8_t *groups)
++{
++    AspeedESPIState *s = ASPEED_ESPI_AST2600(t);
++    int i, n = 0;
++
++    for (i = 0; i < ARRAY_SIZE(bmc_groups); i++, n++) {
++        const WireGroup *g = &bmc_groups[i];
++
++        groups[n * 2] = g->index;
++        groups[n * 2 + 1] = g->wires << 4 |
++                            (s->sysevt[g->reg] >> g->shift & g->wires);
++    }
++    for (i = 0; i < GPIO_GROUPS; i++, n++) {
++        uint8_t dir = extract32(s->regs[GPIO_DIR], i * 4, 4);
++
++        groups[n * 2] = GPIO_INDEX + i;
++        groups[n * 2 + 1] = dir << 4 |
++                            (extract32(s->gpio_out, i * 4, 4) & dir);
++    }
++    return n;
++}
++
++/* The firmware's end */
++
++static uint64_t aspeed_espi_read(void *opaque, hwaddr offset, unsigned size)
++{
++    AspeedESPIState *s = opaque;
++    int reg = TO_REG(offset);
++    uint32_t v;
++
++    if (reg >= ASPEED_ESPI_NR_REGS) {
++        qemu_log_mask(LOG_UNIMP, "%s: no register at 0x%" HWADDR_PRIx "\n",
++                      __func__, offset);
++        return 0;
++    }
++    v = s->regs[reg];
++    switch (reg) {
++    case SYSEVT:
++        v = s->sysevt[0];
++        break;
++    case SYSEVT1:
++        v = s->sysevt[1];
++        break;
++    case GPIO_VAL:
++        v = (s->gpio_out & s->regs[GPIO_DIR]) |
++            (s->gpio_in & ~s->regs[GPIO_DIR]);
++        break;
++    case GEN_CONF ... CH3_CONF2:
++        v = aspeed_espi_conf_value(s, &confs[reg - GEN_CONF]);
++        break;
++    default:
++        break;
++    }
++    trace_aspeed_espi_read(offset, v);
++    return v;
++}
++
++/* The wires of a register that the firmware may drive now */
++static uint32_t aspeed_espi_drivable(AspeedESPIState *s, int n)
++{
++    uint32_t mask = s->link_reset ? 0 : sysevt_bmc[n];
++
++    if (n == 0 && !(s->sysevt[0] & PLTRST_N)) {
++        mask &= ~SYSEVT_PLTRST;
++    }
++    return mask;
++}
++
++static void aspeed_espi_write(void *opaque, hwaddr offset, uint64_t data,
++                              unsigned size)
++{
++    AspeedESPIState *s = opaque;
++    int reg = TO_REG(offset);
++    uint32_t v = data;
++    uint32_t mask;
++
++    trace_aspeed_espi_write(offset, data);
++    if (reg >= ASPEED_ESPI_NR_REGS) {
++        qemu_log_mask(LOG_UNIMP, "%s: no register at 0x%" HWADDR_PRIx "\n",
++                      __func__, offset);
++        return;
++    }
++
++    switch (reg) {
++    case CTRL:
++        mask = v & ~s->regs[CTRL];
++        s->regs[CTRL] = v;
++        if (mask & CTRL_WIRES_RDY) {
++            aspeed_espi_wires_begin(s);
++            if (!(v & CTRL_GPIO_SOFTWARE)) {
++                qemu_log_mask(LOG_UNIMP, "%s: the GPIO wires do not lead to "
++                              "the chip's GPIO pins\n", __func__);
++            }
++        }
++        break;
++    case INT_STS:
++    case SYSEVT_INT_STS:
++    case SYSEVT1_INT_STS:
++        s->regs[reg] &= ~v;
++        break;
++    case INT_EN:
++        /* Each channel's driver writes only its own bits here */
++        s->regs[INT_EN] |= v;
++        break;
++    case INT_EN_CLR:
++        s->regs[INT_EN] &= ~v;
++        break;
++    case SYSEVT:
++    case SYSEVT1:
++        mask = aspeed_espi_drivable(s, reg == SYSEVT1);
++        s->sysevt[reg == SYSEVT1] =
++            (s->sysevt[reg == SYSEVT1] & ~mask) | (v & mask);
++        break;
++    case GPIO_VAL:
++        if (!s->link_reset) {
++            mask = s->regs[GPIO_DIR];
++            s->gpio_out = (s->gpio_out & ~mask) | (v & mask);
++        }
++        break;
++    case GEN_CONF ... CH3_CONF2:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "%s: register 0x%" HWADDR_PRIx " is read-only\n",
++                      __func__, offset);
++        return;
++    case GPIO_GROUP:
++        qemu_log_mask(LOG_UNIMP, "%s: the GPIO wires keep their indexes\n",
++                      __func__);
++        s->regs[reg] = v;
++        break;
++    default:
++        s->regs[reg] = v;
++        break;
++    }
++    aspeed_espi_update_irq(s);
++    aspeed_espi_notify(s);
++}
++
++static const MemoryRegionOps aspeed_espi_ops = {
++    .read = aspeed_espi_read,
++    .write = aspeed_espi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++};
++
++/* The block's line of the SCU's reset registers */
++static void aspeed_espi_reset_line(void *opaque, int n, int level)
++{
++    AspeedESPIState *s = opaque;
++
++    if (level) {
++        aspeed_espi_reset_block(s);
++        aspeed_espi_notify(s);
++    }
++}
++
++static void aspeed_espi_reset_hold(Object *obj, ResetType type)
++{
++    aspeed_espi_reset_block(ASPEED_ESPI_AST2600(obj));
++}
++
++static void aspeed_espi_reset_exit(Object *obj, ResetType type)
++{
++    aspeed_espi_notify(ASPEED_ESPI_AST2600(obj));
++}
++
++static void aspeed_espi_realize(DeviceState *dev, Error **errp)
++{
++    AspeedESPIState *s = ASPEED_ESPI_AST2600(dev);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++
++    memory_region_init_io(&s->iomem, OBJECT(s), &aspeed_espi_ops, s,
++                          TYPE_ASPEED_ESPI_AST2600, 0x1000);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq);
++    qdev_init_gpio_in_named(dev, aspeed_espi_reset_line, "reset", 1);
++
++    /* No reset of the machine does this: the host's end is not in it */
++    s->link_reset = true;
++    aspeed_espi_reset_link(s);
++}
++
++static const VMStateDescription vmstate_aspeed_espi = {
++    .name = TYPE_ASPEED_ESPI_AST2600,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, AspeedESPIState, ASPEED_ESPI_NR_REGS),
++        VMSTATE_UINT32(gpio_out, AspeedESPIState),
++        VMSTATE_BOOL(link_reset, AspeedESPIState),
++        VMSTATE_UINT32_ARRAY(conf, AspeedESPIState, ASPEED_ESPI_NR_CONF),
++        VMSTATE_UINT32(gpio_in, AspeedESPIState),
++        VMSTATE_UINT32_ARRAY(sysevt, AspeedESPIState, 2),
++        VMSTATE_UINT32(resets, AspeedESPIState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void aspeed_espi_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    ResettableClass *rc = RESETTABLE_CLASS(oc);
++    ESPITargetClass *tc = ESPI_TARGET_CLASS(oc);
++
++    dc->desc = "ASPEED eSPI controller";
++    dc->realize = aspeed_espi_realize;
++    dc->vmsd = &vmstate_aspeed_espi;
++    /* Part of the SoC, which wires it up */
++    dc->user_creatable = false;
++    rc->phases.hold = aspeed_espi_reset_hold;
++    rc->phases.exit = aspeed_espi_reset_exit;
++
++    tc->attach = aspeed_espi_attach;
++    tc->in_reset = aspeed_espi_in_reset;
++    tc->set_reset = aspeed_espi_set_reset;
++    tc->get_resets = aspeed_espi_get_resets;
++    tc->get_config = aspeed_espi_get_config;
++    tc->set_config = aspeed_espi_set_config;
++    tc->put_wires = aspeed_espi_put_wires;
++    tc->get_wires = aspeed_espi_get_wires;
++}
++
++static const TypeInfo aspeed_espi_types[] = {
++    {
++        .name = TYPE_ASPEED_ESPI_AST2600,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(AspeedESPIState),
++        .class_init = aspeed_espi_class_init,
++        .interfaces = (const InterfaceInfo[]) {
++            { TYPE_ESPI_TARGET },
++            { }
++        },
++    },
++};
++
++DEFINE_TYPES(aspeed_espi_types)
+diff --git a/hw/misc/aspeed_scu.c b/hw/misc/aspeed_scu.c
+index 6d0237f..c0dde28 100644
+--- a/hw/misc/aspeed_scu.c
++++ b/hw/misc/aspeed_scu.c
+@@ -98,6 +98,7 @@
+ #define AST2600_SYS_RST_CTRL      TO_REG(0x40)
+ #define AST2600_SYS_RST_CTRL_CLR  TO_REG(0x44)
+ #define AST2600_SYS_RST_CTRL2     TO_REG(0x50)
++#define   AST2600_ESPI_RST        (1u << 25)
+ #define AST2600_SYS_RST_CTRL2_CLR TO_REG(0x54)
+ #define AST2600_CLK_STOP_CTRL     TO_REG(0x80)
+ #define AST2600_CLK_STOP_CTRL_CLR TO_REG(0x84)
+@@ -607,6 +608,7 @@ static void aspeed_scu_realize(DeviceState *dev, Error **errp)
+                           TYPE_ASPEED_SCU, SCU_IO_REGION_SIZE);
+ 
+     qdev_init_gpio_out_named(dev, &s->boot_mailbox, "boot-mailbox", 1);
++    qdev_init_gpio_out_named(dev, &s->espi_reset, "espi-reset", 1);
+ 
+     sysbus_init_mmio(sbd, &s->iomem);
+ }
+@@ -760,6 +762,9 @@ static void aspeed_ast2600_scu_write(void *opaque, hwaddr offset,
+     case AST2600_CLK_STOP_CTRL2:
+         /* W1S (Write 1 to set) registers */
+         s->regs[reg] |= data;
++        if (reg == AST2600_SYS_RST_CTRL2 && (data & AST2600_ESPI_RST)) {
++            qemu_irq_raise(s->espi_reset);
++        }
+         return;
+     case AST2600_SYS_RST_CTRL_CLR:
+     case AST2600_SYS_RST_CTRL2_CLR:
+@@ -772,6 +777,9 @@ static void aspeed_ast2600_scu_write(void *opaque, hwaddr offset,
+          * the data register
+          */
+         s->regs[reg - 1] &= ~data;
++        if (reg == AST2600_SYS_RST_CTRL2_CLR && (data & AST2600_ESPI_RST)) {
++            qemu_irq_lower(s->espi_reset);
++        }
+         return;
+ 
+     case AST2600_RNG_DATA:
+diff --git a/hw/misc/espi-extern.c b/hw/misc/espi-extern.c
+new file mode 100644
+index 0000000..fc0b0cf
+--- /dev/null
++++ b/hw/misc/espi-extern.c
+@@ -0,0 +1,460 @@
++/*
++ * The host's end of an eSPI link, played by a program outside QEMU
++ *
++ * docs/system/devices/espi-extern.rst describes the protocol.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/bswap.h"
++#include "qemu/error-report.h"
++#include "qemu/module.h"
++#include "chardev/char-fe.h"
++#include "chardev/char-socket.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/misc/espi.h"
++#include "migration/vmstate.h"
++#include "trace.h"
++
++#define TYPE_ESPI_EXTERN "espi-extern"
++OBJECT_DECLARE_SIMPLE_TYPE(ESPIExternState, ESPI_EXTERN)
++
++#define VERSION                 1
++
++/* A frame is its type, a zero byte, the length of the payload, the payload */
++#define HEADER_LEN              4
++#define PAYLOAD_MAX             (ESPI_WIRES_MAX * 2)
++
++enum {
++    FRAME_HELLO = 'H',        /* both: version */
++    FRAME_STATE = 'S',        /* QEMU: flags and registers */
++    FRAME_RESET = 'R',        /* peer: 1 when Reset# is released */
++    FRAME_CONFIG = 'C',       /* peer: offset and value */
++    FRAME_WIRES = 'V',        /* both: pairs of index and data */
++};
++
++#define HELLO_LEN               4
++#define STATE_LEN               20
++#define   STATE_RELEASED        (1u << 0)
++#define   STATE_RESETS          (STATE_LEN - 4)
++#define RESET_LEN               1
++#define CONFIG_LEN              6
++
++/* PLTRST# is a wire of one group, and resets another one of the target */
++#define INDEX_SUSPEND           0x03
++#define   PLTRST_N              (1u << 1)
++#define INDEX_PLTRST            0x06
++
++struct ESPIExternState {
++    DeviceState parent_obj;
++
++    CharFrontend chr;
++    ESPITarget *target;
++    Notifier changed;
++
++    bool connected;
++    /* The peer's hello is here, and it speaks this version */
++    bool greeted;
++
++    uint8_t in[HEADER_LEN + PAYLOAD_MAX];
++    unsigned in_len;
++
++    /* One frame at a time: what follows waits as state, not as frames */
++    uint8_t out[HEADER_LEN + PAYLOAD_MAX];
++    unsigned out_len;
++    unsigned out_pos;
++    guint watch;
++    bool sending;
++    bool again;
++
++    bool tell_state;
++    uint8_t state[STATE_LEN];
++    /* As the peer knows them: data of 0 is what it has to be told */
++    uint8_t wires[ESPI_WIRES_MAX * 2];
++};
++
++static const char *espi_extern_id(ESPIExternState *s)
++{
++    return object_get_canonical_path_component(OBJECT(s));
++}
++
++static void espi_extern_closed(ESPIExternState *s)
++{
++    s->connected = false;
++    s->greeted = false;
++    s->in_len = 0;
++    s->out_len = 0;
++    s->out_pos = 0;
++    if (s->watch) {
++        g_source_remove(s->watch);
++        s->watch = 0;
++    }
++}
++
++static void espi_extern_drop(ESPIExternState *s, const char *why)
++{
++    warn_report("%s: %s, disconnecting", espi_extern_id(s), why);
++    espi_extern_closed(s);
++    qemu_chr_fe_disconnect(&s->chr);
++}
++
++static void espi_extern_send(ESPIExternState *s);
++
++static gboolean espi_extern_writable(void *do_not_use, GIOCondition cond,
++                                     void *opaque)
++{
++    ESPIExternState *s = opaque;
++
++    s->watch = 0;
++    espi_extern_send(s);
++    return G_SOURCE_REMOVE;
++}
++
++/* False while the peer has not taken all of the last frame */
++static bool espi_extern_flush(ESPIExternState *s)
++{
++    while (s->out_pos < s->out_len) {
++        int n = qemu_chr_fe_write(&s->chr, s->out + s->out_pos,
++                                  s->out_len - s->out_pos);
++
++        if (!s->connected) {
++            return false;
++        }
++        if (n <= 0) {
++            if (!s->watch) {
++                s->watch = qemu_chr_fe_add_watch(&s->chr, G_IO_OUT | G_IO_HUP,
++                                                 espi_extern_writable, s);
++            }
++            return false;
++        }
++        s->out_pos += n;
++    }
++    return true;
++}
++
++static void espi_extern_frame(ESPIExternState *s, uint8_t type, unsigned len)
++{
++    trace_espi_extern_send(espi_extern_id(s), type, len);
++    s->out[0] = type;
++    s->out[1] = 0;
++    stw_le_p(&s->out[2], len);
++    s->out_len = HEADER_LEN + len;
++    s->out_pos = 0;
++}
++
++static uint32_t espi_extern_config(ESPIExternState *s, uint32_t offset)
++{
++    return ESPI_TARGET_GET_CLASS(s->target)->get_config(s->target, offset);
++}
++
++static bool espi_extern_released(ESPIExternState *s)
++{
++    return !ESPI_TARGET_GET_CLASS(s->target)->in_reset(s->target);
++}
++
++/*
++ * A reset puts wires to their defaults without a message, and the peer does the
++ * same with those that it knows. If it reads slowly, the wires may have the
++ * levels that it was told last again when it is told the next ones.
++ */
++static void espi_extern_forget_wires(ESPIExternState *s)
++{
++    memset(s->wires, 0, sizeof(s->wires));
++}
++
++static bool espi_extern_frame_state(ESPIExternState *s)
++{
++    static const uint8_t offsets[] = {
++        ESPI_CONF_GENERAL, ESPI_CONF_PERIPHERAL, ESPI_CONF_WIRES,
++    };
++    uint8_t *p = s->out + HEADER_LEN;
++    int i;
++
++    stl_le_p(p, espi_extern_released(s) ? STATE_RELEASED : 0);
++    for (i = 0; i < ARRAY_SIZE(offsets); i++) {
++        stl_le_p(p + 4 + i * 4, espi_extern_config(s, offsets[i]));
++    }
++    stl_le_p(p + STATE_RESETS,
++             ESPI_TARGET_GET_CLASS(s->target)->get_resets(s->target));
++    if (memcmp(s->state + STATE_RESETS, p + STATE_RESETS, 4)) {
++        espi_extern_forget_wires(s);
++    }
++    if (!s->tell_state && !memcmp(s->state, p, STATE_LEN)) {
++        return false;
++    }
++    s->tell_state = false;
++    memcpy(s->state, p, STATE_LEN);
++    espi_extern_frame(s, FRAME_STATE, STATE_LEN);
++    return true;
++}
++
++static bool espi_extern_frame_wires(ESPIExternState *s)
++{
++    uint32_t up = ESPI_CONF_READY | ESPI_CONF_ENABLE;
++    uint8_t groups[ESPI_WIRES_MAX * 2];
++    unsigned len = 0;
++    int i, n;
++
++    if ((espi_extern_config(s, ESPI_CONF_WIRES) & up) != up) {
++        espi_extern_forget_wires(s);
++        return false;
++    }
++    n = ESPI_TARGET_GET_CLASS(s->target)->get_wires(s->target, groups);
++    for (i = 0; i < n * 2; i += 2) {
++        if (groups[i + 1] == s->wires[i + 1] || !(groups[i + 1] >> 4)) {
++            continue;
++        }
++        memcpy(s->out + HEADER_LEN + len, &groups[i], 2);
++        len += 2;
++    }
++    memcpy(s->wires, groups, n * 2);
++    if (!len) {
++        return false;
++    }
++    espi_extern_frame(s, FRAME_WIRES, len);
++    return true;
++}
++
++/* Tells the peer all that it does not know yet, as far as it takes it */
++static void espi_extern_send(ESPIExternState *s)
++{
++    if (s->sending) {
++        s->again = true;
++        return;
++    }
++    s->sending = true;
++    do {
++        s->again = false;
++        while (s->connected && espi_extern_flush(s) && s->greeted &&
++               (espi_extern_frame_state(s) || espi_extern_frame_wires(s))) {
++            /* and the next */
++        }
++    } while (s->again);
++    s->sending = false;
++}
++
++static void espi_extern_changed(Notifier *n, void *data)
++{
++    espi_extern_send(container_of(n, ESPIExternState, changed));
++}
++
++/* Returns why the message is wrong, or NULL */
++static const char *espi_extern_hello(ESPIExternState *s, const uint8_t *p,
++                                     unsigned len)
++{
++    if (s->greeted) {
++        return "the peer said hello twice";
++    }
++    /* A later version may have a longer hello, and begins it alike */
++    if (len < 4 || ldl_le_p(p) != VERSION) {
++        return "the peer speaks another version of the protocol";
++    }
++    if (len != HELLO_LEN) {
++        return "the peer sent a message of a wrong length";
++    }
++    s->greeted = true;
++    s->tell_state = true;
++    espi_extern_forget_wires(s);
++    return NULL;
++}
++
++static void espi_extern_put_wires(ESPIExternState *s, uint8_t index,
++                                  uint8_t data)
++{
++    int i;
++
++    if (index == INDEX_SUSPEND && (data & (PLTRST_N << 4)) &&
++        !(data & PLTRST_N)) {
++        for (i = 0; i < sizeof(s->wires); i += 2) {
++            if (s->wires[i] == INDEX_PLTRST) {
++                s->wires[i + 1] = 0;
++            }
++        }
++    }
++    ESPI_TARGET_GET_CLASS(s->target)->put_wires(s->target, index, data);
++}
++
++static const char *espi_extern_message(ESPIExternState *s, uint8_t type,
++                                       const uint8_t *p, unsigned len)
++{
++    ESPITargetClass *tc = ESPI_TARGET_GET_CLASS(s->target);
++    static const char wrong_length[] =
++        "the peer sent a message of a wrong length";
++    unsigned i;
++
++    if (type == FRAME_HELLO) {
++        return espi_extern_hello(s, p, len);
++    }
++    if (!s->greeted) {
++        return "the peer did not say hello";
++    }
++
++    switch (type) {
++    case FRAME_RESET:
++        if (len != RESET_LEN) {
++            return wrong_length;
++        }
++        if (p[0] > 1) {
++            return "the peer sent a wrong level of Reset#";
++        }
++        s->tell_state = true;
++        if (!p[0]) {
++            espi_extern_forget_wires(s);
++        }
++        tc->set_reset(s->target, !p[0]);
++        return NULL;
++    case FRAME_CONFIG:
++        if (len != CONFIG_LEN) {
++            return wrong_length;
++        }
++        s->tell_state = true;
++        if (lduw_le_p(p) == ESPI_CONF_WIRES &&
++            !(ldl_le_p(p + 2) & ESPI_CONF_ENABLE)) {
++            espi_extern_forget_wires(s);
++        }
++        tc->set_config(s->target, lduw_le_p(p), ldl_le_p(p + 2));
++        return NULL;
++    case FRAME_WIRES:
++        if (!len || len % 2 || len > ESPI_WIRES_MAX * 2) {
++            return wrong_length;
++        }
++        for (i = 0; i < len; i += 2) {
++            espi_extern_put_wires(s, p[i], p[i + 1]);
++        }
++        return NULL;
++    default:
++        return "the peer sent an unknown message";
++    }
++}
++
++/* What is missing of the message that is coming in */
++static unsigned espi_extern_missing(ESPIExternState *s)
++{
++    if (s->in_len < HEADER_LEN) {
++        return HEADER_LEN - s->in_len;
++    }
++    return HEADER_LEN + lduw_le_p(&s->in[2]) - s->in_len;
++}
++
++static int espi_extern_can_receive(void *opaque)
++{
++    return espi_extern_missing(opaque);
++}
++
++static void espi_extern_receive(void *opaque, const uint8_t *buf, int size)
++{
++    ESPIExternState *s = opaque;
++    const char *wrong;
++
++    /* No more comes than was missing, but it may be the end of the header */
++    memcpy(s->in + s->in_len, buf, size);
++    s->in_len += size;
++    if (s->in_len < HEADER_LEN) {
++        return;
++    }
++    if (s->in[1] || lduw_le_p(&s->in[2]) > PAYLOAD_MAX) {
++        espi_extern_drop(s, "the peer sent a wrong header");
++        return;
++    }
++    if (espi_extern_missing(s)) {
++        return;
++    }
++
++    trace_espi_extern_receive(espi_extern_id(s), s->in[0],
++                              s->in_len - HEADER_LEN);
++    wrong = espi_extern_message(s, s->in[0], s->in + HEADER_LEN,
++                                s->in_len - HEADER_LEN);
++    if (wrong) {
++        espi_extern_drop(s, wrong);
++        return;
++    }
++    s->in_len = 0;
++    espi_extern_send(s);
++}
++
++static void espi_extern_event(void *opaque, QEMUChrEvent event)
++{
++    ESPIExternState *s = opaque;
++
++    switch (event) {
++    case CHR_EVENT_OPENED:
++        trace_espi_extern_connected(espi_extern_id(s), true);
++        espi_extern_closed(s);
++        s->connected = true;
++        stl_le_p(s->out + HEADER_LEN, VERSION);
++        espi_extern_frame(s, FRAME_HELLO, HELLO_LEN);
++        espi_extern_send(s);
++        break;
++    case CHR_EVENT_CLOSED:
++        trace_espi_extern_connected(espi_extern_id(s), false);
++        espi_extern_closed(s);
++        break;
++    default:
++        break;
++    }
++}
++
++static void espi_extern_realize(DeviceState *dev, Error **errp)
++{
++    ESPIExternState *s = ESPI_EXTERN(dev);
++    Chardev *chr = qemu_chr_fe_get_driver(&s->chr);
++
++    if (!chr || !object_dynamic_cast(OBJECT(chr), TYPE_CHARDEV_SOCKET)) {
++        error_setg(errp, TYPE_ESPI_EXTERN " requires a socket chardev");
++        return;
++    }
++    if (!s->target) {
++        error_setg(errp, "'target' must name an eSPI controller");
++        return;
++    }
++    s->changed.notify = espi_extern_changed;
++    if (!ESPI_TARGET_GET_CLASS(s->target)->attach(s->target, &s->changed)) {
++        error_setg(errp, "the eSPI controller has a host already");
++        return;
++    }
++    qemu_chr_fe_set_handlers(&s->chr, espi_extern_can_receive,
++                             espi_extern_receive, espi_extern_event, NULL,
++                             s, NULL, true);
++}
++
++/* What the peer has done since is not in the state that QEMU saves */
++static const VMStateDescription vmstate_espi_extern = {
++    .name = TYPE_ESPI_EXTERN,
++    .unmigratable = 1,
++};
++
++static const Property espi_extern_properties[] = {
++    DEFINE_PROP_CHR("chardev", ESPIExternState, chr),
++    DEFINE_PROP_LINK("target", ESPIExternState, target, TYPE_ESPI_TARGET,
++                     ESPITarget *),
++};
++
++static void espi_extern_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    dc->desc = "Host's end of an eSPI link, played by a program outside QEMU";
++    dc->realize = espi_extern_realize;
++    dc->vmsd = &vmstate_espi_extern;
++    dc->hotpluggable = false;
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++    device_class_set_props(dc, espi_extern_properties);
++}
++
++static const TypeInfo espi_extern_types[] = {
++    {
++        .name = TYPE_ESPI_TARGET,
++        .parent = TYPE_INTERFACE,
++        .class_size = sizeof(ESPITargetClass),
++    }, {
++        .name = TYPE_ESPI_EXTERN,
++        .parent = TYPE_DEVICE,
++        .instance_size = sizeof(ESPIExternState),
++        .class_init = espi_extern_class_init,
++    },
++};
++
++DEFINE_TYPES(espi_extern_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 335f5ef..b63c74d 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -143,6 +143,7 @@ system_ss.add(when: 'CONFIG_PVPANIC_MMIO', if_true: files('pvpanic-mmio.c'))
+ system_ss.add(when: 'CONFIG_AUX', if_true: files('auxbus.c'))
+ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files(
+   'aspeed_acry.c',
++  'aspeed_espi.c',
+   'aspeed_hace.c',
+   'aspeed_lpc.c',
+   'aspeed_ltpi.c',
+@@ -159,6 +160,8 @@ system_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('nrf51_rng.c'))
+ 
+ system_ss.add(when: 'CONFIG_GRLIB', if_true: files('grlib_ahb_apb_pnp.c'))
+ 
++system_ss.add(when: 'CONFIG_ESPI', if_true: files('espi-extern.c'))
++
+ system_ss.add(when: 'CONFIG_I2C_ECHO', if_true: files('i2c-echo.c'))
+ 
+ system_ss.add(when: 'CONFIG_AVR_POWER', if_true: files('avr_power.c'))
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 6c425ce..0f5210e 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -98,6 +98,16 @@ aspeed_sbc_otp_prog(uint32_t addr, uint32_t value) "OTP Memory write: addr 0x%"
+ aspeed_sbc_ecdsa_verify(const char *result) "ECDSA verify done: %s"
+ aspeed_sbc_ecdsa_hexdump(const char *desc, uint32_t offset, const char *s) "%s: 0x%08x: %s"
+ 
++# aspeed_espi.c
++aspeed_espi_read(uint64_t offset, uint32_t data) "0x%03" PRIx64 " -> 0x%08" PRIx32
++aspeed_espi_write(uint64_t offset, uint32_t data) "0x%03" PRIx64 " <- 0x%08" PRIx32
++aspeed_espi_wires(uint8_t index, uint8_t data, uint32_t sysevt, uint32_t sysevt1, uint32_t gpio) "index 0x%02x data 0x%02x: sysevt 0x%08" PRIx32 " sysevt1 0x%08" PRIx32 " gpio 0x%08" PRIx32
++
++# espi-extern.c
++espi_extern_connected(const char *id, bool connected) "%s: %d"
++espi_extern_receive(const char *id, char type, unsigned length) "%s: %c, %u bytes"
++espi_extern_send(const char *id, char type, unsigned length) "%s: %c, %u bytes"
++
+ # aspeed_scu.c
+ aspeed_scu_write(uint64_t offset, unsigned size, uint32_t data) "To 0x%" PRIx64 " of size %u: 0x%" PRIx32
+ aspeed_scu_read(uint64_t offset, unsigned size, uint32_t data) "To 0x%" PRIx64 " of size %u: 0x%" PRIx32
+diff --git a/include/hw/arm/aspeed_soc.h b/include/hw/arm/aspeed_soc.h
+index 64572a6..af7d2da 100644
+--- a/include/hw/arm/aspeed_soc.h
++++ b/include/hw/arm/aspeed_soc.h
+@@ -41,6 +41,7 @@
+ #include "hw/usb/aspeed-vhub.h"
+ #include "hw/core/or-irq.h"
+ #include "qom/object.h"
++#include "hw/misc/aspeed_espi.h"
+ #include "hw/misc/aspeed_lpc.h"
+ #include "hw/misc/unimp.h"
+ #include "hw/pci-host/aspeed_pcie.h"
+@@ -139,6 +140,7 @@ struct Aspeed2600SoCState {
+     bool primary_held;
+     int64_t primary_hold_end;
+     QEMUTimer *primary_release;
++    AspeedESPIState espi;
+     AspeedUDCState udc;
+     OrIRQState ehci2_udc_orgate;
+     AspeedVHubState vhub;
+diff --git a/include/hw/misc/aspeed_espi.h b/include/hw/misc/aspeed_espi.h
+new file mode 100644
+index 0000000..a9f218c
+--- /dev/null
++++ b/include/hw/misc/aspeed_espi.h
+@@ -0,0 +1,42 @@
++/*
++ * ASPEED eSPI controller
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_ASPEED_ESPI_H
++#define HW_MISC_ASPEED_ESPI_H
++
++#include "hw/core/sysbus.h"
++#include "hw/misc/espi.h"
++
++#define TYPE_ASPEED_ESPI_AST2600 "aspeed.espi-ast2600"
++OBJECT_DECLARE_SIMPLE_TYPE(AspeedESPIState, ASPEED_ESPI_AST2600)
++
++#define ASPEED_ESPI_NR_REGS     (0x150 >> 2)
++#define ASPEED_ESPI_NR_CONF     6
++
++struct AspeedESPIState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq;
++    Notifier *host;
++
++    /* The firmware's, lost when the block is reset */
++    uint32_t regs[ASPEED_ESPI_NR_REGS];
++    uint32_t gpio_out;
++
++    /* The host's, which only the host changes */
++    bool link_reset;
++    uint32_t conf[ASPEED_ESPI_NR_CONF];
++    uint32_t gpio_in;
++
++    /* Each bit is driven by one of the two */
++    uint32_t sysevt[2];
++
++    /* How often the block was reset */
++    uint32_t resets;
++};
++
++#endif
+diff --git a/include/hw/misc/aspeed_scu.h b/include/hw/misc/aspeed_scu.h
+index 71897d4..d46295c 100644
+--- a/include/hw/misc/aspeed_scu.h
++++ b/include/hw/misc/aspeed_scu.h
+@@ -42,6 +42,7 @@ struct AspeedSCUState {
+     uint32_t hw_prot_key;
+ 
+     qemu_irq boot_mailbox;
++    qemu_irq espi_reset;
+ };
+ 
+ struct Aspeed2700SCUState {
+diff --git a/include/hw/misc/espi.h b/include/hw/misc/espi.h
+new file mode 100644
+index 0000000..b3d81e4
+--- /dev/null
++++ b/include/hw/misc/espi.h
+@@ -0,0 +1,68 @@
++/*
++ * The two ends of an eSPI link
++ *
++ * A chip's eSPI controller is the link's target. It holds all that both ends
++ * know of the link, so that the state outlasts whoever plays the host. The
++ * host's end asks for it in the terms of the eSPI Interface Base
++ * Specification, and is told when to look again.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_ESPI_H
++#define HW_MISC_ESPI_H
++
++#include "qemu/notify.h"
++#include "qom/object.h"
++
++/* Registers of a target, for GET_CONFIGURATION and SET_CONFIGURATION */
++#define ESPI_CONF_GENERAL           0x08
++#define ESPI_CONF_PERIPHERAL        0x10
++#define ESPI_CONF_WIRES             0x20
++#define   ESPI_CONF_READY           (1u << 1)
++#define   ESPI_CONF_ENABLE          (1u << 0)
++
++/*
++ * A group of virtual wires is an index and a byte: the levels of up to four
++ * wires in bits 3:0, and which of these are valid in bits 7:4
++ */
++#define ESPI_WIRES_MAX              64
++
++#define TYPE_ESPI_TARGET "espi-target"
++typedef struct ESPITargetClass ESPITargetClass;
++typedef struct ESPITarget ESPITarget;
++DECLARE_CLASS_CHECKERS(ESPITargetClass, ESPI_TARGET, TYPE_ESPI_TARGET)
++#define ESPI_TARGET(obj) \
++    INTERFACE_CHECK(ESPITarget, (obj), TYPE_ESPI_TARGET)
++
++struct ESPITargetClass {
++    InterfaceClass parent_class;
++
++    /*
++     * Name the host's end, which is notified when anything below may have
++     * changed. False if the target has one.
++     */
++    bool (*attach)(ESPITarget *t, Notifier *host);
++
++    /* eSPI Reset# */
++    bool (*in_reset)(ESPITarget *t);
++    void (*set_reset)(ESPITarget *t, bool asserted);
++
++    /* Changes when the firmware resets the target, unseen by the host */
++    uint32_t (*get_resets)(ESPITarget *t);
++
++    uint32_t (*get_config)(ESPITarget *t, uint32_t offset);
++    /* A value that the target does not support changes nothing */
++    void (*set_config)(ESPITarget *t, uint32_t offset, uint32_t value);
++
++    /* The host drives a group. One that the target lacks is ignored. */
++    void (*put_wires)(ESPITarget *t, uint8_t index, uint8_t data);
++    /*
++     * The groups that the target drives, as pairs of index and data, always
++     * the same ones in the same order. Returns their number, which is at most
++     * ESPI_WIRES_MAX.
++     */
++    int (*get_wires)(ESPITarget *t, uint8_t *groups);
++};
++
++#endif
+diff --git a/tests/qtest/aspeed-espi-extern-test.c b/tests/qtest/aspeed-espi-extern-test.c
+new file mode 100644
+index 0000000..78b0c2a
+--- /dev/null
++++ b/tests/qtest/aspeed-espi-extern-test.c
+@@ -0,0 +1,1052 @@
++/*
++ * QTest testcase for the eSPI controller of an AST2600 and espi-extern
++ *
++ * The test is both the firmware, over the registers, and the host's end of the
++ * link, over the socket.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/bswap.h"
++#include "qemu/sockets.h"
++#include "libqtest.h"
++#include "qobject/qdict.h"
++
++#define SCU_KEY         0x1e6e2000
++#define   SCU_UNLOCK    0x1688a8a8
++#define SCU_RST2_SET    0x1e6e2050
++#define SCU_RST2_CLR    0x1e6e2054
++#define SCU_ESPI        (1u << 25)
++
++#define ESPI            0x1e6ee000
++#define CTRL            0x000
++#define   GPIO_SOFT     (1u << 9)
++#define   WIRES_RDY     (1u << 3)
++#define INT_STS         0x008
++#define   RST_RELEASE   (1u << 31)
++#define   SYSEVT1_INT   (1u << 22)
++#define   GPIO_INT      (1u << 9)
++#define   SYSEVT_INT    (1u << 8)
++#define INT_EN          0x00c
++#define INT_EN_CLR      0x0fc
++#define SYSEVT_EN       0x094
++#define SYSEVT          0x098
++#define   PLTRST        (1u << 5)
++#define   OOB_ACK       (1u << 16)
++#define   WAKE          (1u << 18)
++#define   HOST_ACK      (1u << 27)
++#define   HOST_WARN     (1u << 8)
++#define   SCI           (1u << 24)
++#define   SYSEVT_IDLE   0x070c0600
++#define   BOOT          ((1u << 20) | (1u << 23))
++#define GPIO_VAL        0x09c
++#define CH1_CONF        0x0a8
++#define GPIO_DIR        0x0c0
++#define GPIO_GROUP      0x0c4
++#define SYSEVT1_EN      0x100
++#define SYSEVT1         0x104
++#define   SUSPEND_ACK   (1u << 20)
++#define SYSEVT_T0       0x110
++#define SYSEVT_T2       0x118
++#define SYSEVT_STS      0x11c
++#define SYSEVT1_T2      0x128
++
++/* In a state message */
++#define RELEASED        0
++#define GENERAL         1
++#define PERIPHERAL      2
++#define WIRES           3
++#define RESETS          4
++#define STATE_WORDS     5
++
++#define PAYLOAD_MAX     128
++
++typedef struct {
++    QTestState *qts;
++    char *dir, *path;
++    int fd;
++    char type;
++    uint8_t data[PAYLOAD_MAX];
++    unsigned len;
++    /* The wires message that came last */
++    uint8_t wires[PAYLOAD_MAX];
++    unsigned wires_len;
++} Link;
++
++static uint32_t reg_read(Link *l, uint32_t reg)
++{
++    return qtest_readl(l->qts, ESPI + reg);
++}
++
++static void reg_write(Link *l, uint32_t reg, uint32_t value)
++{
++    qtest_writel(l->qts, ESPI + reg, value);
++}
++
++static bool irq(Link *l)
++{
++    return qtest_get_irq(l->qts, 0);
++}
++
++static void link_open(Link *l)
++{
++    g_autoptr(GError) err = NULL;
++
++    l->fd = -1;
++    l->dir = g_dir_make_tmp("espi-extern-XXXXXX", &err);
++    g_assert_no_error(err);
++    l->path = g_build_filename(l->dir, "s", NULL);
++    l->qts = qtest_initf("-machine ast2600-evb "
++                         "-chardev socket,id=c,path=%s,server=on,wait=off "
++                         "-device espi-extern,id=host,chardev=c,"
++                         "target=/machine/soc/espi", l->path);
++    qtest_irq_intercept_out_named(l->qts, "/machine/soc/espi",
++                                  "sysbus-irq");
++}
++
++static void link_close(Link *l)
++{
++    if (l->fd >= 0) {
++        close(l->fd);
++    }
++    qtest_quit(l->qts);
++    unlink(l->path);
++    rmdir(l->dir);
++    g_free(l->path);
++    g_free(l->dir);
++}
++
++static void peer_write(Link *l, const void *data, size_t len)
++{
++    g_assert_cmpint(send(l->fd, data, len, MSG_NOSIGNAL), ==, len);
++}
++
++static void peer_send(Link *l, char type, const void *data, unsigned len)
++{
++    uint8_t frame[4 + PAYLOAD_MAX] = { type };
++
++    g_assert_cmpuint(len, <=, PAYLOAD_MAX);
++    stw_le_p(&frame[2], len);
++    memcpy(frame + 4, data, len);
++    peer_write(l, frame, 4 + len);
++}
++
++/* The next message, or false at the end of the connection */
++static bool peer_next(Link *l)
++{
++    uint8_t header[4];
++    ssize_t n = recv(l->fd, header, sizeof(header), MSG_WAITALL);
++
++    if (n == 0 || (n < 0 && errno == ECONNRESET)) {
++        return false;
++    }
++    g_assert_cmpint(n, ==, sizeof(header));
++    g_assert_cmpint(header[1], ==, 0);
++    l->type = header[0];
++    l->len = lduw_le_p(&header[2]);
++    g_assert_cmpuint(l->len, <=, PAYLOAD_MAX);
++    if (l->len) {
++        g_assert_cmpint(recv(l->fd, l->data, l->len, MSG_WAITALL), ==, l->len);
++    }
++    if (l->type == 'V') {
++        l->wires_len = l->len;
++        memcpy(l->wires, l->data, l->len);
++    }
++    return true;
++}
++
++static void peer_expect(Link *l, char type)
++{
++    g_assert_true(peer_next(l));
++    g_assert_cmpint(l->type, ==, type);
++}
++
++static uint32_t peer_state(Link *l, int word)
++{
++    g_assert_cmpint(l->type, ==, 'S');
++    g_assert_cmpuint(l->len, ==, STATE_WORDS * 4);
++    return ldl_le_p(l->data + word * 4);
++}
++
++static void peer_socket(Link *l)
++{
++    struct timeval limit = { .tv_sec = 30 };
++
++    if (l->fd >= 0) {
++        close(l->fd);
++    }
++    l->fd = unix_connect(l->path, &error_abort);
++    setsockopt(l->fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
++}
++
++static void peer_leave(Link *l)
++{
++    close(l->fd);
++    l->fd = -1;
++}
++
++static void peer_hello(Link *l)
++{
++    static const uint8_t hello[4] = { 1 };
++
++    peer_expect(l, 'H');
++    g_assert_cmpmem(l->data, l->len, hello, sizeof(hello));
++    peer_send(l, 'H', hello, sizeof(hello));
++}
++
++/* Connects and reads the state that QEMU tells */
++static void peer_connect(Link *l)
++{
++    peer_socket(l);
++    peer_hello(l);
++    peer_expect(l, 'S');
++}
++
++/* The answer comes once the message has had its effect */
++static void peer_reset(Link *l, bool released)
++{
++    uint8_t level = released;
++
++    peer_send(l, 'R', &level, 1);
++    peer_expect(l, 'S');
++    g_assert_cmphex(peer_state(l, RELEASED), ==, released);
++}
++
++static void peer_config(Link *l, uint16_t offset, uint32_t value)
++{
++    uint8_t data[6];
++
++    stw_le_p(data, offset);
++    stl_le_p(data + 2, value);
++    peer_send(l, 'C', data, sizeof(data));
++    peer_expect(l, 'S');
++}
++
++static void peer_put_wires(Link *l, uint8_t index, uint8_t data)
++{
++    uint8_t group[] = { index, data };
++
++    peer_send(l, 'V', group, sizeof(group));
++}
++
++/* Returns once the wires have had their effect, with the answer to it read */
++static void peer_wires(Link *l, uint8_t index, uint8_t data)
++{
++    static const uint8_t nothing[6];
++
++    l->wires_len = 0;
++    peer_put_wires(l, index, data);
++    peer_send(l, 'C', nothing, sizeof(nothing));
++    do {
++        g_assert_true(peer_next(l));
++    } while (l->type != 'S');
++}
++
++/* The data of a group in the wires message that came last */
++static int peer_group(Link *l, uint8_t index)
++{
++    int i, found = -1;
++
++    for (i = 0; i < l->wires_len; i += 2) {
++        if (l->wires[i] == index) {
++            g_assert_cmpint(found, ==, -1);
++            found = l->wires[i + 1];
++        }
++    }
++    return found;
++}
++
++/* Both ends make the channel of the wires work */
++static void link_up(Link *l)
++{
++    link_open(l);
++    reg_write(l, CTRL, WIRES_RDY);
++    peer_connect(l);
++    peer_reset(l, true);
++    peer_config(l, 0x20, 1);
++    g_assert_cmphex(peer_state(l, WIRES), ==, 0x3f03);
++    peer_expect(l, 'V');
++}
++
++/* The firmware restarts, or its driver resets the controller */
++static void block_reset(Link *l)
++{
++    qtest_writel(l->qts, SCU_KEY, SCU_UNLOCK);
++    qtest_writel(l->qts, SCU_RST2_SET, SCU_ESPI);
++    qtest_writel(l->qts, SCU_RST2_CLR, SCU_ESPI);
++}
++
++/* Without a host the bus is in reset, and the firmware sees that */
++static void test_alone(void)
++{
++    Link l = { };
++
++    link_open(&l);
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, 0);
++    g_assert_cmphex(reg_read(&l, SYSEVT), ==, SYSEVT_IDLE);
++    g_assert_cmphex(reg_read(&l, CH1_CONF), ==, 0x3f00);
++    reg_write(&l, CTRL, WIRES_RDY);
++    g_assert_cmphex(reg_read(&l, CH1_CONF), ==, 0x3f00);
++    link_close(&l);
++}
++
++/* Each channel's driver sets and clears bits of its own */
++static void test_interrupts(void)
++{
++    Link l = { };
++
++    link_open(&l);
++    reg_write(&l, INT_EN, RST_RELEASE);
++    reg_write(&l, INT_EN, GPIO_INT);
++    g_assert_cmphex(reg_read(&l, INT_EN), ==, RST_RELEASE | GPIO_INT);
++    g_assert_false(irq(&l));
++
++    peer_connect(&l);
++    peer_reset(&l, true);
++    g_assert_true(irq(&l));
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, RST_RELEASE);
++
++    reg_write(&l, INT_EN_CLR, RST_RELEASE);
++    g_assert_cmphex(reg_read(&l, INT_EN), ==, GPIO_INT);
++    g_assert_false(irq(&l));
++    reg_write(&l, INT_EN, RST_RELEASE);
++    g_assert_true(irq(&l));
++
++    /* Repeated, it is no other release */
++    reg_write(&l, INT_STS, RST_RELEASE);
++    g_assert_false(irq(&l));
++    peer_reset(&l, true);
++    g_assert_false(irq(&l));
++    link_close(&l);
++}
++
++static void test_config(void)
++{
++    Link l = { };
++
++    link_open(&l);
++    peer_connect(&l);
++    g_assert_cmphex(peer_state(&l, RELEASED), ==, 0);
++    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x030c0003);
++    g_assert_cmphex(peer_state(&l, PERIPHERAL), ==, 0x1131);
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f00);
++
++    /* The bus is in reset */
++    peer_config(&l, 0x20, 1);
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f00);
++
++    peer_reset(&l, true);
++    peer_config(&l, 0x20, ~0u);
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f3f01);
++    g_assert_cmphex(reg_read(&l, CH1_CONF), ==, 0x3f3f01);
++
++    /* The firmware is ready later, and QEMU says so */
++    reg_write(&l, CTRL, WIRES_RDY);
++    peer_expect(&l, 'S');
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f3f03);
++    peer_expect(&l, 'V');
++
++    /* 66 MHz and quad are possible, the next value of each is not */
++    peer_config(&l, 0x08, 0x08400000);
++    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x0b4c0003);
++    peer_config(&l, 0x08, 0x0c000000);
++    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x0b4c0003);
++    peer_config(&l, 0x08, 0x00500000);
++    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x0b4c0003);
++    /* Nor is a payload of 512 bytes */
++    peer_config(&l, 0x10, 0x1401);
++    g_assert_cmphex(peer_state(&l, PERIPHERAL), ==, 0x1131);
++
++    peer_reset(&l, false);
++    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x030c0003);
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f00);
++    link_close(&l);
++}
++
++static void test_wires_in(void)
++{
++    Link l = { };
++
++    link_up(&l);
++    reg_write(&l, INT_STS, ~0u);
++    reg_write(&l, INT_EN, SYSEVT_INT | SYSEVT1_INT);
++    reg_write(&l, SYSEVT_EN, PLTRST | 1);
++    reg_write(&l, SYSEVT_T0, 1);
++    reg_write(&l, SYSEVT_T2, PLTRST);
++
++    /* Only the wires that the message calls valid change */
++    peer_wires(&l, 0x02, 0x15);
++    g_assert_cmphex(reg_read(&l, SYSEVT) & 7, ==, 1);
++    g_assert_true(irq(&l));
++    g_assert_cmphex(reg_read(&l, SYSEVT_STS), ==, 1);
++    reg_write(&l, SYSEVT_STS, 1);
++    reg_write(&l, INT_STS, SYSEVT_INT);
++    g_assert_false(irq(&l));
++
++    /* The same level again, and the edge that is no event */
++    peer_wires(&l, 0x02, 0x11);
++    peer_wires(&l, 0x02, 0x10);
++    g_assert_cmphex(reg_read(&l, SYSEVT) & 7, ==, 0);
++    g_assert_false(irq(&l));
++
++    /* Both edges */
++    peer_wires(&l, 0x03, 0x22);
++    g_assert_true(irq(&l));
++    reg_write(&l, INT_STS, SYSEVT_INT);
++    peer_wires(&l, 0x03, 0x20);
++    g_assert_true(irq(&l));
++    reg_write(&l, INT_STS, SYSEVT_INT);
++
++    reg_write(&l, SYSEVT1_EN, 1);
++    reg_write(&l, SYSEVT1_T2, 1);
++    peer_wires(&l, 0x41, 0x11);
++    g_assert_cmphex(peer_group(&l, 0x40), ==, 0x11);
++    g_assert_cmphex(reg_read(&l, SYSEVT1), ==, 0x100001);
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, SYSEVT1_INT);
++
++    /* Groups that are the target's own, and that nobody has */
++    peer_wires(&l, 0x05, 0xf0);
++    peer_wires(&l, 0x7f, 0xff);
++    g_assert_cmphex(reg_read(&l, SYSEVT) & BOOT, ==, BOOT);
++    link_close(&l);
++}
++
++static void test_wires_out(void)
++{
++    Link l = { };
++    uint32_t v;
++
++    link_up(&l);
++    g_assert_cmphex(peer_group(&l, 0x04), ==, 0xdc);
++    g_assert_cmphex(peer_group(&l, 0x05), ==, 0xf9);
++    g_assert_cmphex(peer_group(&l, 0x06), ==, 0xf7);
++    g_assert_cmphex(peer_group(&l, 0x40), ==, 0x10);
++    g_assert_cmpuint(l.wires_len, ==, 8);
++
++    peer_wires(&l, 0x03, 0x22);
++    /* The levels of the host's wires are not the firmware's to change */
++    v = reg_read(&l, SYSEVT);
++    reg_write(&l, SYSEVT, (v & ~(SCI | PLTRST)) | 1);
++    peer_expect(&l, 'V');
++    g_assert_cmpuint(l.wires_len, ==, 2);
++    g_assert_cmphex(peer_group(&l, 0x06), ==, 0xf6);
++    g_assert_cmphex(reg_read(&l, SYSEVT), ==, v & ~SCI);
++
++    /* The acknowledgements follow the warnings */
++    peer_wires(&l, 0x07, 0x11);
++    g_assert_cmphex(peer_group(&l, 0x06), ==, 0xfe);
++    peer_wires(&l, 0x07, 0x10);
++    g_assert_cmphex(peer_group(&l, 0x06), ==, 0xf6);
++    peer_wires(&l, 0x03, 0x44);
++    g_assert_cmphex(peer_group(&l, 0x04), ==, 0xdd);
++    link_close(&l);
++}
++
++static void test_gpio(void)
++{
++    Link l = { };
++
++    link_up(&l);
++    reg_write(&l, INT_STS, ~0u);
++    reg_write(&l, INT_EN, GPIO_INT);
++    reg_write(&l, GPIO_DIR, 0xf0);
++    peer_expect(&l, 'V');
++    g_assert_cmphex(peer_group(&l, 129), ==, 0xf0);
++
++    reg_write(&l, GPIO_VAL, 0xffffffff);
++    peer_expect(&l, 'V');
++    g_assert_cmpuint(l.wires_len, ==, 2);
++    g_assert_cmphex(peer_group(&l, 129), ==, 0xff);
++    g_assert_cmphex(reg_read(&l, GPIO_VAL), ==, 0xf0);
++
++    /* A wire that the firmware drives is not the host's */
++    peer_wires(&l, 129, 0xff);
++    g_assert_false(irq(&l));
++    g_assert_cmphex(reg_read(&l, GPIO_VAL), ==, 0xf0);
++
++    peer_wires(&l, 135, 0x88);
++    g_assert_true(irq(&l));
++    g_assert_cmphex(reg_read(&l, GPIO_VAL), ==, 0x800000f0);
++    link_close(&l);
++}
++
++static void test_platform_reset(void)
++{
++    Link l = { };
++
++    link_up(&l);
++    peer_wires(&l, 0x03, 0x33);
++    peer_config(&l, 0x10, 0x3205);
++    g_assert_cmphex(peer_state(&l, PERIPHERAL), ==, 0x3235);
++    reg_write(&l, SYSEVT, reg_read(&l, SYSEVT) & ~SCI);
++    peer_expect(&l, 'V');
++    reg_write(&l, INT_STS, ~0u);
++
++    peer_put_wires(&l, 0x03, 0x20);
++    peer_expect(&l, 'S');
++    g_assert_cmphex(peer_state(&l, PERIPHERAL), ==, 0x1131);
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f03);
++    /* The wires of the peripherals are idle, and those of suspend are not */
++    g_assert_cmphex(reg_read(&l, SYSEVT), ==, SYSEVT_IDLE | BOOT | 0x10);
++    peer_expect(&l, 'V');
++    g_assert_cmphex(peer_group(&l, 0x06), ==, 0xf7);
++    reg_write(&l, SYSEVT, reg_read(&l, SYSEVT) & ~SCI);
++    g_assert_cmphex(reg_read(&l, SYSEVT) & SCI, ==, SCI);
++
++    /* The host's warning belongs to that reset as well */
++    peer_wires(&l, 0x07, 0x11);
++    g_assert_cmphex(reg_read(&l, SYSEVT), ==, SYSEVT_IDLE | BOOT | 0x10);
++    peer_wires(&l, 0x03, 0x22);
++    peer_wires(&l, 0x07, 0x11);
++    g_assert_cmphex(reg_read(&l, SYSEVT) & HOST_WARN, ==, HOST_WARN);
++    link_close(&l);
++}
++
++static void test_bus_reset(void)
++{
++    Link l = { };
++
++    link_up(&l);
++    reg_write(&l, INT_EN, RST_RELEASE | SYSEVT_INT);
++    reg_write(&l, INT_STS, ~0u);
++    peer_wires(&l, 0x03, 0x33);
++    peer_reset(&l, false);
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f00);
++    g_assert_cmphex(reg_read(&l, SYSEVT), ==, SYSEVT_IDLE);
++    g_assert_cmphex(reg_read(&l, CTRL), ==, WIRES_RDY);
++    g_assert_false(irq(&l));
++
++    /* Wires in a reset are ignored */
++    peer_wires(&l, 0x03, 0x33);
++    g_assert_cmphex(reg_read(&l, SYSEVT), ==, SYSEVT_IDLE);
++
++    peer_reset(&l, true);
++    g_assert_true(irq(&l));
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f02);
++    /* and so are they before the channel is on */
++    peer_wires(&l, 0x03, 0x33);
++    g_assert_cmphex(reg_read(&l, SYSEVT), ==, SYSEVT_IDLE | BOOT);
++    link_close(&l);
++}
++
++/* A channel that is switched off leaves the wires as they are */
++static void test_channel_off(void)
++{
++    Link l = { };
++
++    link_up(&l);
++    peer_wires(&l, 0x03, 0x33);
++    peer_config(&l, 0x20, 0);
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f02);
++    peer_wires(&l, 0x03, 0x30);
++    g_assert_cmphex(reg_read(&l, SYSEVT) & 0x30, ==, 0x30);
++    reg_write(&l, SYSEVT, reg_read(&l, SYSEVT) & ~SCI);
++
++    /* Switched on, it tells all of the target's wires */
++    peer_config(&l, 0x20, 1);
++    peer_expect(&l, 'V');
++    g_assert_cmphex(peer_group(&l, 0x05), ==, 0xf9);
++    g_assert_cmphex(peer_group(&l, 0x06), ==, 0xf6);
++    link_close(&l);
++}
++
++/*
++ * The driver resets the block at every release of the bus's reset. The host
++ * does not see that, so what it said must outlast it.
++ */
++static void test_block_reset(void)
++{
++    Link l = { };
++    uint32_t resets;
++
++    link_up(&l);
++    reg_write(&l, INT_EN, RST_RELEASE);
++    reg_write(&l, GPIO_DIR, 0xf);
++    peer_expect(&l, 'V');
++    g_assert_true(irq(&l));
++    peer_wires(&l, 0x03, 0x33);
++
++    resets = peer_state(&l, RESETS);
++    block_reset(&l);
++    peer_expect(&l, 'S');
++    g_assert_cmpuint(peer_state(&l, RESETS), ==, resets + 1);
++    g_assert_cmphex(peer_state(&l, RELEASED), ==, 1);
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f01);
++    g_assert_false(irq(&l));
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, 0);
++    g_assert_cmphex(reg_read(&l, INT_EN), ==, 0);
++    g_assert_cmphex(reg_read(&l, CTRL), ==, 0);
++    g_assert_cmphex(reg_read(&l, GPIO_DIR), ==, 0);
++    g_assert_cmphex(reg_read(&l, SYSEVT), ==, SYSEVT_IDLE | 0x30);
++
++    reg_write(&l, CTRL, WIRES_RDY);
++    peer_expect(&l, 'S');
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f03);
++    peer_expect(&l, 'V');
++    g_assert_cmphex(peer_group(&l, 0x05), ==, 0xf9);
++
++    /* Another block's reset is not this one's */
++    qtest_writel(l.qts, SCU_RST2_SET, SCU_ESPI << 1);
++    g_assert_cmphex(reg_read(&l, CTRL), ==, WIRES_RDY);
++    link_close(&l);
++}
++
++/* The controller acknowledges a warning that is older than its reset */
++static void test_block_reset_warned(void)
++{
++    Link l = { };
++
++    link_up(&l);
++    peer_wires(&l, 0x03, 0x66);
++    peer_wires(&l, 0x07, 0x11);
++    peer_wires(&l, 0x41, 0x11);
++    block_reset(&l);
++    peer_expect(&l, 'S');
++    g_assert_cmphex(reg_read(&l, SYSEVT) & (OOB_ACK | HOST_ACK), ==, 0);
++    reg_write(&l, CTRL, WIRES_RDY);
++    peer_expect(&l, 'S');
++    peer_expect(&l, 'V');
++    g_assert_cmphex(peer_group(&l, 0x04), ==, 0xdd);
++    g_assert_cmphex(peer_group(&l, 0x06), ==, 0xff);
++    g_assert_cmphex(peer_group(&l, 0x40), ==, 0x11);
++
++    /* One that ends and one that comes while the firmware is not there */
++    block_reset(&l);
++    peer_expect(&l, 'S');
++    peer_wires(&l, 0x07, 0x10);
++    peer_wires(&l, 0x41, 0x10);
++    block_reset(&l);
++    peer_expect(&l, 'S');
++    peer_wires(&l, 0x41, 0x11);
++    block_reset(&l);
++    peer_expect(&l, 'S');
++    reg_write(&l, CTRL, WIRES_RDY);
++    peer_expect(&l, 'S');
++    peer_expect(&l, 'V');
++    g_assert_cmphex(peer_group(&l, 0x04), ==, 0xdd);
++    g_assert_cmphex(peer_group(&l, 0x06), ==, 0xf7);
++    g_assert_cmphex(peer_group(&l, 0x40), ==, 0x11);
++    link_close(&l);
++}
++
++/* Resets that nobody saw are counted, and those of the host are not */
++static void test_reset_counter(void)
++{
++    Link l = { };
++    uint32_t resets;
++
++    link_up(&l);
++    peer_config(&l, 0, 0);
++    resets = peer_state(&l, RESETS) + 2;
++    peer_leave(&l);
++    block_reset(&l);
++    block_reset(&l);
++    reg_write(&l, CTRL, WIRES_RDY);
++    peer_connect(&l);
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f03);
++    g_assert_cmpuint(peer_state(&l, RESETS), ==, resets);
++    peer_expect(&l, 'V');
++
++    peer_reset(&l, false);
++    peer_reset(&l, true);
++    peer_leave(&l);
++    peer_connect(&l);
++    g_assert_cmpuint(peer_state(&l, RESETS), ==, resets);
++    link_close(&l);
++}
++
++static void test_machine_reset(void)
++{
++    Link l = { };
++
++    link_up(&l);
++    peer_wires(&l, 0x03, 0x33);
++    qtest_system_reset(l.qts);
++    peer_expect(&l, 'S');
++    g_assert_cmphex(peer_state(&l, RELEASED), ==, 1);
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f01);
++    g_assert_cmphex(reg_read(&l, SYSEVT), ==, SYSEVT_IDLE | 0x30);
++    link_close(&l);
++}
++
++/* While nobody is there all stays, and the next peer is told all */
++static void test_reconnect(void)
++{
++    Link l = { };
++
++    link_up(&l);
++    peer_wires(&l, 0x03, 0x33);
++    peer_leave(&l);
++    g_assert_cmphex(reg_read(&l, SYSEVT), ==, SYSEVT_IDLE | BOOT | 0x30);
++    g_assert_cmphex(reg_read(&l, CH1_CONF), ==, 0x3f03);
++    reg_write(&l, SYSEVT, reg_read(&l, SYSEVT) & ~SCI);
++
++    peer_connect(&l);
++    g_assert_cmphex(peer_state(&l, RELEASED), ==, 1);
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f03);
++    peer_expect(&l, 'V');
++    g_assert_cmpuint(l.wires_len, ==, 8);
++    g_assert_cmphex(peer_group(&l, 0x06), ==, 0xf6);
++    g_assert_cmphex(reg_read(&l, SYSEVT) & 0x30, ==, 0x30);
++    link_close(&l);
++}
++
++/* What a peer sent before it left still counts, up to where it was cut */
++static void test_cut(void)
++{
++    static const uint8_t cut[] = { 'V', 0, 2, 0, 0x02 };
++    static const uint8_t whole[] = { 'V', 0, 2, 0, 0x02, 0x44 };
++    Link l = { };
++    int i;
++
++    link_up(&l);
++    peer_write(&l, cut, sizeof(cut));
++    peer_connect(&l);
++    peer_expect(&l, 'V');
++    g_assert_cmphex(reg_read(&l, SYSEVT) & 7, ==, 0);
++
++    /* A message may come in pieces */
++    for (i = 0; i < sizeof(whole); i++) {
++        peer_write(&l, &whole[i], 1);
++    }
++    peer_config(&l, 0, 0);
++    g_assert_cmphex(reg_read(&l, SYSEVT) & 7, ==, 4);
++    link_close(&l);
++}
++
++static void test_wrong(void)
++{
++    static const struct {
++        bool no_hello;
++        uint8_t len;
++        uint8_t bytes[12];
++    } wrong[] = {
++        /* no hello, another version, one of a wrong length, one too many */
++        { true, 5, { 'R', 0, 1, 0, 1 } },
++        { true, 8, { 'H', 0, 4, 0, 2 } },
++        { true, 7, { 'H', 0, 3, 0, 1 } },
++        { true, 9, { 'H', 0, 5, 0, 1 } },
++        { false, 8, { 'H', 0, 4, 0, 1 } },
++        /* the header: an unknown type, the zero byte, the length */
++        { false, 4, { 'x' } },
++        { false, 5, { 'R', 1, 1, 0, 1 } },
++        { false, 4, { 'V', 0, 130, 0 } },
++        { false, 4, { 'V', 0, 0xff, 0xff } },
++        /* the payload */
++        { false, 4, { 'R' } },
++        { false, 6, { 'R', 0, 2, 0, 1, 0 } },
++        { false, 5, { 'R', 0, 1, 0, 2 } },
++        { false, 9, { 'C', 0, 5, 0, 0x20, 0, 1 } },
++        { false, 11, { 'C', 0, 7, 0, 0x20, 0, 1 } },
++        { false, 4, { 'V' } },
++        { false, 7, { 'V', 0, 3, 0, 2, 0x77, 2 } },
++        /* only QEMU sends it */
++        { false, 4, { 'S' } },
++    };
++    Link l = { };
++    int i;
++
++    link_up(&l);
++    peer_wires(&l, 0x03, 0x33);
++    for (i = 0; i < ARRAY_SIZE(wrong); i++) {
++        peer_socket(&l);
++        if (wrong[i].no_hello) {
++            peer_expect(&l, 'H');
++        } else {
++            peer_hello(&l);
++        }
++        peer_write(&l, wrong[i].bytes, wrong[i].len);
++        while (peer_next(&l)) {
++            /* what QEMU sent before it saw the message */
++        }
++        /* It has changed nothing */
++        g_assert_cmphex(reg_read(&l, SYSEVT), ==, SYSEVT_IDLE | BOOT | 0x30);
++        g_assert_cmphex(reg_read(&l, CH1_CONF), ==, 0x3f03);
++    }
++
++    /* and the next peer is welcome */
++    peer_connect(&l);
++    link_close(&l);
++}
++
++/*
++ * A peer that reads nothing does not hold up the machine, and gets the latest
++ * levels when it reads on
++ */
++static void test_slow_peer(void)
++{
++    Link l = { };
++    uint32_t v;
++    int i, group, peripherals = -1;
++
++    link_up(&l);
++    peer_wires(&l, 0x03, 0x22);
++    v = reg_read(&l, SYSEVT) & ~SCI;
++    for (i = 0; i < 100000; i++) {
++        reg_write(&l, SYSEVT, v | (i & 1 ? SCI : 0));
++    }
++    reg_write(&l, SYSEVT, v);
++    reg_write(&l, GPIO_DIR, 1);
++    do {
++        peer_expect(&l, 'V');
++        group = peer_group(&l, 0x06);
++        if (group >= 0) {
++            peripherals = group;
++        }
++    } while (peer_group(&l, 128) < 0);
++    g_assert_cmphex(peripherals, ==, 0xf6);
++    link_close(&l);
++}
++
++#define BLOCK_WRITES    20000
++
++/* The firmware moves a wire until QEMU cannot send any more */
++static void peer_block(Link *l)
++{
++    uint32_t v = reg_read(l, SYSEVT);
++    int i;
++
++    for (i = 0; i < BLOCK_WRITES; i++) {
++        reg_write(l, SYSEVT, v ^ (i & 1 ? 0 : WAKE));
++    }
++}
++
++/* Reads on until all has come, and returns the last data of the group */
++static int peer_unblock(Link *l, uint8_t index)
++{
++    /* The answer to the first may come before the wires do */
++    static const uint8_t counts[] = { 0x2f, 0x3f };
++    int i, last = -1, messages = 0;
++
++    for (i = 0; i < ARRAY_SIZE(counts); i++) {
++        uint8_t config[6] = { 0x20, 0, 1, 0, counts[i], 0 };
++
++        peer_send(l, 'C', config, sizeof(config));
++        do {
++            l->wires_len = 0;
++            g_assert_true(peer_next(l));
++            if (peer_group(l, index) >= 0) {
++                last = peer_group(l, index);
++            }
++            messages++;
++        } while (l->type != 'S' ||
++                 peer_state(l, WIRES) != (counts[i] << 16 | 0x3f03));
++    }
++    /* Most of what the firmware did was left out */
++    g_assert_cmpint(messages, <, BLOCK_WRITES);
++    return last;
++}
++
++/*
++ * A peer that reads slowly knows of a reset, and so that wires went to their
++ * defaults. It has to hear of those that are back at the levels before that.
++ */
++static void test_slow_peer_reset(void)
++{
++    static const uint8_t asserted, released = 1;
++    static const uint8_t enable[6] = { 0x20, 0, 1, 0, 0x3f, 0 };
++    static const uint8_t disable[6] = { 0x20, 0, 0, 0, 0x3f, 0 };
++    Link l = { };
++
++    link_up(&l);
++    peer_config(&l, 0x20, 0x3f0001);
++    peer_wires(&l, 0x03, 0x22);
++    reg_write(&l, SYSEVT, reg_read(&l, SYSEVT) & ~SCI);
++    peer_expect(&l, 'V');
++
++    peer_block(&l);
++    peer_send(&l, 'R', &asserted, 1);
++    peer_send(&l, 'R', &released, 1);
++    peer_send(&l, 'C', enable, sizeof(enable));
++    peer_put_wires(&l, 0x02, 0x11);
++    while (!(reg_read(&l, SYSEVT) & 1)) {
++        /* QEMU has not handled the last of them */
++    }
++    g_assert_cmphex(peer_unblock(&l, 0x05), ==, 0xf9);
++
++    peer_wires(&l, 0x03, 0x22);
++    reg_write(&l, SYSEVT, reg_read(&l, SYSEVT) & ~SCI);
++    peer_expect(&l, 'V');
++    peer_block(&l);
++    peer_put_wires(&l, 0x03, 0x20);
++    peer_put_wires(&l, 0x03, 0x22);
++    peer_put_wires(&l, 0x02, 0x44);
++    while (!(reg_read(&l, SYSEVT) & 4)) {
++        /* likewise */
++    }
++    g_assert_cmphex(reg_read(&l, SYSEVT) & SCI, ==, SCI);
++    reg_write(&l, SYSEVT, reg_read(&l, SYSEVT) & ~SCI);
++    g_assert_cmphex(peer_unblock(&l, 0x06), ==, 0xf6);
++
++    peer_block(&l);
++    block_reset(&l);
++    reg_write(&l, CTRL, WIRES_RDY);
++    g_assert_cmphex(peer_unblock(&l, 0x05), ==, 0xf9);
++
++    /* A channel that begins to work tells all */
++    peer_wires(&l, 0x02, 0x10);
++    peer_block(&l);
++    peer_send(&l, 'C', disable, sizeof(disable));
++    peer_send(&l, 'C', enable, sizeof(enable));
++    peer_put_wires(&l, 0x02, 0x11);
++    while (!(reg_read(&l, SYSEVT) & 1)) {
++        /* likewise */
++    }
++    g_assert_cmphex(peer_unblock(&l, 0x05), ==, 0xf9);
++    link_close(&l);
++}
++
++/* What the firmware asks for in vain is in the log */
++static void test_unimplemented(void)
++{
++    g_autofree char *log = NULL;
++    g_autofree char *text = NULL;
++    Link l = { };
++    int fd = g_file_open_tmp("espi-log-XXXXXX", &log, NULL);
++
++    g_assert_cmpint(fd, >=, 0);
++    close(fd);
++    l.qts = qtest_initf("-machine ast2600-evb -d unimp -D %s", log);
++    reg_write(&l, CTRL, GPIO_SOFT | WIRES_RDY);
++    g_assert_true(g_file_get_contents(log, &text, NULL, NULL));
++    g_assert_null(strstr(text, "GPIO"));
++    g_clear_pointer(&text, g_free);
++
++    reg_write(&l, CTRL, 0);
++    reg_write(&l, CTRL, WIRES_RDY);
++    g_assert_true(g_file_get_contents(log, &text, NULL, NULL));
++    g_assert_nonnull(strstr(text, "do not lead to the chip's GPIO pins"));
++    g_assert_null(strstr(text, "keep their indexes"));
++    g_clear_pointer(&text, g_free);
++
++    reg_write(&l, GPIO_GROUP, 0x03020100);
++    g_assert_true(g_file_get_contents(log, &text, NULL, NULL));
++    g_assert_nonnull(strstr(text, "keep their indexes"));
++    qtest_quit(l.qts);
++    unlink(log);
++}
++
++static void migrate(QTestState *from, QTestState *to, const char *uri)
++{
++    qtest_qmp_assert_success(from, "{ 'execute': 'migrate', "
++                             "'arguments': { 'uri': %s } }", uri);
++    qtest_qmp_eventwait(from, "STOP");
++    for (;;) {
++        g_autoptr(QDict) info = qtest_qmp_assert_success_ref(
++            from, "{ 'execute': 'query-migrate' }");
++        const char *status = qdict_get_str(info, "status");
++
++        g_assert_cmpstr(status, !=, "failed");
++        if (g_str_equal(status, "completed")) {
++            break;
++        }
++        g_usleep(1000);
++    }
++    qtest_qmp_assert_success(to, "{ 'execute': 'migrate-incoming', "
++                             "'arguments': { 'uri': %s } }", uri);
++    qtest_qmp_eventwait(to, "RESUME");
++}
++
++/* A controller without a host is as any other device */
++static void test_migration(void)
++{
++    static const struct {
++        uint16_t reg;
++        uint32_t value;
++    } regs[] = {
++        { CTRL, GPIO_SOFT | WIRES_RDY },
++        { INT_EN, RST_RELEASE | GPIO_INT },
++        { SYSEVT_EN, 0xffffffff },
++        { SYSEVT_T2, PLTRST },
++        { GPIO_DIR, 0xf0 },
++        { SYSEVT1_EN, 1 },
++    };
++    g_autofree char *file = NULL;
++    g_autofree char *uri = NULL;
++    Link from = { }, to = { };
++    int i, fd = g_file_open_tmp("espi-state-XXXXXX", &file, NULL);
++
++    g_assert_cmpint(fd, >=, 0);
++    close(fd);
++    uri = g_strdup_printf("file:%s", file);
++    from.qts = qtest_init("-machine ast2600-evb");
++    to.qts = qtest_init("-machine ast2600-evb -incoming defer");
++    for (i = 0; i < ARRAY_SIZE(regs); i++) {
++        reg_write(&from, regs[i].reg, regs[i].value);
++        g_assert_cmphex(reg_read(&to, regs[i].reg), !=, regs[i].value);
++    }
++    migrate(from.qts, to.qts, uri);
++    for (i = 0; i < ARRAY_SIZE(regs); i++) {
++        g_assert_cmphex(reg_read(&to, regs[i].reg), ==, regs[i].value);
++    }
++    g_assert_cmphex(reg_read(&to, CH1_CONF), ==, 0x3f00);
++    qtest_quit(from.qts);
++    qtest_quit(to.qts);
++    unlink(file);
++}
++
++/* One link has one host, and something has to be its target */
++static void test_refused(void)
++{
++    static const struct {
++        const char *devices;
++        const char *error;
++    } refused[] = {
++        { "-device espi-extern,chardev=a,target=/machine/soc/espi "
++          "-device espi-extern,chardev=b,target=/machine/soc/espi",
++          "has a host already" },
++        { "-device espi-extern,chardev=a", "must name an eSPI controller" },
++        { "-device espi-extern,target=/machine/soc/espi",
++          "requires a socket chardev" },
++        { "-device espi-extern,chardev=n,target=/machine/soc/espi",
++          "requires a socket chardev" },
++    };
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(refused); i++) {
++        g_autofree char *err = NULL;
++        g_autofree char *cmd = g_strdup_printf(
++            "%s -machine ast2600-evb -S -display none -chardev null,id=n "
++            "-chardev socket,id=a,host=127.0.0.1,port=0,server=on,wait=off "
++            "-chardev socket,id=b,host=127.0.0.1,port=0,server=on,wait=off "
++            "-serial null -monitor none %s",
++            g_getenv("QTEST_QEMU_BINARY"), refused[i].devices);
++        int status;
++
++        g_assert_true(g_spawn_command_line_sync(cmd, NULL, &err, &status,
++                                                NULL));
++        g_assert_true(WIFEXITED(status) && WEXITSTATUS(status) == 1);
++        g_assert_nonnull(strstr(err, refused[i].error));
++    }
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    qtest_add_func("/ast2600/espi/alone", test_alone);
++    qtest_add_func("/ast2600/espi/interrupts", test_interrupts);
++    qtest_add_func("/ast2600/espi/config", test_config);
++    qtest_add_func("/ast2600/espi/wires-in", test_wires_in);
++    qtest_add_func("/ast2600/espi/wires-out", test_wires_out);
++    qtest_add_func("/ast2600/espi/gpio", test_gpio);
++    qtest_add_func("/ast2600/espi/platform-reset", test_platform_reset);
++    qtest_add_func("/ast2600/espi/bus-reset", test_bus_reset);
++    qtest_add_func("/ast2600/espi/channel-off", test_channel_off);
++    qtest_add_func("/ast2600/espi/block-reset", test_block_reset);
++    qtest_add_func("/ast2600/espi/block-reset-warned", test_block_reset_warned);
++    qtest_add_func("/ast2600/espi/reset-counter", test_reset_counter);
++    qtest_add_func("/ast2600/espi/machine-reset", test_machine_reset);
++    qtest_add_func("/ast2600/espi/reconnect", test_reconnect);
++    qtest_add_func("/ast2600/espi/cut", test_cut);
++    qtest_add_func("/ast2600/espi/wrong", test_wrong);
++    qtest_add_func("/ast2600/espi/slow-peer", test_slow_peer);
++    qtest_add_func("/ast2600/espi/slow-peer-reset", test_slow_peer_reset);
++    qtest_add_func("/ast2600/espi/unimplemented", test_unimplemented);
++    qtest_add_func("/ast2600/espi/migration", test_migration);
++    qtest_add_func("/ast2600/espi/refused", test_refused);
++
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 178dba2..ff16b6c 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -250,6 +250,7 @@ qtests_npcm8xx = \
+ qtests_aspeed = \
+   ['aspeed-acry-test',
+    'aspeed-emmc-test',
++   'aspeed-espi-extern-test',
+    'aspeed_gpio-test',
+    'aspeed-flash-drive-test',
+    'aspeed-ftgmac100-test',
