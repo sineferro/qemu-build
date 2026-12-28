@@ -21,13 +21,15 @@ bits, which belong to the BMC, untouched. A host then marks a byte by
 writing strN before idrN, as a real host's choice of port does.
 
 The qtest frames a Get Device ID request through KCS3 and checks the
-BMC view of IBF and C/D after every byte, and that a strN write
-changes no other status bit.
+BMC view of IBF, C/D and the interrupt after every byte, and that a
+strN write changes no other status bit. It runs on the AST2400 and
+AST2500, whose LPC block has one interrupt for all of it, and on the
+AST2600, where each channel has its own.
 ---
  hw/misc/aspeed_lpc.c          |   9 ++-
- tests/qtest/aspeed_lpc-test.c | 101 ++++++++++++++++++++++++++++++++++
+ tests/qtest/aspeed_lpc-test.c | 163 ++++++++++++++++++++++++++++++++++
  tests/qtest/meson.build       |   1 +
- 3 files changed, 110 insertions(+), 1 deletion(-)
+ 3 files changed, 172 insertions(+), 1 deletion(-)
  create mode 100644 tests/qtest/aspeed_lpc-test.c
 
 diff --git a/hw/misc/aspeed_lpc.c b/hw/misc/aspeed_lpc.c
@@ -55,7 +57,7 @@ new file mode 100644
 index 0000000..0a75890
 --- /dev/null
 +++ b/tests/qtest/aspeed_lpc-test.c
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,163 @@
 +/*
 + * QTest testcase for the host side of the ASPEED LPC KCS channels
 + *
@@ -67,10 +69,17 @@ index 0000000..0a75890
 +#include "qobject/qdict.h"
 +#include "libqtest.h"
 +
-+#define AST2600_LPC_BASE    0x1e789000
-+#define LPC_IDR3            (AST2600_LPC_BASE + 0x2c)
-+#define LPC_ODR3            (AST2600_LPC_BASE + 0x38)
-+#define LPC_STR3            (AST2600_LPC_BASE + 0x44)
++/* The registers are at the same offsets on every SoC */
++#define LPC_BASE            0x1e789000
++#define LPC_HICR0           (LPC_BASE + 0x00)
++#define   HICR0_LPC3E       BIT(7)
++#define LPC_HICR2           (LPC_BASE + 0x08)
++#define   HICR2_IBFIE3      BIT(3)
++#define LPC_HICR4           (LPC_BASE + 0x10)
++#define   HICR4_KCSENBL     BIT(2)
++#define LPC_IDR3            (LPC_BASE + 0x2c)
++#define LPC_ODR3            (LPC_BASE + 0x38)
++#define LPC_STR3            (LPC_BASE + 0x44)
 +#define   STR_OBF           BIT(0)
 +#define   STR_IBF           BIT(1)
 +#define   STR_CMD_DATA      BIT(3)
@@ -81,6 +90,39 @@ index 0000000..0a75890
 +/* IPMI v2.0, section 9.10 */
 +#define KCS_WRITE_START     0x61
 +#define KCS_WRITE_END       0x62
++
++typedef struct LpcSoC {
++    const char *machine;
++    const char *intc;
++    int kcs3_irq;
++} LpcSoC;
++
++/* All of the LPC block shares one interrupt */
++static const LpcSoC ast2400 = {
++    .machine = "-machine palmetto-bmc",
++    .intc = "/machine/soc/vic",
++    .kcs3_irq = 8,
++};
++
++static const LpcSoC ast2500 = {
++    .machine = "-machine ast2500-evb",
++    .intc = "/machine/soc/vic",
++    .kcs3_irq = 8,
++};
++
++static const LpcSoC ast2600 = {
++    .machine = "-machine ast2600-evb",
++    .intc = "/machine/soc/a7mpcore",
++    .kcs3_irq = 140,
++};
++
++static QTestState *lpc_start(const LpcSoC *soc, const char *args)
++{
++    QTestState *s = qtest_initf("%s%s", soc->machine, args);
++
++    qtest_irq_intercept_in(s, soc->intc);
++    return s;
++}
 +
 +static void lpc_qom_set(QTestState *s, const char *prop, uint32_t val)
 +{
@@ -100,37 +142,50 @@ index 0000000..0a75890
 +    lpc_qom_set(s, "idr3", byte);
 +}
 +
-+/* The BMC sees IBF with the expected C/D bit and consumes the byte */
-+static void bmc_expect(QTestState *s, bool cmd, uint8_t byte)
++/*
++ * The BMC is interrupted, sees IBF with the expected C/D bit and consumes the
++ * byte
++ */
++static void bmc_expect(QTestState *s, const LpcSoC *soc, bool cmd,
++                       uint8_t byte)
 +{
 +    uint32_t str = qtest_readl(s, LPC_STR3);
 +
++    g_assert_true(qtest_get_irq(s, soc->kcs3_irq));
 +    g_assert_cmphex(str & STR_IBF, ==, STR_IBF);
 +    g_assert_cmphex(str & STR_CMD_DATA, ==, cmd ? STR_CMD_DATA : 0);
 +    g_assert_cmphex(qtest_readl(s, LPC_IDR3), ==, byte);
 +    g_assert_cmphex(qtest_readl(s, LPC_STR3) & STR_IBF, ==, 0);
++    g_assert_false(qtest_get_irq(s, soc->kcs3_irq));
 +}
 +
-+static void test_kcs_get_device_id(void)
++static void test_kcs_get_device_id(const void *opaque)
 +{
-+    QTestState *s = qtest_init("-machine ast2600-evb");
++    const LpcSoC *soc = opaque;
++    QTestState *s = lpc_start(soc, "");
++
++    qtest_writel(s, LPC_HICR0, HICR0_LPC3E);
++    qtest_writel(s, LPC_HICR4, HICR4_KCSENBL);
++    qtest_writel(s, LPC_HICR2, HICR2_IBFIE3);
++    g_assert_false(qtest_get_irq(s, soc->kcs3_irq));
 +
 +    /* Get Device ID: NetFn App (0x06) LUN 0, command 0x01 */
 +    host_write(s, true, KCS_WRITE_START);
-+    bmc_expect(s, true, KCS_WRITE_START);
++    bmc_expect(s, soc, true, KCS_WRITE_START);
 +    host_write(s, false, 0x18);
-+    bmc_expect(s, false, 0x18);
++    bmc_expect(s, soc, false, 0x18);
 +    host_write(s, true, KCS_WRITE_END);
-+    bmc_expect(s, true, KCS_WRITE_END);
++    bmc_expect(s, soc, true, KCS_WRITE_END);
 +    host_write(s, false, 0x01);
-+    bmc_expect(s, false, 0x01);
++    bmc_expect(s, soc, false, 0x01);
 +
 +    qtest_quit(s);
 +}
 +
-+static void test_kcs_str_keeps_bmc_bits(void)
++static void test_kcs_str_keeps_bmc_bits(const void *opaque)
 +{
-+    QTestState *s = qtest_init("-machine ast2600-evb");
++    const LpcSoC *soc = opaque;
++    QTestState *s = lpc_start(soc, "");
 +
 +    /* BMC: state bits set, response byte queued (OBF) */
 +    qtest_writel(s, LPC_STR3, STR_STATE_MASK);
@@ -151,9 +206,18 @@ index 0000000..0a75890
 +{
 +    g_test_init(&argc, &argv, NULL);
 +
-+    qtest_add_func("/ast2600/lpc/kcs/get_device_id", test_kcs_get_device_id);
-+    qtest_add_func("/ast2600/lpc/kcs/str_keeps_bmc_bits",
-+                   test_kcs_str_keeps_bmc_bits);
++    qtest_add_data_func("/ast2400/lpc/kcs/get_device_id", &ast2400,
++                        test_kcs_get_device_id);
++    qtest_add_data_func("/ast2400/lpc/kcs/str_keeps_bmc_bits", &ast2400,
++                        test_kcs_str_keeps_bmc_bits);
++    qtest_add_data_func("/ast2500/lpc/kcs/get_device_id", &ast2500,
++                        test_kcs_get_device_id);
++    qtest_add_data_func("/ast2500/lpc/kcs/str_keeps_bmc_bits", &ast2500,
++                        test_kcs_str_keeps_bmc_bits);
++    qtest_add_data_func("/ast2600/lpc/kcs/get_device_id", &ast2600,
++                        test_kcs_get_device_id);
++    qtest_add_data_func("/ast2600/lpc/kcs/str_keeps_bmc_bits", &ast2600,
++                        test_kcs_str_keeps_bmc_bits);
 +
 +    return g_test_run();
 +}
