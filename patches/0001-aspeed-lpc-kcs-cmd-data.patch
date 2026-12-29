@@ -26,7 +26,7 @@ strN write changes no other status bit. It runs on the AST2400 and
 AST2500, whose LPC block has one interrupt for all of it, and on the
 AST2600, where each channel has its own.
 ---
- hw/misc/aspeed_lpc.c          |   9 ++-
+ hw/misc/aspeed_lpc.c          |   9 +-
  tests/qtest/aspeed_lpc-test.c | 163 ++++++++++++++++++++++++++++++++++
  tests/qtest/meson.build       |   1 +
  3 files changed, 172 insertions(+), 1 deletion(-)
@@ -54,7 +54,7 @@ index ef32087..9b39be1 100644
  
 diff --git a/tests/qtest/aspeed_lpc-test.c b/tests/qtest/aspeed_lpc-test.c
 new file mode 100644
-index 0000000..0a75890
+index 0000000..fd27a41
 --- /dev/null
 +++ b/tests/qtest/aspeed_lpc-test.c
 @@ -0,0 +1,163 @@

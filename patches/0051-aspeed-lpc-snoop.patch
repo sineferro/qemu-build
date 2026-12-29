@@ -61,7 +61,7 @@ on the AST2400 and AST2500.
  hw/arm/aspeed_ast10x0.c       |   5 +
  hw/arm/aspeed_ast2400.c       |   3 +
  hw/arm/aspeed_ast2600.c       |   5 +
- hw/misc/aspeed_lpc.c          | 109 +++++++++++
+ hw/misc/aspeed_lpc.c          | 109 ++++++++++++
  include/hw/arm/aspeed_soc.h   |   1 +
  include/hw/misc/aspeed_lpc.h  |   7 +-
  tests/qtest/aspeed_lpc-test.c | 326 +++++++++++++++++++++++++++++++++-
@@ -345,7 +345,7 @@ index 64c1039..68cb5cb 100644
  
  #endif /* ASPEED_LPC_H */
 diff --git a/tests/qtest/aspeed_lpc-test.c b/tests/qtest/aspeed_lpc-test.c
-index 0a75890..69aacc4 100644
+index fd27a41..33e91cf 100644
 --- a/tests/qtest/aspeed_lpc-test.c
 +++ b/tests/qtest/aspeed_lpc-test.c
 @@ -1,5 +1,5 @@
@@ -377,7 +377,7 @@ index 0a75890..69aacc4 100644
  #define LPC_PATH            "/machine/soc/lpc"
  
  /* IPMI v2.0, section 9.10 */
-@@ -35,6 +50,8 @@
+@@ -35,6 +50,8 @@ typedef struct LpcSoC {
      const char *machine;
      const char *intc;
      int kcs3_irq;
@@ -386,7 +386,7 @@ index 0a75890..69aacc4 100644
  } LpcSoC;
  
  /* All of the LPC block shares one interrupt */
-@@ -42,18 +59,23 @@
+@@ -42,18 +59,23 @@ static const LpcSoC ast2400 = {
      .machine = "-machine palmetto-bmc",
      .intc = "/machine/soc/vic",
      .kcs3_irq = 8,
@@ -410,7 +410,7 @@ index 0a75890..69aacc4 100644
  };
  
  static QTestState *lpc_start(const LpcSoC *soc, const char *args)
-@@ -142,6 +164,286 @@
+@@ -142,6 +164,286 @@ static void test_kcs_str_keeps_bmc_bits(const void *opaque)
      qtest_quit(s);
  }
  
@@ -697,7 +697,7 @@ index 0a75890..69aacc4 100644
  int main(int argc, char **argv)
  {
      g_test_init(&argc, &argv, NULL);
-@@ -158,6 +460,28 @@
+@@ -158,6 +460,28 @@ int main(int argc, char **argv)
                          test_kcs_get_device_id);
      qtest_add_data_func("/ast2600/lpc/kcs/str_keeps_bmc_bits", &ast2600,
                          test_kcs_str_keeps_bmc_bits);

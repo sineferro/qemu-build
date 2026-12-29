@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: The published release, such as 11.1.4-sineferro-1
+        description: The published release, such as 11.2.0-sineferro-1
         required: true
 permissions: {}
 concurrency:

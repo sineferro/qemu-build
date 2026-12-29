@@ -35,11 +35,11 @@ and that machines that do not allow the controller refuse it.
  hw/usb/Kconfig                |   5 +
  hw/usb/export-hc.c            | 472 ++++++++++++++++++++++++++++++++++
  hw/usb/meson.build            |   1 +
- hw/usb/trace-events           |   8 +
+ hw/usb/trace-events           |   7 +
  include/hw/usb/export.h       | 122 +++++++++
  tests/qtest/meson.build       |   2 +
  tests/qtest/usb-export-test.c |  61 +++++
- 8 files changed, 673 insertions(+)
+ 8 files changed, 672 insertions(+)
  create mode 100644 hw/usb/export-hc.c
  create mode 100644 include/hw/usb/export.h
  create mode 100644 tests/qtest/usb-export-test.c
@@ -568,10 +568,10 @@ index 5b09e2b..8e3baad 100644
  system_ss.add(when: 'CONFIG_IMX_USBPHY', if_true: files('imx-usb-phy.c'))
  system_ss.add(when: 'CONFIG_ASPEED_VHUB', if_true: files('aspeed-vhub.c'))
 diff --git a/hw/usb/trace-events b/hw/usb/trace-events
-index 2f3985b..5cc8ca8 100644
+index 2f3985b..77e7039 100644
 --- a/hw/usb/trace-events
 +++ b/hw/usb/trace-events
-@@ -410,3 +410,11 @@ aspeed_vhub_handle_data(int dev, int ep, int out, size_t size, int epn) "device
+@@ -410,3 +410,10 @@ aspeed_vhub_handle_data(int dev, int ep, int out, size_t size, int epn) "device
  aspeed_vhub_epn_in(int epn, uint32_t rptr, uint32_t wptr, size_t size) "pool ep %d rptr %u wptr %u size %zu"
  aspeed_vhub_epn_out(int epn, uint32_t buf, size_t size) "pool ep %d buffer %u size %zu"
  aspeed_vhub_epn_ack(int epn) "pool ep %d"
@@ -582,7 +582,6 @@ index 2f3985b..5cc8ca8 100644
 +usb_export_reset(const char *path) "port %s"
 +usb_export_attach(const char *path) "port %s"
 +usb_export_detach(const char *path) "port %s"
-+
 diff --git a/include/hw/usb/export.h b/include/hw/usb/export.h
 new file mode 100644
 index 0000000..a4ffb0f
