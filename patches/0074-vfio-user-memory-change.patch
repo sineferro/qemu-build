@@ -45,10 +45,10 @@ index dc23b06..adf5d7b 100644
  }
  
 diff --git a/hw/vfio-user/proxy.c b/hw/vfio-user/proxy.c
-index 4964d99..f6b4a1d 100644
+index 9c0ef72..306533a 100644
 --- a/hw/vfio-user/proxy.c
 +++ b/hw/vfio-user/proxy.c
-@@ -850,6 +850,14 @@ bool vfio_user_send_async(VFIOUserProxy *proxy, VFIOUserHdr *hdr,
+@@ -883,6 +883,14 @@ bool vfio_user_send_async(VFIOUserProxy *proxy, VFIOUserHdr *hdr,
      return true;
  }
  
@@ -76,10 +76,10 @@ index 4b9834a..a2d44a7 100644
  bool vfio_user_send_wait(VFIOUserProxy *proxy, VFIOUserHdr *hdr,
                           VFIOUserFDs *fds, int rsize, Error **errp);
 diff --git a/tests/qtest/vfio-user-test.c b/tests/qtest/vfio-user-test.c
-index e3da5f7..e52aade 100644
+index 302b65e..bb0afae 100644
 --- a/tests/qtest/vfio-user-test.c
 +++ b/tests/qtest/vfio-user-test.c
-@@ -959,6 +959,35 @@ static void test_half_request(void)
+@@ -1131,6 +1131,35 @@ static void test_half_request(void)
      g_assert_cmpint(end_at_read(END_DEAF, timeout, false), <, timeout);
  }
  
@@ -115,10 +115,10 @@ index e3da5f7..e52aade 100644
  int main(int argc, char **argv)
  {
      g_test_init(&argc, &argv, NULL);
-@@ -978,5 +1007,6 @@ int main(int argc, char **argv)
-     qtest_add_func("/vfio-user/wrong-message", test_wrong_message);
-     qtest_add_func("/vfio-user/half-reply", test_half_reply);
-     qtest_add_func("/vfio-user/half-request", test_half_request);
+@@ -1163,5 +1192,6 @@ int main(int argc, char **argv)
+     qtest_add_data_func("/vfio-user/late-reply/same-id",
+                         GINT_TO_POINTER(LATE_ID), test_late_reply);
+     qtest_add_func("/vfio-user/late-end", test_late_end);
 +    qtest_add_func("/vfio-user/memory-change", test_memory_change);
      return g_test_run();
  }
