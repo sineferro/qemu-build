@@ -1,0 +1,2537 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Mon, 28 Dec 2026 12:54:16 -0500
+Subject: [PATCH] hw/misc/aspeed_espi: the flash access channel
+
+The host and its management controller can share a flash over eSPI.  Either
+the flash is the chipset's, and the controller's firmware reads and writes
+parts of it, or it is the controller's, and the host boots its BIOS from
+there.  The controller had neither.
+
+Add both.  A request of the firmware stays with the controller until the
+host has completed it, so that it can be sent again to a program that has
+started anew.  The data of a read reaches the firmware in parts of the
+selected payload size.  The host's requests go to the firmware, or in the
+mixed mode its reads are served from the window of memory that the firmware
+has set.  The mode in which hardware serves everything is not modelled, and
+requests fail in it.
+
+espi-extern passes the packets on, numbered like the OOB messages.  The
+program names the request that it completes, as a firmware that has
+restarted may have used the tag again.
+
+The qtest covers both ways, with and without DMA, the parts and the limits,
+the modes, reconnects and a restart at each stage of a request, and a wrong
+count of this channel, which leaves the messages of the other as they were.
+---
+ docs/system/arm/aspeed.rst            |   4 +-
+ docs/system/devices/espi-extern.rst   | 151 ++++-
+ hw/arm/aspeed_ast2600.c               |   2 +
+ hw/misc/aspeed_espi.c                 | 425 +++++++++++-
+ hw/misc/espi-extern.c                 | 155 ++++-
+ include/hw/misc/aspeed_espi.h         |  31 +-
+ include/hw/misc/espi.h                |  75 ++-
+ tests/qtest/aspeed-espi-extern-test.c | 933 +++++++++++++++++++++++++-
+ 8 files changed, 1683 insertions(+), 93 deletions(-)
+
+diff --git a/docs/system/arm/aspeed.rst b/docs/system/arm/aspeed.rst
+index fd031a0..cc78bf6 100644
+--- a/docs/system/arm/aspeed.rst
++++ b/docs/system/arm/aspeed.rst
+@@ -68,8 +68,8 @@ Supported devices
+  * PECI Controller (minimal)
+  * I3C Controller
+  * Internal Bridge Controller (SLI dummy)
+- * eSPI Controller (AST2600): virtual wires and OOB messages, with a host
+-   that a program outside QEMU plays, see :doc:`../devices/espi-extern`
++ * eSPI Controller (AST2600): virtual wires, OOB messages and flash access,
++   with a host that a program outside QEMU plays, see :doc:`../devices/espi-extern`
+ 
+ 
+ Missing devices
+diff --git a/docs/system/devices/espi-extern.rst b/docs/system/devices/espi-extern.rst
+index b80644c..80dd69d 100644
+--- a/docs/system/devices/espi-extern.rst
++++ b/docs/system/devices/espi-extern.rst
+@@ -46,12 +46,14 @@ Bytes   Meaning
+ ====== ============= ========= ================================================
+ Type   Sent by       Payload   Meaning
+ ====== ============= ========= ================================================
+-``H``  both          24        Hello
+-``S``  QEMU          24        State of the link
++``H``  both          28        Hello
++``S``  QEMU          32        State of the link
+ ``R``  the program   1         eSPI Reset#
+ ``C``  the program   6         Set a configuration register
+ ``V``  both          2 to 128  Virtual wires
+ ``O``  both          10 to 272 OOB message
++``F``  both          11 to     Flash access
++                     4107
+ ``K``  both          6         A numbered message is taken
+ ====== ============= ========= ================================================
+ 
+@@ -71,6 +73,7 @@ Bytes   Meaning
+         an earlier connection, or 0
+ 20-23   Number of the last OOB message that the sender has
+         taken from the other end, or 0
++24-27   The same for the flash channel
+ ======  =====================================================
+ 
+ Each end sends it once, as the first message of a connection, without waiting
+@@ -90,7 +93,9 @@ Bytes   Meaning
+ 8-11    10h, peripheral channel
+ 12-15   20h, virtual wires channel
+ 16-19   30h, OOB message channel
+-20-23   Counter of the controller's resets by the BMC
++20-23   40h, flash access channel
++24-27   44h, the second one of the flash access channel
++28-31   Counter of the controller's resets by the BMC
+ ======  =====================================================
+ 
+ The registers are what GET_CONFIGURATION reads, with the bits where the
+@@ -101,10 +106,12 @@ it changes, and as the answer to every ``R`` and ``C``, after it has taken
+ effect. The answers to several messages may be one ``S``, if the program reads
+ slowly.
+ 
+-The counter goes up when the BMC restarts or its firmware resets the controller,
+-also while no program is connected. Its value has no other meaning than that it
+-differs from the last one. `Resets`_ says what such a reset does. The link does
+-not show it, and a program that reads slowly would else miss it.
++The counter goes up when the BMC restarts or its firmware resets the controller
++or the controller's flash channel, also while no program is connected. Its value
++has no other meaning than that it differs from the last one. `Resets`_ says what
++such a reset does. The link does not show it, and a program that reads slowly
++would else miss it. **When it has changed, all requests of the program to the
++BMC's flash that were open are gone**, and nothing completes them.
+ 
+ ``R``: Reset#
+ ~~~~~~~~~~~~~
+@@ -205,13 +212,87 @@ register 30h at most, for the framing of MCTP: 73 for 64 bytes, 137 for 128 and
+ QEMU sends messages while the channel works. What the firmware sends before
+ that waits.
+ 
++``F``: flash access
++~~~~~~~~~~~~~~~~~~~
++
++======  =====================================================
++Bytes   Meaning
++======  =====================================================
++0-3     Number
++4-7     The number of the ``F`` that this one completes if the
++        program sends it as a completion, and otherwise 0
++8       Cycle type
++9       Bits 7:4: tag. Bits 3:0: bits 11:8 of the length.
++10      Bits 7:0 of the length
++11-     What the cycle type has after that
++======  =====================================================
++
++From byte 8 on it is the packet as it is on the link. These are the cycle types:
++
++======  ==========================  ===========================================
++Type    Meaning                     After the length
++======  ==========================  ===========================================
++00h     Read                        Address, 4 bytes, the highest one first
++01h     Write                       Address, then as many bytes as the length
++02h     Erase                       Address. The length is a code for the size.
++06h     Done, without data          Nothing. The length is 0.
++0Fh     Done, all of the data       As many bytes as the length
++0Bh     The first part of the data  Likewise
++09h     A part in the middle        Likewise
++0Dh     The last part of the data   Likewise
++0Eh     Failed                      Nothing. The length is 0.
++0Ch     Failed, after some parts    Nothing. The length is 0.
++======  ==========================  ===========================================
++
++A length of 0 means 4096 for reads, writes and data. Reads are at most as long
++as register 40h selects in bits 14:12. Writes, and the parts of the data that
++QEMU sends, are at most of the payload size that it selects in bits 10:8. RPMC
++is not supported.
++
++Bit 11 of register 40h says whose flash it is. To change it ends what is on its
++way, as if the channel was disabled.
++
++*The flash is the host's* (bit 11 is 0). The firmware asks, and the program
++completes:
++
++* QEMU sends a request with a type of 00h, 01h or 02h. An erase has the code 1
++  for 4 KiB, 2 for 64 KiB, 4 for 128 KiB or 5 for 256 KiB.
++* The program answers with a ``K`` at once, and after that with a completion
++  when it has the result, which may take as long as it likes. A read is completed
++  with 0Fh and **all of its data in one message**, up to 4096 bytes. QEMU splits
++  it for the firmware. The others are completed with 06h. A failure is 0Eh or
++  0Ch. Some drivers know only 0Ch, so that is the better one to send. The tag is
++  that of the request.
++* QEMU sends the next request after that. There is never more than one.
++* A completion for a request that is not there any more, because the BMC has
++  restarted or because it is complete already, gets a ``K`` with the result 1.
++
++*The flash is the BMC's* (bit 11 is 1). The program asks:
++
++* A request has a type of 00h, 01h or 02h, and 0 in bytes 4 to 7. An erase has
++  the code 0 for 4 KiB or 2 for 64 KiB. After the ``K`` for one the program may
++  send another, before the first is complete. They should have different tags.
++* QEMU sends completions with the tag of the request, and 0 in bytes 4 to 7. The
++  data of a read may come in parts, each an ``F`` with a number of its own. The
++  parts of one read are in order, but completions of others may be between them.
++* When the counter in ``S`` has changed, the requests that QEMU has taken before
++  that ``S`` are gone, as is the rest of a read of which some parts have come.
++  The program asks again, with other tags. A request whose ``K`` comes after the
++  ``S`` is not among them if the result is 0. After a reconnect a request whose
++  ``K`` did not arrive may be on either side of the reset, so it counts as gone.
++* A completion with a tag that the program does not wait for is to be ignored.
++* The firmware selects who serves the requests. It may be the firmware. Or the
++  controller itself serves reads, from a window of the BMC's memory that the
++  firmware has set, and the firmware the rest. Or the controller serves all;
++  that mode is not modelled, and each request in it fails with 0Eh.
++
+ ``K``: taken
+ ~~~~~~~~~~~~
+ 
+ ======  =====================================================
+ Bytes   Meaning
+ ======  =====================================================
+-0       Channel: 2 for OOB
++0       Channel: 2 for OOB, 3 for flash
+ 1       0: taken. 1: taken and thrown away, as the host has
+         disabled the channel or asserted Reset#, or as the
+         controller was reset before this answer.
+@@ -225,10 +306,11 @@ and that is when the firmware learns that the message is sent.
+ Numbered messages
+ -----------------
+ 
+-An ``O`` must neither be lost nor be done twice when the connection ends. So
+-each end counts what it sends, from 1 on, and sends the next message only when
+-the other has taken the last one with a ``K``. Until then it keeps the message.
+-The other messages do not wait for that.
++An ``O`` or ``F`` must neither be lost nor be done twice when the connection
++ends. So each end counts what it sends on each of the two channels, from 1 on,
++and sends the next message there only when the other has taken the last one with
++a ``K``. Until then it keeps the message. The other channel and the other
++messages do not wait for that.
+ 
+ QEMU takes a message when the firmware has a buffer for it. While it has none,
+ which includes a restart of the BMC, the message waits in QEMU, and the program
+@@ -251,8 +333,27 @@ ends the connection and forgets the other's identity: with the next connection
+ they are new to each other.
+ 
+ If one of the two does not know the other's identity, they are new to each
+-other: both count from 1 again, and what was not taken is sent again. Each end
+-remembers the other's identity from the hello on.
++other: both count from 1 again, and what was not taken is sent again. QEMU also
++sends the firmware's flash request again if it is not complete, even if the
++other program had taken it. Each end remembers the other's identity from the
++hello on.
++
++What the other program had asked of the BMC's flash is its own: the controller
++stops, but the firmware may still complete it. As the link knows a request only
++by its tag, that completion would be the new program's if it uses the tag again.
++So a program that starts anew and uses the BMC's flash should:
++
++* assert Reset# and release it, or at least disable the channel and enable it.
++  Either throws away a request that the firmware has not read, and a completion
++  that has not been sent;
++* wait until the firmware is ready again;
++* begin with tags that the last program is not likely to have used just before.
++
++That leaves a server in the BMC's user space that has read a request and is slow
++to answer. It knows nothing of the disabled channel, and may send its completion
++once the channel works again. So may a driver that was told of a request and
++finds the buffer empty: it can take that for a read with the tag 0. Only a tag
++that is not in use tells these from the completions of new requests.
+ 
+ A message that waits in QEMU when the connection ends is not taken, and QEMU
+ forgets it. It is the program's to send it again.
+@@ -268,18 +369,20 @@ Reset                  What it does
+ Reset# asserted        The configuration and all wires go to their defaults.
+                        The firmware's settings stay. It gets an interrupt at the
+                        release. What is on its way is gone: what the firmware
+-                       has not sent yet, and what waits in QEMU for the
+-                       firmware.
++                       has not sent yet, what waits in QEMU for the firmware,
++                       and a request to the BMC's flash that the firmware has
++                       not read.
+ PLTRST# asserted       The wires of index 06h and 07h go to their defaults, and
+                        so does the configuration of the peripheral channel.
+-A channel disabled     What is on its way on this channel is gone, as above.
+-                       The wires keep their levels.
++A channel disabled     What is on its way on this channel is gone, as above,
++                       and a request to the BMC's flash that the firmware has
++                       not read. The wires keep their levels.
+ The BMC restarts, or   The controller's registers and the wires that the BMC
+ resets the controller  drives go to their defaults, so the channels are no
+                        longer ready. What the firmware has not sent yet is
+                        gone. What the host has said stays: Reset#, the
+                        configuration, the wires it drives, and what waits for
+-                       the firmware.
++                       the firmware. The counter in ``S`` goes up.
+ =====================  ========================================================
+ 
+ A driver may reset the controller at each release of Reset#, so that a channel
+@@ -291,6 +394,9 @@ received.
+ A message that QEMU has sent before a reset is still to be answered with a
+ ``K``, which then has no other effect.
+ 
++While a channel is disabled, or Reset# is asserted, QEMU takes numbered messages
++and throws them away, with the result 1.
++
+ The defaults of the wires are those of the specification: high for those of
+ index 04h to 07h that are active when low, and low for all others. As both ends
+ know them, a reset sends no wires, except that QEMU sends the group 06h after
+@@ -309,9 +415,10 @@ it disconnected still counts, except for a message that was cut.
+ 
+ A wrong message ends the connection, with a warning, and changes nothing. That
+ is one with an unknown type, with a second byte that is not 0, with a length or
+-a level that is not possible, one before the hello, a message out of turn or a
+-``K`` for none. A hello with a wrong number of a message taken is one too, after
+-which QEMU no longer knows the program. The next program may connect at once.
++a level that is not possible, one before the hello, a message out of turn, a
++``K`` for none, or a packet that the specification or the selected sizes do not
++allow. A hello with a wrong number of a message taken is one too, after which
++QEMU no longer knows the program. The next program may connect at once.
+ 
+ Slow programs
+ ~~~~~~~~~~~~~
+diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
+index caf552d..25d1e0a 100644
+--- a/hw/arm/aspeed_ast2600.c
++++ b/hw/arm/aspeed_ast2600.c
+@@ -878,6 +878,8 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+     /* eSPI */
+     object_property_set_link(OBJECT(&a->espi), "dram", OBJECT(s->dram_mr),
+                              &error_abort);
++    object_property_set_link(OBJECT(&a->espi), "memory", OBJECT(s->memory),
++                             &error_abort);
+     if (!sysbus_realize(SYS_BUS_DEVICE(&a->espi), errp)) {
+         return;
+     }
+diff --git a/hw/misc/aspeed_espi.c b/hw/misc/aspeed_espi.c
+index 0bcc925..23a61c8 100644
+--- a/hw/misc/aspeed_espi.c
++++ b/hw/misc/aspeed_espi.c
+@@ -22,31 +22,49 @@
+ #define TO_REG(offset)          ((offset) >> 2)
+ 
+ #define CTRL                    TO_REG(0x000)
++#define   CTRL_FLASH_TX_RUN     BIT(31)
++#define   CTRL_FLASH_RX_RUN     BIT(30)
+ #define   CTRL_OOB_TX_RUN       BIT(29)
+ #define   CTRL_OOB_RX_RUN       BIT(28)
++#define   CTRL_FLASH_TX_DMA     BIT(23)
++#define   CTRL_FLASH_RX_DMA     BIT(22)
+ #define   CTRL_OOB_TX_DMA       BIT(21)
+ #define   CTRL_OOB_RX_DMA       BIT(20)
++/* Who serves the host's accesses to a flash of the controller */
++#define   CTRL_FLASH_MODE(v)    extract32(v, 10, 2)
++#define     FLASH_MODE_MIXED    0
++#define     FLASH_MODE_SOFTWARE 1
+ #define   CTRL_GPIO_SOFTWARE    BIT(9)
++#define   CTRL_FLASH_RDY        BIT(7)
+ #define   CTRL_OOB_RDY          BIT(4)
+ #define   CTRL_WIRES_RDY        BIT(3)
+ #define   CTRL_PERIPHERAL_RDY   BIT(1)
+ #define INT_STS                 TO_REG(0x008)
+ #define   INT_RST_DEASSERT      BIT(31)
+ #define   INT_SYSEVT1           BIT(22)
++#define   INT_FLASH_TX_ERR      BIT(21)
+ #define   INT_OOB_TX_ERR        BIT(20)
++#define   INT_FLASH_RX_ABT      BIT(15)
+ #define   INT_OOB_RX_ABT        BIT(14)
+ #define   INT_GPIO              BIT(9)
+ #define   INT_SYSEVT            BIT(8)
++#define   INT_FLASH_TX          BIT(7)
++#define   INT_FLASH_RX          BIT(6)
+ #define   INT_OOB_TX            BIT(5)
+ #define   INT_OOB_RX            BIT(4)
+ #define INT_EN                  TO_REG(0x00c)
+ /* The registers of a channel, which come twice */
+ #define OOB_RX                  TO_REG(0x040)
+ #define OOB_TX                  TO_REG(0x050)
++#define FLASH_RX                TO_REG(0x060)
++#define FLASH_TX                TO_REG(0x070)
+ #define   PACKET_DMA            0
+ #define   PACKET_CTRL           1
+ #define     PACKET_PENDING      BIT(31)
+ #define   PACKET_DATA           2
++/* The window of memory that is the flash: its base, the bits that are its */
++#define FLASH_WINDOW            TO_REG(0x090)
++#define   FLASH_WINDOW_BASE     0xff000000
+ #define SYSEVT_INT_EN           TO_REG(0x094)
+ #define SYSEVT                  TO_REG(0x098)
+ #define GPIO_VAL                TO_REG(0x09c)
+@@ -133,12 +151,15 @@ typedef struct Conf {
+ } Conf;
+ 
+ static const Conf confs[ASPEED_ESPI_NR_CONF] = {
+-    /* 66 MHz, quad, an open-drain Alert#; peripheral, wires and OOB channel */
+-    { ESPI_CONF_GENERAL, 0x030c0007, 0xdcf0f000, 0, 0 },
++    /* 66 MHz, quad, an open-drain Alert#; all four channels */
++    { ESPI_CONF_GENERAL, 0x030c000f, 0xdcf0f000, 0, 0 },
+     { ESPI_CONF_PERIPHERAL, 0x00000030, 0x00007705, 0x00001101,
+       CTRL_PERIPHERAL_RDY },
+     { ESPI_CONF_WIRES, 0x00003f00, 0x003f0001, 0, CTRL_WIRES_RDY },
+     { ESPI_CONF_OOB, 0x00000030, 0x00000701, 0x00000100, CTRL_OOB_RDY },
++    /* Flash on either side; on this one, erases of 4 KiB and 64 KiB */
++    { ESPI_CONF_FLASH, 0x00030060, 0x00007f1d, 0x00001104, CTRL_FLASH_RDY },
++    { ESPI_CONF_FLASH2, 0x00004407, 0, 0, 0 },
+ };
+ 
+ typedef struct Channel {
+@@ -157,6 +178,11 @@ static const Channel channels[ESPI_CHANNELS] = {
+         CTRL_OOB_TX_DMA, CTRL_OOB_RX_DMA, INT_OOB_TX, INT_OOB_TX_ERR,
+         INT_OOB_RX, INT_OOB_RX_ABT,
+     },
++    [ESPI_CHANNEL_FLASH] = {
++        4, FLASH_RX, FLASH_TX, CTRL_FLASH_RDY, CTRL_FLASH_TX_RUN,
++        CTRL_FLASH_RX_RUN, CTRL_FLASH_TX_DMA, CTRL_FLASH_RX_DMA, INT_FLASH_TX,
++        INT_FLASH_TX_ERR, INT_FLASH_RX, INT_FLASH_RX_ABT,
++    },
+ };
+ 
+ /* Where the firmware sees the memory, and how much of it there can be */
+@@ -232,6 +258,32 @@ static void aspeed_espi_drop_tx(AspeedESPIState *s, ESPIChannel c)
+     if (c == ESPI_CHANNEL_OOB) {
+         s->regs[OOB_TX_RING + RING_RPTR] =
+             s->regs[OOB_TX_RING + RING_WPTR] & RING_PTR;
++    } else {
++        s->flash.requested = false;
++        s->flash.again = false;
++        s->flash.data_len = 0;
++        s->flash.data_pos = 0;
++        s->flash.replying = false;
++    }
++}
++
++/*
++ * The host ends what is on its way. The firmware keeps what it has received,
++ * except for a request that it has not read: nobody waits for its completion,
++ * and the host may use the tag for another one.
++ */
++static void aspeed_espi_end_channel(AspeedESPIState *s, ESPIChannel c)
++{
++    uint32_t *rx = &s->regs[channels[c].rx + PACKET_CTRL];
++
++    aspeed_espi_drop_tx(s, c);
++    if (c == ESPI_CHANNEL_FLASH && (*rx & PACKET_PENDING) &&
++        espi_flash_is_request(*rx)) {
++        *rx = 0;
++        s->channel[c].rx.len = 0;
++        s->channel[c].rx.pos = 0;
++        s->regs[INT_STS] &= ~channels[c].rx_int;
++        aspeed_espi_update_irq(s);
+     }
+ }
+ 
+@@ -247,7 +299,7 @@ static void aspeed_espi_reset_link(AspeedESPIState *s)
+     s->gpio_in = 0;
+     aspeed_espi_reset_bmc_wires(s);
+     for (i = 0; i < ESPI_CHANNELS; i++) {
+-        aspeed_espi_drop_tx(s, i);
++        aspeed_espi_end_channel(s, i);
+     }
+ }
+ 
+@@ -259,6 +311,7 @@ static void aspeed_espi_reset_block(AspeedESPIState *s)
+ {
+     memset(s->regs, 0, sizeof(s->regs));
+     memset(s->channel, 0, sizeof(s->channel));
++    memset(&s->flash, 0, sizeof(s->flash));
+     aspeed_espi_reset_bmc_wires(s);
+     s->resets++;
+     aspeed_espi_update_irq(s);
+@@ -299,9 +352,11 @@ static void aspeed_espi_set_reset(ESPITarget *t, bool asserted)
+     aspeed_espi_notify(s);
+ }
+ 
+-static uint32_t aspeed_espi_get_resets(ESPITarget *t)
++static uint32_t aspeed_espi_get_resets(ESPITarget *t, ESPIChannel c)
+ {
+-    return ASPEED_ESPI_AST2600(t)->resets;
++    AspeedESPIState *s = ASPEED_ESPI_AST2600(t);
++
++    return s->resets + (c == ESPI_CHANNEL_FLASH ? s->flash_resets : 0);
+ }
+ 
+ static const Conf *aspeed_espi_conf(uint32_t offset)
+@@ -349,6 +404,10 @@ static bool aspeed_espi_conf_valid(uint32_t offset, uint32_t v)
+                aspeed_espi_size_valid(extract32(v, 8, 3), 3);
+     case ESPI_CONF_OOB:
+         return aspeed_espi_size_valid(extract32(v, 8, 3), 3);
++    case ESPI_CONF_FLASH:
++        return aspeed_espi_size_valid(extract32(v, 12, 3), 7) &&
++               aspeed_espi_size_valid(extract32(v, 8, 3), 3) &&
++               aspeed_espi_size_valid(extract32(v, 2, 3), 5);
+     default:
+         return true;
+     }
+@@ -369,9 +428,12 @@ static void aspeed_espi_set_config(ESPITarget *t, uint32_t offset, uint32_t v)
+     for (i = 0; i < ESPI_CHANNELS; i++) {
+         /* What the firmware sends to a channel that is off already waits */
+         if (c == &confs[channels[i].conf] && (old & ~v & ESPI_CONF_ENABLE)) {
+-            aspeed_espi_drop_tx(s, i);
++            aspeed_espi_end_channel(s, i);
+         }
+     }
++    if (offset == ESPI_CONF_FLASH && ((v ^ old) & ESPI_CONF_FLASH_TARGET)) {
++        aspeed_espi_end_channel(s, ESPI_CHANNEL_FLASH);
++    }
+     aspeed_espi_notify(s);
+ }
+ 
+@@ -516,20 +578,67 @@ static bool aspeed_espi_oob_valid(AspeedESPIState *s, const uint8_t *packet)
+            len <= espi_payload_selected(s->conf[3]) + ESPI_OOB_FRAMING;
+ }
+ 
+-/* Takes the packet from the FIFO, which the firmware has filled */
+-static bool aspeed_espi_read_fifo(AspeedESPIState *s, ESPIChannel c,
++static bool aspeed_espi_flash_is_target(AspeedESPIState *s)
++{
++    return s->conf[4] & ESPI_CONF_FLASH_TARGET;
++}
++
++/* The firmware asks for the host's flash, or completes what the host asked */
++static bool aspeed_espi_flash_valid(AspeedESPIState *s, const uint8_t *packet)
++{
++    unsigned payload = espi_payload_selected(s->conf[4]);
++    int code = espi_packet_len(packet) & 7;
++
++    switch (packet[0]) {
++    case ESPI_CYC_FLASH_READ:
++        return !aspeed_espi_flash_is_target(s) &&
++               espi_flash_len(packet) <= espi_read_selected(s->conf[4]);
++    case ESPI_CYC_FLASH_WRITE:
++        return !aspeed_espi_flash_is_target(s) &&
++               espi_flash_len(packet) <= payload;
++    case ESPI_CYC_FLASH_ERASE:
++        /* 4, 64, 128 and 256 KiB */
++        return !aspeed_espi_flash_is_target(s) &&
++               (code == 1 || code == 2 || code == 4 || code == 5);
++    default:
++        return aspeed_espi_flash_is_target(s) &&
++               espi_flash_payload(packet) >= 0 &&
++               espi_flash_payload(packet) <= payload;
++    }
++}
++
++/*
++ * Takes the packet whose header is in CTRL from the FIFO, which the firmware
++ * has filled, or from memory
++ */
++static bool aspeed_espi_read_ctrl(AspeedESPIState *s, ESPIChannel c,
+                                   uint8_t *packet)
+ {
+     uint32_t ctrl = s->regs[channels[c].tx + PACKET_CTRL];
+     AspeedESPIFifo *tx = &s->channel[c].tx;
++    unsigned len;
+ 
+     aspeed_espi_header(packet, ctrl, extract32(ctrl, 8, 4),
+                        extract32(ctrl, 12, 12));
+-    if (!aspeed_espi_oob_valid(s, packet) ||
+-        espi_packet_len(packet) != tx->len) {
++    if (c == ESPI_CHANNEL_OOB) {
++        if (!aspeed_espi_oob_valid(s, packet)) {
++            return false;
++        }
++        len = espi_packet_len(packet);
++    } else {
++        if (!aspeed_espi_flash_valid(s, packet)) {
++            return false;
++        }
++        len = espi_flash_payload(packet);
++    }
++    if (s->regs[CTRL] & channels[c].tx_dma) {
++        return aspeed_espi_dma(s, s->regs[channels[c].tx + PACKET_DMA],
++                               packet + ESPI_HEADER_LEN, len, false);
++    }
++    if (len != tx->len) {
+         return false;
+     }
+-    memcpy(packet + ESPI_HEADER_LEN, tx->data, tx->len);
++    memcpy(packet + ESPI_HEADER_LEN, tx->data, len);
+     return true;
+ }
+ 
+@@ -596,6 +705,61 @@ static void aspeed_espi_tx_done(AspeedESPIState *s, ESPIChannel c, uint32_t irq)
+     aspeed_espi_raise(s, irq);
+ }
+ 
++/* Reads from the window, whose base has the bits of the address that are its */
++static bool aspeed_espi_read_window(AspeedESPIState *s, uint32_t addr,
++                                    uint8_t *data, unsigned len)
++{
++    uint32_t window = s->regs[FLASH_WINDOW];
++    uint32_t mask = ~(extract32(window, 8, 8) << 24);
++
++    if ((addr & mask) + (uint64_t)len <= (uint64_t)mask + 1 &&
++        address_space_read(&s->memory_as,
++                           (window & FLASH_WINDOW_BASE) | (addr & mask),
++                           MEMTXATTRS_UNSPECIFIED, data, len) == MEMTX_OK) {
++        return true;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "%s: no flash at 0x%08x\n", __func__, addr);
++    return false;
++}
++
++/* The next part of what the controller itself completes */
++static unsigned aspeed_espi_get_reply(AspeedESPIState *s, uint8_t *packet)
++{
++    AspeedESPIFlash *f = &s->flash;
++    unsigned len = MIN(f->reply_len - f->reply_pos,
++                       espi_payload_selected(s->conf[4]));
++    bool first = !f->reply_pos;
++    bool last = f->reply_pos + len == f->reply_len;
++
++    f->reply_part = len;
++    if (!f->fails) {
++        f->fails = !aspeed_espi_read_window(s, f->reply_addr + f->reply_pos,
++                                            packet + ESPI_HEADER_LEN, len);
++    }
++    if (f->fails) {
++        aspeed_espi_header(packet, first ? ESPI_CYC_FAILED
++                                         : ESPI_CYC_FAILED_LAST,
++                           f->reply_tag, 0);
++        return ESPI_HEADER_LEN;
++    }
++    aspeed_espi_header(packet, first ? last ? ESPI_CYC_DATA
++                                            : ESPI_CYC_DATA_FIRST
++                                     : last ? ESPI_CYC_DATA_LAST
++                                            : ESPI_CYC_DATA_MIDDLE,
++                       f->reply_tag, len);
++    return ESPI_HEADER_LEN + len;
++}
++
++static void aspeed_espi_reply_sent(AspeedESPIState *s)
++{
++    AspeedESPIFlash *f = &s->flash;
++
++    f->reply_pos += f->reply_part;
++    if (f->fails || f->reply_pos == f->reply_len) {
++        f->replying = false;
++    }
++}
++
+ static unsigned aspeed_espi_get_packet(ESPITarget *t, ESPIChannel c,
+                                        uint8_t *packet)
+ {
+@@ -604,12 +768,31 @@ static unsigned aspeed_espi_get_packet(ESPITarget *t, ESPIChannel c,
+     if (!aspeed_espi_channel_works(s, c)) {
+         return 0;
+     }
++    if (c == ESPI_CHANNEL_FLASH) {
++        if (s->flash.replying) {
++            s->channel[c].taking = true;
++            return aspeed_espi_get_reply(s, packet);
++        }
++        if (s->flash.again) {
++            s->channel[c].taking = true;
++            memcpy(packet, s->flash.request, sizeof(s->flash.request));
++            return ESPI_HEADER_LEN + espi_flash_payload(packet);
++        }
++        if (s->flash.requested) {
++            /* One at a time; the next one stays pending */
++            return 0;
++        }
++    }
+     while (aspeed_espi_tx_pending(s, c)) {
+         if (aspeed_espi_has_ring(s, c, true) ? aspeed_espi_read_ring(s, packet)
+-                                             : aspeed_espi_read_fifo(s, c,
++                                             : aspeed_espi_read_ctrl(s, c,
+                                                                      packet)) {
+             s->channel[c].taking = true;
+-            return ESPI_HEADER_LEN + espi_packet_len(packet);
++            if (c == ESPI_CHANNEL_OOB) {
++                return ESPI_HEADER_LEN + espi_packet_len(packet);
++            }
++            memcpy(s->flash.request, packet, sizeof(s->flash.request));
++            return ESPI_HEADER_LEN + espi_flash_payload(packet);
+         }
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: channel %d cannot send that\n",
+                       __func__, c);
+@@ -634,6 +817,19 @@ static void aspeed_espi_sent(ESPITarget *t, ESPIChannel c)
+ {
+     AspeedESPIState *s = ASPEED_ESPI_AST2600(t);
+ 
++    if (c == ESPI_CHANNEL_FLASH && s->channel[c].taking) {
++        if (s->flash.replying) {
++            s->channel[c].taking = false;
++            aspeed_espi_reply_sent(s);
++            return;
++        }
++        s->flash.requested = !aspeed_espi_flash_is_target(s);
++        if (s->flash.again) {
++            s->channel[c].taking = false;
++            s->flash.again = false;
++            return;
++        }
++    }
+     /* A firmware that takes its ring away meanwhile has nothing pending */
+     if (s->channel[c].taking && aspeed_espi_tx_pending(s, c)) {
+         aspeed_espi_tx_done(s, c, aspeed_espi_tx_interrupts(s, c) ?
+@@ -673,30 +869,142 @@ static bool aspeed_espi_write_ring(AspeedESPIState *s, uint32_t header,
+     return true;
+ }
+ 
++/* False while the firmware has not given back the buffer */
++static bool aspeed_espi_write_ctrl(AspeedESPIState *s, ESPIChannel c,
++                                   uint32_t header, const uint8_t *data,
++                                   unsigned len)
++{
++    uint32_t *ctrl = &s->regs[channels[c].rx + PACKET_CTRL];
++    AspeedESPIFifo *rx = &s->channel[c].rx;
++
++    if (*ctrl & PACKET_PENDING) {
++        return false;
++    }
++    if (s->regs[CTRL] & channels[c].rx_dma) {
++        if (!aspeed_espi_dma(s, s->regs[channels[c].rx + PACKET_DMA],
++                             (void *)data, len, true)) {
++            aspeed_espi_raise(s, channels[c].rx_abt);
++            return true;
++        }
++    } else {
++        rx->pos = 0;
++        rx->len = len;
++        memcpy(rx->data, data, len);
++    }
++    *ctrl = header | PACKET_PENDING;
++    aspeed_espi_raise(s, channels[c].rx_int);
++    return true;
++}
++
++static uint32_t aspeed_espi_ctrl_header(uint8_t cyc, uint8_t tag, unsigned len)
++{
++    return cyc | tag << 8 | (len & 0xfff) << 12;
++}
++
++/* The next part of the data that the firmware has read from the host's flash */
++static void aspeed_espi_next_data(AspeedESPIState *s)
++{
++    AspeedESPIFlash *f = &s->flash;
++    unsigned len = MIN(f->data_len - f->data_pos,
++                       espi_payload_selected(s->conf[4]));
++    bool first = !f->data_pos;
++    bool last = f->data_pos + len == f->data_len;
++    uint8_t cyc = first ? last ? ESPI_CYC_DATA : ESPI_CYC_DATA_FIRST
++                        : last ? ESPI_CYC_DATA_LAST : ESPI_CYC_DATA_MIDDLE;
++
++    if (len &&
++        aspeed_espi_write_ctrl(s, ESPI_CHANNEL_FLASH,
++                               aspeed_espi_ctrl_header(cyc, f->tag, len),
++                               f->data + f->data_pos, len)) {
++        f->data_pos += len;
++        if (!(s->regs[FLASH_RX + PACKET_CTRL] & PACKET_PENDING)) {
++            /* The firmware has not got it, and will not ask for the rest */
++            f->data_pos = f->data_len;
++        }
++    }
++}
++
++static const uint8_t *aspeed_espi_get_request(ESPITarget *t)
++{
++    AspeedESPIState *s = ASPEED_ESPI_AST2600(t);
++
++    return s->flash.requested && !s->flash.again ? s->flash.request : NULL;
++}
++
++static void aspeed_espi_renew(ESPITarget *t)
++{
++    AspeedESPIState *s = ASPEED_ESPI_AST2600(t);
++
++    s->flash.again = s->flash.requested;
++    /* Nobody waits for this any more */
++    s->flash.replying = false;
++}
++
++/* What the host sends: completions for the firmware, or requests */
++static bool aspeed_espi_put_flash(AspeedESPIState *s, const uint8_t *packet)
++{
++    AspeedESPIFlash *f = &s->flash;
++    const uint8_t *data = packet + ESPI_HEADER_LEN;
++    uint8_t tag = packet[1] >> 4;
++    uint32_t mode = CTRL_FLASH_MODE(s->regs[CTRL]);
++
++    if (f->data_pos < f->data_len || f->replying) {
++        return false;
++    }
++    if (aspeed_espi_flash_is_target(s) && mode != FLASH_MODE_SOFTWARE &&
++        (packet[0] == ESPI_CYC_FLASH_READ || mode != FLASH_MODE_MIXED)) {
++        if (mode != FLASH_MODE_MIXED) {
++            qemu_log_mask(LOG_UNIMP, "%s: no flash is served by hardware\n",
++                          __func__);
++        }
++        f->replying = true;
++        f->fails = mode != FLASH_MODE_MIXED;
++        f->reply_tag = tag;
++        f->reply_addr = ldl_be_p(data);
++        f->reply_len = espi_flash_len(packet);
++        f->reply_pos = 0;
++        return true;
++    }
++    if (packet[0] != ESPI_CYC_DATA) {
++        if (!aspeed_espi_write_ctrl(s, ESPI_CHANNEL_FLASH,
++                                    aspeed_espi_ctrl_header(packet[0], tag,
++                                                    espi_packet_len(packet)),
++                                    data, espi_flash_payload(packet))) {
++            return false;
++        }
++    } else {
++        if (s->regs[FLASH_RX + PACKET_CTRL] & PACKET_PENDING) {
++            return false;
++        }
++        f->tag = tag;
++        f->data_len = espi_flash_len(packet);
++        f->data_pos = 0;
++        memcpy(f->data, data, f->data_len);
++        aspeed_espi_next_data(s);
++    }
++    f->requested = false;
++    return true;
++}
++
+ static bool aspeed_espi_put_packet(ESPITarget *t, ESPIChannel c,
+                                    const uint8_t *packet)
+ {
+     AspeedESPIState *s = ASPEED_ESPI_AST2600(t);
+-    uint32_t *ctrl = &s->regs[channels[c].rx + PACKET_CTRL];
+-    AspeedESPIFifo *rx = &s->channel[c].rx;
+     uint32_t header;
+ 
+     if (!aspeed_espi_channel_works(s, c)) {
+         return false;
+     }
+-    header = packet[0] | (packet[1] >> 4) << 8 | espi_packet_len(packet) << 12;
++    if (c == ESPI_CHANNEL_FLASH) {
++        return aspeed_espi_put_flash(s, packet);
++    }
++    header = aspeed_espi_ctrl_header(packet[0], packet[1] >> 4,
++                                     espi_packet_len(packet));
+     if (aspeed_espi_has_ring(s, c, false)) {
+         return aspeed_espi_write_ring(s, header, packet);
+     }
+-    if (*ctrl & PACKET_PENDING) {
+-        return false;
+-    }
+-    rx->pos = 0;
+-    rx->len = espi_packet_len(packet);
+-    memcpy(rx->data, packet + ESPI_HEADER_LEN, rx->len);
+-    *ctrl = header | PACKET_PENDING;
+-    aspeed_espi_raise(s, channels[c].rx_int);
+-    return true;
++    return aspeed_espi_write_ctrl(s, c, header, packet + ESPI_HEADER_LEN,
++                                  espi_packet_len(packet));
+ }
+ 
+ /* The firmware's end */
+@@ -724,6 +1032,10 @@ static void aspeed_espi_stop(AspeedESPIState *s, uint32_t stopped)
+ {
+     int i;
+ 
++    if (stopped & (CTRL_FLASH_TX_RUN | CTRL_FLASH_RX_RUN)) {
++        /* What the host has asked goes as in a reset of the block */
++        s->flash_resets++;
++    }
+     for (i = 0; i < ESPI_CHANNELS; i++) {
+         if (stopped & channels[i].tx_run) {
+             aspeed_espi_drop_tx(s, i);
+@@ -731,6 +1043,11 @@ static void aspeed_espi_stop(AspeedESPIState *s, uint32_t stopped)
+         if (stopped & channels[i].rx_run) {
+             s->regs[channels[i].rx + PACKET_CTRL] = 0;
+             s->channel[i].rx.len = 0;
++            s->channel[i].rx.pos = 0;
++            if (i == ESPI_CHANNEL_FLASH) {
++                s->flash.data_len = 0;
++                s->flash.data_pos = 0;
++            }
+         }
+     }
+ }
+@@ -764,6 +1081,9 @@ static uint64_t aspeed_espi_read(void *opaque, hwaddr offset, unsigned size)
+     case OOB_RX + PACKET_DATA:
+         v = aspeed_espi_fifo_pop(&s->channel[ESPI_CHANNEL_OOB].rx);
+         break;
++    case FLASH_RX + PACKET_DATA:
++        v = aspeed_espi_fifo_pop(&s->channel[ESPI_CHANNEL_FLASH].rx);
++        break;
+     case OOB_TX_RING + RING_WPTR:
+         v &= RING_PTR;
+         break;
+@@ -814,12 +1134,17 @@ static void aspeed_espi_write(void *opaque, hwaddr offset, uint64_t data,
+         }
+         break;
+     case OOB_RX + PACKET_CTRL:
++    case FLASH_RX + PACKET_CTRL:
+         /* Gives the buffer back */
+         if (v & PACKET_PENDING) {
+             s->regs[reg] = 0;
++            if (reg == FLASH_RX + PACKET_CTRL) {
++                aspeed_espi_next_data(s);
++            }
+         }
+         break;
+     case OOB_TX + PACKET_CTRL:
++    case FLASH_TX + PACKET_CTRL:
+         if (!(s->regs[reg] & PACKET_PENDING)) {
+             s->regs[reg] = v;
+         }
+@@ -827,6 +1152,9 @@ static void aspeed_espi_write(void *opaque, hwaddr offset, uint64_t data,
+     case OOB_TX + PACKET_DATA:
+         aspeed_espi_fifo_push(s, ESPI_CHANNEL_OOB, v);
+         break;
++    case FLASH_TX + PACKET_DATA:
++        aspeed_espi_fifo_push(s, ESPI_CHANNEL_FLASH, v);
++        break;
+     case OOB_RX_RING + RING_NUM:
+     case OOB_TX_RING + RING_NUM:
+         s->regs[reg] = v & RING_PTR;
+@@ -919,10 +1247,12 @@ static void aspeed_espi_realize(DeviceState *dev, Error **errp)
+     AspeedESPIState *s = ASPEED_ESPI_AST2600(dev);
+     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+ 
+-    if (!s->dram_mr) {
+-        error_setg(errp, TYPE_ASPEED_ESPI_AST2600 ": 'dram' is not set");
++    if (!s->dram_mr || !s->memory_mr) {
++        error_setg(errp, TYPE_ASPEED_ESPI_AST2600
++                   ": 'dram' or 'memory' is not set");
+         return;
+     }
++    address_space_init(&s->memory_as, s->memory_mr, "aspeed.espi-flash");
+     address_space_init(&s->dram_as, s->dram_mr, "aspeed.espi-dma");
+ 
+     memory_region_init_io(&s->iomem, OBJECT(s), &aspeed_espi_ops, s,
+@@ -970,6 +1300,40 @@ static const VMStateDescription vmstate_aspeed_espi_channel = {
+     }
+ };
+ 
++static bool aspeed_espi_flash_state_valid(void *opaque, int version_id)
++{
++    AspeedESPIFlash *f = opaque;
++
++    return f->data_len <= sizeof(f->data) && f->data_pos <= f->data_len &&
++           f->reply_len <= ESPI_READ_MAX && f->reply_pos <= f->reply_len &&
++           (!f->requested || (espi_flash_payload(f->request) >= 0 &&
++                              espi_flash_payload(f->request) <=
++                              sizeof(f->request) - ESPI_HEADER_LEN));
++}
++
++static const VMStateDescription vmstate_aspeed_espi_flash = {
++    .name = TYPE_ASPEED_ESPI_AST2600 "/flash",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8_ARRAY(request, AspeedESPIFlash, ESPI_PACKET_MAX),
++        VMSTATE_BOOL(requested, AspeedESPIFlash),
++        VMSTATE_BOOL(again, AspeedESPIFlash),
++        VMSTATE_UINT8_ARRAY(data, AspeedESPIFlash, ESPI_READ_MAX),
++        VMSTATE_UINT32(data_len, AspeedESPIFlash),
++        VMSTATE_UINT32(data_pos, AspeedESPIFlash),
++        VMSTATE_UINT8(tag, AspeedESPIFlash),
++        VMSTATE_BOOL(replying, AspeedESPIFlash),
++        VMSTATE_BOOL(fails, AspeedESPIFlash),
++        VMSTATE_UINT8(reply_tag, AspeedESPIFlash),
++        VMSTATE_UINT32(reply_addr, AspeedESPIFlash),
++        VMSTATE_UINT32(reply_len, AspeedESPIFlash),
++        VMSTATE_UINT32(reply_pos, AspeedESPIFlash),
++        VMSTATE_VALIDATE("the lengths", aspeed_espi_flash_state_valid),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription vmstate_aspeed_espi = {
+     .name = TYPE_ASPEED_ESPI_AST2600,
+     .version_id = 1,
+@@ -979,11 +1343,14 @@ static const VMStateDescription vmstate_aspeed_espi = {
+         VMSTATE_UINT32(gpio_out, AspeedESPIState),
+         VMSTATE_STRUCT_ARRAY(channel, AspeedESPIState, ESPI_CHANNELS, 1,
+                              vmstate_aspeed_espi_channel, AspeedESPIChannel),
++        VMSTATE_STRUCT(flash, AspeedESPIState, 1, vmstate_aspeed_espi_flash,
++                       AspeedESPIFlash),
+         VMSTATE_BOOL(link_reset, AspeedESPIState),
+         VMSTATE_UINT32_ARRAY(conf, AspeedESPIState, ASPEED_ESPI_NR_CONF),
+         VMSTATE_UINT32(gpio_in, AspeedESPIState),
+         VMSTATE_UINT32_ARRAY(sysevt, AspeedESPIState, 2),
+         VMSTATE_UINT32(resets, AspeedESPIState),
++        VMSTATE_UINT32(flash_resets, AspeedESPIState),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+@@ -991,6 +1358,8 @@ static const VMStateDescription vmstate_aspeed_espi = {
+ static const Property aspeed_espi_properties[] = {
+     DEFINE_PROP_LINK("dram", AspeedESPIState, dram_mr, TYPE_MEMORY_REGION,
+                      MemoryRegion *),
++    DEFINE_PROP_LINK("memory", AspeedESPIState, memory_mr, TYPE_MEMORY_REGION,
++                     MemoryRegion *),
+ };
+ 
+ static void aspeed_espi_class_init(ObjectClass *oc, const void *data)
+@@ -1019,6 +1388,8 @@ static void aspeed_espi_class_init(ObjectClass *oc, const void *data)
+     tc->get_packet = aspeed_espi_get_packet;
+     tc->sent = aspeed_espi_sent;
+     tc->put_packet = aspeed_espi_put_packet;
++    tc->get_request = aspeed_espi_get_request;
++    tc->renew = aspeed_espi_renew;
+ }
+ 
+ static const TypeInfo aspeed_espi_types[] = {
+diff --git a/hw/misc/espi-extern.c b/hw/misc/espi-extern.c
+index 3ceacc8..351f13d 100644
+--- a/hw/misc/espi-extern.c
++++ b/hw/misc/espi-extern.c
+@@ -26,7 +26,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(ESPIExternState, ESPI_EXTERN)
+ 
+ /* A frame is its type, a zero byte, the length of the payload, the payload */
+ #define HEADER_LEN              4
+-#define PAYLOAD_MAX             (4 + ESPI_PACKET_MAX)
++#define PAYLOAD_MAX             (FLASH_PREFIX + ESPI_HOST_PACKET_MAX)
++/* What a packet has before it: its number, and in the flash channel another */
++#define OOB_PREFIX              4
++#define FLASH_PREFIX            8
+ 
+ enum {
+     FRAME_HELLO = 'H',        /* both: version, identities, numbers */
+@@ -35,11 +38,12 @@ enum {
+     FRAME_CONFIG = 'C',       /* peer: offset and value */
+     FRAME_WIRES = 'V',        /* both: pairs of index and data */
+     FRAME_OOB = 'O',          /* both: number and packet */
++    FRAME_FLASH = 'F',      /* both: number, number of the request, packet */
+     FRAME_TAKEN = 'K',        /* both: channel, result and number */
+ };
+ 
+ #define HELLO_LEN               (20 + ESPI_CHANNELS * 4)
+-#define STATE_LEN               24
++#define STATE_LEN               32
+ #define   STATE_RELEASED        (1u << 0)
+ #define   STATE_RESETS          (STATE_LEN - 4)
+ #define RESET_LEN               1
+@@ -59,7 +63,11 @@ typedef struct Stream {
+     /* From the peer */
+     uint32_t taken;
+     bool holding;
+-    uint8_t held[ESPI_PACKET_MAX];
++    /* It is too late, or answers nothing */
++    bool lost;
++    /* It came as a completion, though the host may turn the channel since */
++    bool completion;
++    uint8_t held[ESPI_HOST_PACKET_MAX];
+     bool answer;
+     uint8_t result;
+     /* The resets of the target until then */
+@@ -70,8 +78,10 @@ static const struct {
+     uint8_t number;             /* as the specification counts them */
+     uint8_t type;
+     uint8_t conf;
++    uint8_t prefix;
+ } channels[ESPI_CHANNELS] = {
+-    [ESPI_CHANNEL_OOB] = { 2, FRAME_OOB, ESPI_CONF_OOB },
++    [ESPI_CHANNEL_OOB] = { 2, FRAME_OOB, ESPI_CONF_OOB, OOB_PREFIX },
++    [ESPI_CHANNEL_FLASH] = { 3, FRAME_FLASH, ESPI_CONF_FLASH, FLASH_PREFIX },
+ };
+ 
+ /* PLTRST# is a wire of one group, and resets another one of the target */
+@@ -110,6 +120,8 @@ struct ESPIExternState {
+     uint64_t id;
+     uint64_t peer;
+     Stream stream[ESPI_CHANNELS];
++    /* The number of the last flash packet to the peer */
++    uint32_t request;
+ };
+ 
+ static const char *espi_extern_id(ESPIExternState *s)
+@@ -193,9 +205,9 @@ static uint32_t espi_extern_config(ESPIExternState *s, uint32_t offset)
+     return ESPI_TARGET_GET_CLASS(s->target)->get_config(s->target, offset);
+ }
+ 
+-static uint32_t espi_extern_resets(ESPIExternState *s)
++static uint32_t espi_extern_resets(ESPIExternState *s, ESPIChannel c)
+ {
+-    return ESPI_TARGET_GET_CLASS(s->target)->get_resets(s->target);
++    return ESPI_TARGET_GET_CLASS(s->target)->get_resets(s->target, c);
+ }
+ 
+ static bool espi_extern_released(ESPIExternState *s)
+@@ -217,7 +229,7 @@ static bool espi_extern_frame_state(ESPIExternState *s)
+ {
+     static const uint8_t offsets[] = {
+         ESPI_CONF_GENERAL, ESPI_CONF_PERIPHERAL, ESPI_CONF_WIRES,
+-        ESPI_CONF_OOB,
++        ESPI_CONF_OOB, ESPI_CONF_FLASH, ESPI_CONF_FLASH2,
+     };
+     uint8_t *p = s->out + HEADER_LEN;
+     int i;
+@@ -226,7 +238,8 @@ static bool espi_extern_frame_state(ESPIExternState *s)
+     for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+         stl_le_p(p + 4 + i * 4, espi_extern_config(s, offsets[i]));
+     }
+-    stl_le_p(p + STATE_RESETS, espi_extern_resets(s));
++    /* That of the flash channel includes the others */
++    stl_le_p(p + STATE_RESETS, espi_extern_resets(s, ESPI_CHANNEL_FLASH));
+     if (memcmp(s->state + STATE_RESETS, p + STATE_RESETS, 4)) {
+         espi_extern_forget_wires(s);
+     }
+@@ -276,7 +289,7 @@ static bool espi_extern_frame_taken(ESPIExternState *s)
+             s->stream[i].answer = false;
+             p[0] = channels[i].number;
+             /* The peer has to know which side of a reset it was on */
+-            p[1] = s->stream[i].resets == espi_extern_resets(s)
++            p[1] = s->stream[i].resets == espi_extern_resets(s, i)
+                    ? s->stream[i].result : TAKEN_LOST;
+             stl_le_p(p + 2, s->stream[i].taken);
+             espi_extern_frame(s, FRAME_TAKEN, TAKEN_LEN);
+@@ -298,17 +311,36 @@ static bool espi_extern_frame_packet(ESPIExternState *s)
+         if (m->waiting) {
+             continue;
+         }
+-        len = ESPI_TARGET_GET_CLASS(s->target)->get_packet(s->target, i, p + 4);
++        len = ESPI_TARGET_GET_CLASS(s->target)->get_packet(
++            s->target, i, p + channels[i].prefix);
+         if (len) {
+             m->waiting = true;
++            memset(p, 0, channels[i].prefix);
+             stl_le_p(p, ++m->sent);
+-            espi_extern_frame(s, channels[i].type, 4 + len);
++            if (i == ESPI_CHANNEL_FLASH) {
++                s->request = m->sent;
++            }
++            espi_extern_frame(s, channels[i].type, channels[i].prefix + len);
+             return true;
+         }
+     }
+     return false;
+ }
+ 
++/* The channel is there for the host, whether the firmware is ready or not */
++static bool espi_extern_open(ESPIExternState *s, ESPIChannel c)
++{
++    return espi_extern_released(s) &&
++           (espi_extern_config(s, channels[c].conf) & ESPI_CONF_ENABLE);
++}
++
++/* The packet completes a request of the firmware, and does not make one */
++static bool espi_extern_completes(ESPIExternState *s, ESPIChannel c)
++{
++    return c == ESPI_CHANNEL_FLASH &&
++           !(espi_extern_config(s, ESPI_CONF_FLASH) & ESPI_CONF_FLASH_TARGET);
++}
++
+ static bool espi_extern_frame_next(ESPIExternState *s)
+ {
+     return espi_extern_frame_state(s) || espi_extern_frame_taken(s) ||
+@@ -321,6 +353,7 @@ static bool espi_extern_frame_next(ESPIExternState *s)
+  */
+ static void espi_extern_deliver(ESPIExternState *s)
+ {
++    ESPITargetClass *tc = ESPI_TARGET_GET_CLASS(s->target);
+     int i;
+ 
+     for (i = 0; i < ESPI_CHANNELS; i++) {
+@@ -330,15 +363,15 @@ static void espi_extern_deliver(ESPIExternState *s)
+         if (!m->holding) {
+             continue;
+         }
+-        lost = !espi_extern_released(s) ||
+-               !(espi_extern_config(s, channels[i].conf) & ESPI_CONF_ENABLE);
+-        if (lost || ESPI_TARGET_GET_CLASS(s->target)->put_packet(s->target, i,
+-                                                                 m->held)) {
++        lost = m->lost || !espi_extern_open(s, i) ||
++               m->completion != espi_extern_completes(s, i) ||
++               (m->completion && !tc->get_request(s->target));
++        if (lost || tc->put_packet(s->target, i, m->held)) {
+             m->holding = false;
+             m->taken++;
+             m->answer = true;
+             m->result = lost ? TAKEN_LOST : 0;
+-            m->resets = espi_extern_resets(s);
++            m->resets = espi_extern_resets(s, i);
+         }
+     }
+ }
+@@ -390,6 +423,9 @@ static bool espi_extern_resume(ESPIExternState *s, const uint8_t *p)
+         }
+     }
+     s->peer = peer;
++    if (!known) {
++        ESPI_TARGET_GET_CLASS(s->target)->renew(s->target);
++    }
+     for (i = 0; i < ESPI_CHANNELS; i++) {
+         Stream *m = &s->stream[i];
+         uint32_t taken = ldl_le_p(p + 20 + i * 4);
+@@ -471,26 +507,93 @@ static const char *espi_extern_taken(ESPIExternState *s, const uint8_t *p)
+     return "the peer named a channel that is not there";
+ }
+ 
++static bool espi_extern_oob_valid(ESPIExternState *s, const uint8_t *packet)
++{
++    unsigned len = espi_packet_len(packet);
++
++    return packet[0] == ESPI_CYC_OOB && len >= ESPI_OOB_MIN &&
++           len <= espi_payload_selected(espi_extern_config(s, ESPI_CONF_OOB)) +
++                  ESPI_OOB_FRAMING;
++}
++
++/* A request to the firmware, or what completes a request of the firmware */
++static bool espi_extern_flash_valid(ESPIExternState *s, const uint8_t *packet,
++                                    const uint8_t *request)
++{
++    uint32_t conf = espi_extern_config(s, ESPI_CONF_FLASH);
++
++    if (!request) {
++        switch (packet[0]) {
++        case ESPI_CYC_FLASH_READ:
++            return espi_flash_len(packet) <= espi_read_selected(conf);
++        case ESPI_CYC_FLASH_WRITE:
++            return espi_flash_len(packet) <= espi_payload_selected(conf);
++        case ESPI_CYC_FLASH_ERASE:
++            /* 4 KiB and 64 KiB */
++            return espi_packet_len(packet) == 0 || espi_packet_len(packet) == 2;
++        default:
++            return false;
++        }
++    }
++    if (packet[1] >> 4 != request[1] >> 4) {
++        return false;
++    }
++    switch (packet[0]) {
++    case ESPI_CYC_DATA:
++        return request[0] == ESPI_CYC_FLASH_READ &&
++               espi_flash_len(packet) == espi_flash_len(request);
++    case ESPI_CYC_DONE:
++        return request[0] != ESPI_CYC_FLASH_READ;
++    case ESPI_CYC_FAILED_LAST:
++    case ESPI_CYC_FAILED:
++        return true;
++    default:
++        return false;
++    }
++}
++
+ static const char *espi_extern_packet(ESPIExternState *s, ESPIChannel c,
+                                       const uint8_t *p, unsigned len)
+ {
+     Stream *m = &s->stream[c];
+-    const uint8_t *packet = p + 4;
+-    unsigned payload =
+-        espi_payload_selected(espi_extern_config(s, channels[c].conf));
++    unsigned prefix = channels[c].prefix;
++    const uint8_t *packet = p + prefix;
++    const uint8_t *request = NULL;
++    uint32_t answers;
++    int payload;
+ 
+-    if (len < 4 + ESPI_HEADER_LEN ||
+-        len != 4 + ESPI_HEADER_LEN + espi_packet_len(packet)) {
++    if (len < prefix + ESPI_HEADER_LEN) {
++        return wrong_length;
++    }
++    payload = c == ESPI_CHANNEL_OOB ? espi_packet_len(packet)
++                                    : espi_flash_payload(packet);
++    if (payload < 0 || len != prefix + ESPI_HEADER_LEN + payload) {
+         return wrong_length;
+     }
+     if (m->holding || ldl_le_p(p) != m->taken + 1) {
+         return "the peer sent a packet out of turn";
+     }
+-    if (packet[0] != ESPI_CYC_OOB || espi_packet_len(packet) < ESPI_OOB_MIN ||
+-        espi_packet_len(packet) > payload + ESPI_OOB_FRAMING) {
+-        return "the peer sent a wrong OOB packet";
++    m->lost = !espi_extern_open(s, c);
++    m->completion = espi_extern_completes(s, c);
++    if (m->lost) {
++        /* Nobody looks at it */
++    } else if (c == ESPI_CHANNEL_OOB) {
++        if (!espi_extern_oob_valid(s, packet)) {
++            return "the peer sent a wrong OOB packet";
++        }
++    } else {
++        answers = ldl_le_p(p + 4);
++        if (m->completion) {
++            request = ESPI_TARGET_GET_CLASS(s->target)->get_request(s->target);
++            m->lost = !request || answers != s->request;
++        } else if (answers) {
++            return "the peer completes what is not asked of it";
++        }
++        if (!m->lost && !espi_extern_flash_valid(s, packet, request)) {
++            return "the peer sent a wrong flash packet";
++        }
+     }
+-    memcpy(m->held, packet, len - 4);
++    memcpy(m->held, packet, len - prefix);
+     m->holding = true;
+     return NULL;
+ }
+@@ -543,6 +646,8 @@ static const char *espi_extern_message(ESPIExternState *s, uint8_t type,
+         return NULL;
+     case FRAME_OOB:
+         return espi_extern_packet(s, ESPI_CHANNEL_OOB, p, len);
++    case FRAME_FLASH:
++        return espi_extern_packet(s, ESPI_CHANNEL_FLASH, p, len);
+     case FRAME_TAKEN:
+         return len == TAKEN_LEN ? espi_extern_taken(s, p) : wrong_length;
+     default:
+diff --git a/include/hw/misc/aspeed_espi.h b/include/hw/misc/aspeed_espi.h
+index c4e39d6..6e35705 100644
+--- a/include/hw/misc/aspeed_espi.h
++++ b/include/hw/misc/aspeed_espi.h
+@@ -30,11 +30,38 @@ typedef struct AspeedESPIChannel {
+     AspeedESPIFifo rx;
+ } AspeedESPIChannel;
+ 
++/* An access to a flash, by the firmware or by the host */
++typedef struct AspeedESPIFlash {
++    /* The firmware's request to the host */
++    uint8_t request[ESPI_PACKET_MAX];
++    /* The host has it, and has not completed it */
++    bool requested;
++    /* It is to be sent once more */
++    bool again;
++
++    /* The host's completion of it, of which the firmware gets one part each */
++    uint8_t data[ESPI_READ_MAX];
++    uint32_t data_len;
++    uint32_t data_pos;
++    uint8_t tag;
++
++    /* The host's request, if the controller completes it by itself */
++    bool replying;
++    bool fails;
++    uint8_t reply_tag;
++    uint32_t reply_addr;
++    uint32_t reply_len;
++    uint32_t reply_pos;
++    uint32_t reply_part;
++} AspeedESPIFlash;
++
+ struct AspeedESPIState {
+     SysBusDevice parent_obj;
+ 
+     MemoryRegion iomem;
+     qemu_irq irq;
++    MemoryRegion *memory_mr;
++    AddressSpace memory_as;
+     MemoryRegion *dram_mr;
+     AddressSpace dram_as;
+     Notifier *host;
+@@ -43,6 +70,7 @@ struct AspeedESPIState {
+     uint32_t regs[ASPEED_ESPI_NR_REGS];
+     uint32_t gpio_out;
+     AspeedESPIChannel channel[ESPI_CHANNELS];
++    AspeedESPIFlash flash;
+ 
+     /* The host's, which only the host changes */
+     bool link_reset;
+@@ -52,8 +80,9 @@ struct AspeedESPIState {
+     /* Each bit is driven by one of the two */
+     uint32_t sysevt[2];
+ 
+-    /* How often the block was reset */
++    /* How often the block was reset, and the flash channel alone */
+     uint32_t resets;
++    uint32_t flash_resets;
+ };
+ 
+ #endif
+diff --git a/include/hw/misc/espi.h b/include/hw/misc/espi.h
+index 291055e..af0c2fa 100644
+--- a/include/hw/misc/espi.h
++++ b/include/hw/misc/espi.h
+@@ -20,6 +20,9 @@
+ #define ESPI_CONF_PERIPHERAL        0x10
+ #define ESPI_CONF_WIRES             0x20
+ #define ESPI_CONF_OOB               0x30
++#define ESPI_CONF_FLASH             0x40
++#define   ESPI_CONF_FLASH_TARGET    (1u << 11)
++#define ESPI_CONF_FLASH2            0x44
+ #define   ESPI_CONF_READY           (1u << 1)
+ #define   ESPI_CONF_ENABLE          (1u << 0)
+ 
+@@ -41,12 +44,29 @@
+  */
+ #define ESPI_OOB_FRAMING            9
+ #define ESPI_OOB_MIN                3
++/* Flash accesses; an address of 4 bytes follows the header of a request */
++#define ESPI_CYC_FLASH_READ         0x00
++#define ESPI_CYC_FLASH_WRITE        0x01
++#define ESPI_CYC_FLASH_ERASE        0x02
++#define ESPI_CYC_DONE               0x06
++#define ESPI_CYC_DATA_MIDDLE        0x09
++#define ESPI_CYC_DATA_FIRST         0x0b
++#define ESPI_CYC_DATA_LAST          0x0d
++#define ESPI_CYC_DATA               0x0f
++/* A failure, as the last of several completions and as the only one */
++#define ESPI_CYC_FAILED_LAST        0x0c
++#define ESPI_CYC_FAILED             0x0e
++#define ESPI_FLASH_ADDR             4
+ #define ESPI_PAYLOAD_MAX            256
+ #define ESPI_PACKET_MAX             (ESPI_HEADER_LEN + ESPI_PAYLOAD_MAX + \
+                                      ESPI_OOB_FRAMING)
++/* The host's completion of a read comes whole, and the target splits it */
++#define ESPI_READ_MAX               4096
++#define ESPI_HOST_PACKET_MAX        (ESPI_HEADER_LEN + ESPI_READ_MAX)
+ 
+ typedef enum ESPIChannel {
+     ESPI_CHANNEL_OOB,
++    ESPI_CHANNEL_FLASH,
+     ESPI_CHANNELS
+ } ESPIChannel;
+ 
+@@ -61,6 +81,49 @@ static inline unsigned espi_payload_selected(uint32_t conf)
+     return 32u << (conf >> 8 & 7);
+ }
+ 
++/* and the size of reads, in bits 14:12 */
++static inline unsigned espi_read_selected(uint32_t conf)
++{
++    return 32u << (conf >> 12 & 7);
++}
++
++/* In the flash channel a length of 0 means 4096 bytes */
++static inline unsigned espi_flash_len(const uint8_t *packet)
++{
++    return espi_packet_len(packet) ?: ESPI_READ_MAX;
++}
++
++/* The packet asks for something, and does not complete what was asked */
++static inline bool espi_flash_is_request(uint8_t cycle_type)
++{
++    return cycle_type == ESPI_CYC_FLASH_READ ||
++           cycle_type == ESPI_CYC_FLASH_WRITE ||
++           cycle_type == ESPI_CYC_FLASH_ERASE;
++}
++
++/* What follows the header of a packet of the flash channel, or -1 */
++static inline int espi_flash_payload(const uint8_t *packet)
++{
++    switch (packet[0]) {
++    case ESPI_CYC_FLASH_READ:
++    case ESPI_CYC_FLASH_ERASE:
++        return ESPI_FLASH_ADDR;
++    case ESPI_CYC_FLASH_WRITE:
++        return ESPI_FLASH_ADDR + espi_flash_len(packet);
++    case ESPI_CYC_DATA_MIDDLE:
++    case ESPI_CYC_DATA_FIRST:
++    case ESPI_CYC_DATA_LAST:
++    case ESPI_CYC_DATA:
++        return espi_flash_len(packet);
++    case ESPI_CYC_DONE:
++    case ESPI_CYC_FAILED_LAST:
++    case ESPI_CYC_FAILED:
++        return 0;
++    default:
++        return -1;
++    }
++}
++
+ #define TYPE_ESPI_TARGET "espi-target"
+ typedef struct ESPITargetClass ESPITargetClass;
+ typedef struct ESPITarget ESPITarget;
+@@ -81,8 +144,11 @@ struct ESPITargetClass {
+     bool (*in_reset)(ESPITarget *t);
+     void (*set_reset)(ESPITarget *t, bool asserted);
+ 
+-    /* Changes when the firmware resets the target, unseen by the host */
+-    uint32_t (*get_resets)(ESPITarget *t);
++    /*
++     * Changes when the firmware resets the target, unseen by the host. For the
++     * flash channel also when it resets that alone, with the host's requests.
++     */
++    uint32_t (*get_resets)(ESPITarget *t, ESPIChannel c);
+ 
+     uint32_t (*get_config)(ESPITarget *t, uint32_t offset);
+     /* A value that the target does not support changes nothing */
+@@ -107,6 +173,11 @@ struct ESPITargetClass {
+     void (*sent)(ESPITarget *t, ESPIChannel c);
+     /* False while the target has no room for it */
+     bool (*put_packet)(ESPITarget *t, ESPIChannel c, const uint8_t *packet);
++
++    /* The flash access that the host has and has not completed, or NULL */
++    const uint8_t *(*get_request)(ESPITarget *t);
++    /* Another host is there, which has not got that */
++    void (*renew)(ESPITarget *t);
+ };
+ 
+ #endif
+diff --git a/tests/qtest/aspeed-espi-extern-test.c b/tests/qtest/aspeed-espi-extern-test.c
+index 3bc0d8f..d8bb97f 100644
+--- a/tests/qtest/aspeed-espi-extern-test.c
++++ b/tests/qtest/aspeed-espi-extern-test.c
+@@ -9,6 +9,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
++#include "qemu/bitops.h"
+ #include "qemu/bswap.h"
+ #include "qemu/sockets.h"
+ #include "libqtest.h"
+@@ -22,17 +23,30 @@
+ 
+ #define ESPI            0x1e6ee000
+ #define CTRL            0x000
++#define   FLASH_RUN     (3u << 30)
++#define   FLASH_RX_RUN  (1u << 30)
+ #define   OOB_RUN       (3u << 28)
++#define   PERIPHERAL_RUN (0xfu << 24)
++#define   FLASH_DMA     (3u << 22)
+ #define   OOB_DMA       (3u << 20)
++#define   FLASH_MIXED   (0u << 10)
++#define   FLASH_SOFT    (1u << 10)
++#define   FLASH_HARD    (2u << 10)
+ #define   GPIO_SOFT     (1u << 9)
++#define   FLASH_RDY     (1u << 7)
+ #define   OOB_RDY       (1u << 4)
+ #define   WIRES_RDY     (1u << 3)
++#define   PERIPHERAL_RDY (1u << 1)
+ #define INT_STS         0x008
+ #define   RST_RELEASE   (1u << 31)
+ #define   SYSEVT1_INT   (1u << 22)
++#define   FLASH_TX_ERR  (1u << 21)
+ #define   OOB_TX_ERR    (1u << 20)
++#define   FLASH_RX_ABT  (1u << 15)
+ #define   GPIO_INT      (1u << 9)
+ #define   SYSEVT_INT    (1u << 8)
++#define   FLASH_TX_INT  (1u << 7)
++#define   FLASH_RX_INT  (1u << 6)
+ #define   OOB_TX_INT    (1u << 5)
+ #define   OOB_RX_INT    (1u << 4)
+ #define INT_EN          0x00c
+@@ -43,6 +57,13 @@
+ #define OOB_TX_DMA      0x050
+ #define OOB_TX_CTRL     0x054
+ #define OOB_TX_DATA     0x058
++#define FLASH_RX_DMA    0x060
++#define FLASH_RX_CTRL   0x064
++#define FLASH_RX_DATA   0x068
++#define FLASH_TX_DMA    0x070
++#define FLASH_TX_CTRL   0x074
++#define FLASH_TX_DATA   0x078
++#define FLASH_WINDOW    0x090
+ #define   PENDING       (1u << 31)
+ #define OOB_RX_NUM      0x130
+ #define OOB_RX_RPTR     0x134
+@@ -81,10 +102,12 @@
+ #define PERIPHERAL      2
+ #define WIRES           3
+ #define OOB             4
+-#define RESETS          5
+-#define STATE_WORDS     6
++#define FLASH           5
++#define FLASH2          6
++#define RESETS          7
++#define STATE_WORDS     8
+ 
+-#define PAYLOAD_MAX     272
++#define PAYLOAD_MAX     4107
+ 
+ #define DRAM            0x80000000
+ #define TX_RING         (DRAM + 0x100000)
+@@ -92,6 +115,9 @@
+ #define TX_BUF(i)       (DRAM + 0x110000 + (i) * 0x1000)
+ #define RX_BUF(i)       (DRAM + 0x120000 + (i) * 0x1000)
+ #define RING_LEN        4
++/* The flash that the host reads through the controller */
++#define WINDOW          (DRAM + 0x02000000)
++#define WINDOW_SIZE     0x01000000u
+ 
+ typedef struct {
+     QTestState *qts;
+@@ -109,6 +135,9 @@ typedef struct {
+     uint32_t taken;
+     /* and what QEMU says that it has taken */
+     uint32_t qemu_taken;
++    /* The same for the flash channel */
++    uint32_t flash_taken;
++    uint32_t qemu_flash_taken;
+ } Link;
+ 
+ static uint32_t reg_read(Link *l, uint32_t reg)
+@@ -226,7 +255,7 @@ static void peer_leave(Link *l)
+ 
+ static void peer_hello(Link *l)
+ {
+-    uint8_t hello[24] = { 1 };
++    uint8_t hello[28] = { 1 };
+ 
+     peer_expect(l, 'H');
+     g_assert_cmpuint(l->len, ==, sizeof(hello));
+@@ -234,13 +263,17 @@ static void peer_hello(Link *l)
+     g_assert_cmpuint(ldq_le_p(l->data + 4), !=, 0);
+     if (ldq_le_p(l->data + 4) == l->qemu && ldq_le_p(l->data + 12) == l->id) {
+         l->qemu_taken = ldl_le_p(l->data + 20);
++        l->qemu_flash_taken = ldl_le_p(l->data + 24);
+     } else {
+         l->taken = 0;
+         l->qemu_taken = 0;
++        l->flash_taken = 0;
++        l->qemu_flash_taken = 0;
+     }
+     stq_le_p(hello + 4, l->id);
+     stq_le_p(hello + 12, l->qemu);
+     stl_le_p(hello + 20, l->taken);
++    stl_le_p(hello + 24, l->flash_taken);
+     l->qemu = ldq_le_p(l->data + 4);
+     peer_send(l, 'H', hello, sizeof(hello));
+ }
+@@ -378,7 +411,7 @@ static void test_config(void)
+     link_open(&l);
+     peer_connect(&l);
+     g_assert_cmphex(peer_state(&l, RELEASED), ==, 0);
+-    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x030c0007);
++    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x030c000f);
+     g_assert_cmphex(peer_state(&l, PERIPHERAL), ==, 0x1131);
+     g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f00);
+ 
+@@ -399,17 +432,17 @@ static void test_config(void)
+ 
+     /* 66 MHz and quad are possible, the next value of each is not */
+     peer_config(&l, 0x08, 0x08400000);
+-    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x0b4c0007);
++    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x0b4c000f);
+     peer_config(&l, 0x08, 0x0c000000);
+-    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x0b4c0007);
++    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x0b4c000f);
+     peer_config(&l, 0x08, 0x00500000);
+-    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x0b4c0007);
++    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x0b4c000f);
+     /* Nor is a payload of 512 bytes */
+     peer_config(&l, 0x10, 0x1401);
+     g_assert_cmphex(peer_state(&l, PERIPHERAL), ==, 0x1131);
+ 
+     peer_reset(&l, false);
+-    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x030c0007);
++    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x030c000f);
+     g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f00);
+     link_close(&l);
+ }
+@@ -770,17 +803,17 @@ static void test_wrong(void)
+     static const struct {
+         bool no_hello;
+         uint8_t len;
+-        uint8_t bytes[32];
++        uint8_t bytes[36];
+     } wrong[] = {
+         /* no hello, another version, one of a wrong length, one too many */
+         { true, 5, { 'R', 0, 1, 0, 1 } },
+         { true, 8, { 'H', 0, 4, 0, 2 } },
+         { true, 7, { 'H', 0, 3, 0, 1 } },
+         { true, 8, { 'H', 0, 4, 0, 1 } },
+-        { true, 29, { 'H', 0, 25, 0, 1, 0, 0, 0, 1 } },
+-        { false, 28, { 'H', 0, 24, 0, 1, 0, 0, 0, 1 } },
++        { true, 33, { 'H', 0, 29, 0, 1, 0, 0, 0, 1 } },
++        { false, 32, { 'H', 0, 28, 0, 1, 0, 0, 0, 1 } },
+         /* and one without an identity */
+-        { true, 28, { 'H', 0, 24, 0, 1 } },
++        { true, 32, { 'H', 0, 28, 0, 1 } },
+         /* the header: an unknown type, the zero byte, the length */
+         { false, 4, { 'x' } },
+         { false, 5, { 'R', 1, 1, 0, 1 } },
+@@ -800,6 +833,12 @@ static void test_wrong(void)
+         { false, 14, { 'O', 0, 10, 0, 1, 0, 0, 0, 0x21, 0, 4, 0, 0, 0 } },
+         { false, 14, { 'O', 0, 10, 0, 1, 0, 0, 0, 0x20, 0, 3, 0, 0, 0 } },
+         { false, 14, { 'O', 0, 10, 0, 2, 0, 0, 0, 0x21, 0, 3, 0, 0, 0 } },
++        /* number, that of the request, cycle type, tag and length, data */
++        { false, 8, { 'F', 0, 4, 0, 1, 0, 0, 0 } },
++        { false, 14, { 'F', 0, 10, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x06, 0 } },
++        { false, 16, { 'F', 0, 12, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x06 } },
++        { false, 15, { 'F', 0, 11, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x03 } },
++        { false, 15, { 'F', 0, 11, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0x06 } },
+         /* channel, result, number: nothing was sent */
+         { false, 9, { 'K', 0, 5, 0, 2, 0, 1, 0, 0 } },
+         { false, 10, { 'K', 0, 6, 0, 2, 0, 0, 0, 0, 0 } },
+@@ -812,6 +851,7 @@ static void test_wrong(void)
+ 
+     link_up(&l);
+     peer_wires(&l, 0x03, 0x33);
++    peer_config(&l, 0x30, 0x101);
+     for (i = 0; i < ARRAY_SIZE(wrong); i++) {
+         peer_socket(&l);
+         if (wrong[i].no_hello) {
+@@ -1026,6 +1066,8 @@ static void test_migration(void)
+         { SYSEVT1_EN, 1 },
+         { OOB_TX_DMA, TX_RING },
+         { OOB_TX_NUM, RING_LEN },
++        { FLASH_RX_DMA, RX_BUF(8) },
++        { FLASH_WINDOW, 0x8200ff00 },
+     };
+     g_autofree char *file = NULL;
+     g_autofree char *uri = NULL;
+@@ -1165,7 +1207,11 @@ static void peer_take(Link *l, uint8_t channel, uint32_t number)
+ {
+     uint8_t taken[6] = { channel };
+ 
+-    l->taken = number;
++    if (channel == 3) {
++        l->flash_taken = number;
++    } else {
++        l->taken = number;
++    }
+     stl_le_p(taken + 2, number);
+     peer_send(l, 'K', taken, sizeof(taken));
+ }
+@@ -1560,6 +1606,835 @@ static void test_oob_slow_peer(void)
+     link_close(&l);
+ }
+ 
++/* The other channel's messages outlast that the firmware stops the flash one */
++static void test_flash_stop_oob(void)
++{
++    uint32_t resets;
++    Link l = { };
++
++    link_up(&l);
++    oob_ready(&l, false);
++    reg_write(&l, CTRL, reg_read(&l, CTRL) | WIRES_RDY | FLASH_RUN);
++    peer_config(&l, 0x20, 0x3f0001);
++    peer_config(&l, 0x30, 0x101);
++    resets = peer_state(&l, RESETS);
++    peer_wires(&l, 0x02, 0x10);
++    peer_block(&l);
++    peer_send_oob(&l, 1, 0x11, 3);
++    peer_put_wires(&l, 0x02, 0x11);
++    while (!(reg_read(&l, SYSEVT) & 1)) {
++        /* QEMU has not handled the last of them */
++    }
++    reg_write(&l, CTRL, reg_read(&l, CTRL) & ~FLASH_RUN);
++    do {
++        g_assert_true(peer_next(&l));
++    } while (l.type != 'S' || peer_state(&l, RESETS) == resets);
++    g_assert_cmpuint(peer_state(&l, RESETS), ==, resets + 1);
++    peer_expect_taken(&l, 2, 0, 1);
++    g_assert_cmphex(reg_read(&l, OOB_RX_CTRL) & PENDING, ==, PENDING);
++    link_close(&l);
++}
++
++#define FLASH_TX_BUF    TX_BUF(8)
++#define FLASH_RX_BUF    RX_BUF(8)
++
++static void flash_ready(Link *l, uint32_t ctrl)
++{
++    reg_write(l, CTRL, FLASH_RUN);
++    reg_write(l, FLASH_TX_DMA, FLASH_TX_BUF);
++    reg_write(l, FLASH_RX_DMA, FLASH_RX_BUF);
++    reg_write(l, FLASH_WINDOW, WINDOW | (~(WINDOW_SIZE - 1) >> 16));
++    reg_write(l, CTRL, FLASH_RUN | FLASH_RDY | ctrl);
++}
++
++/* @conf selects sizes and whose flash it is; the controller's has bit 11 */
++static void flash_up(Link *l, uint32_t ctrl, uint32_t conf)
++{
++    link_open(l);
++    flash_ready(l, ctrl);
++    peer_connect(l);
++    peer_reset(l, true);
++    peer_config(l, 0x40, conf | 5);
++    g_assert_cmphex(peer_state(l, FLASH), ==, 0x30062 | conf | 5);
++    reg_write(l, INT_STS, ~0u);
++}
++
++/* The firmware sends a packet of the flash channel */
++static void flash_send(Link *l, bool dma, uint32_t header, const uint8_t *data,
++                       unsigned len)
++{
++    int i;
++
++    if (dma) {
++        qtest_memwrite(l->qts, FLASH_TX_BUF, data, len);
++    } else {
++        for (i = 0; i < len; i++) {
++            reg_write(l, FLASH_TX_DATA, data[i]);
++        }
++    }
++    reg_write(l, FLASH_TX_CTRL, PENDING | header);
++}
++
++/* and takes one, whose header is to be this */
++static void flash_take(Link *l, bool dma, uint32_t header, const uint8_t *data,
++                       unsigned len)
++{
++    g_autofree uint8_t *got = g_malloc(len + 1);
++    int i;
++
++    g_assert_cmphex(reg_read(l, FLASH_RX_CTRL), ==, PENDING | header);
++    g_assert_cmphex(reg_read(l, INT_STS) & FLASH_RX_INT, ==, FLASH_RX_INT);
++    if (dma) {
++        qtest_memread(l->qts, FLASH_RX_BUF, got, len);
++    } else {
++        for (i = 0; i < len; i++) {
++            got[i] = reg_read(l, FLASH_RX_DATA);
++        }
++    }
++    g_assert_cmpmem(got, len, data, len);
++    reg_write(l, INT_STS, FLASH_RX_INT);
++    reg_write(l, FLASH_RX_CTRL, PENDING);
++}
++
++static void peer_expect_flash(Link *l, uint32_t number, uint32_t header,
++                              const uint8_t *data, unsigned len)
++{
++    unsigned length = extract32(header, 12, 12);
++
++    peer_expect(l, 'F');
++    g_assert_cmpuint(ldl_le_p(l->data), ==, number);
++    g_assert_cmpuint(ldl_le_p(l->data + 4), ==, 0);
++    g_assert_cmphex(l->data[8], ==, header & 0xff);
++    g_assert_cmphex(l->data[9], ==, extract32(header, 8, 4) << 4 | length >> 8);
++    g_assert_cmphex(l->data[10], ==, length & 0xff);
++    g_assert_cmpmem(l->data + 11, l->len - 11, data, len);
++}
++
++static void peer_send_flash(Link *l, uint32_t number, uint32_t request,
++                            uint32_t header, const uint8_t *data, unsigned len)
++{
++    unsigned length = extract32(header, 12, 12);
++    uint8_t flash[PAYLOAD_MAX];
++
++    stl_le_p(flash, number);
++    stl_le_p(flash + 4, request);
++    flash[8] = header;
++    flash[9] = extract32(header, 8, 4) << 4 | length >> 8;
++    flash[10] = length;
++    if (len) {
++        memcpy(flash + 11, data, len);
++    }
++    peer_send(l, 'F', flash, 11 + len);
++}
++
++static void fill(uint8_t *data, unsigned len)
++{
++    int i;
++
++    for (i = 0; i < len; i++) {
++        data[i] = i * 7 + (i >> 8);
++    }
++}
++
++/* CTRL's order: length, tag, cycle type */
++#define HEADER(cyc, tag, len) (((len) & 0xfff) << 12 | (tag) << 8 | (cyc))
++
++/* The firmware reads, writes and erases the host's flash */
++static void test_flash_host(const void *opaque)
++{
++    bool dma = GPOINTER_TO_INT(opaque);
++    static const uint8_t addr[4] = { 0x01, 0x23, 0x45, 0x67 };
++    uint8_t data[4096];
++    Link l = { };
++
++    /* Payloads of 128 bytes, reads of 4096 */
++    flash_up(&l, dma ? FLASH_DMA : 0, 0x7200);
++    g_assert_cmphex(peer_state(&l, FLASH2), ==, 0x4407);
++    fill(data, sizeof(data));
++
++    flash_send(&l, dma, HEADER(0x00, 3, 300), addr, 4);
++    peer_expect_flash(&l, 1, HEADER(0x00, 3, 300), addr, 4);
++    g_assert_cmphex(reg_read(&l, FLASH_TX_CTRL) & PENDING, ==, PENDING);
++    peer_take(&l, 3, 1);
++    peer_sync(&l);
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, FLASH_TX_INT);
++    g_assert_cmphex(reg_read(&l, FLASH_TX_CTRL) & PENDING, ==, 0);
++
++    /* The next request waits for the end of the first */
++    flash_send(&l, dma, HEADER(0x02, 4, 1), addr, 4);
++    peer_sync(&l);
++    g_assert_cmphex(reg_read(&l, FLASH_TX_CTRL) & PENDING, ==, PENDING);
++
++    /* The data comes in parts */
++    peer_send_flash(&l, 1, 1, HEADER(0x0f, 3, 300), data, 300);
++    peer_expect_taken(&l, 3, 0, 1);
++    peer_expect_flash(&l, 2, HEADER(0x02, 4, 1), addr, 4);
++    flash_take(&l, dma, HEADER(0x0b, 3, 128), data, 128);
++    flash_take(&l, dma, HEADER(0x09, 3, 128), data + 128, 128);
++    flash_take(&l, dma, HEADER(0x0d, 3, 44), data + 256, 44);
++    g_assert_cmphex(reg_read(&l, FLASH_RX_CTRL), ==, 0);
++    peer_take(&l, 3, 2);
++    peer_send_flash(&l, 2, 2, HEADER(0x06, 4, 0), NULL, 0);
++    peer_expect_taken(&l, 3, 0, 2);
++    flash_take(&l, dma, HEADER(0x06, 4, 0), NULL, 0);
++
++    /* The largest write, with its address, and one that is larger */
++    memcpy(data, addr, 4);
++    flash_send(&l, dma, HEADER(0x01, 5, 128), data, 132);
++    peer_expect_flash(&l, 3, HEADER(0x01, 5, 128), data, 132);
++    peer_take(&l, 3, 3);
++    peer_send_flash(&l, 3, 3, HEADER(0x0c, 5, 0), NULL, 0);
++    peer_expect_taken(&l, 3, 0, 3);
++    flash_take(&l, dma, HEADER(0x0c, 5, 0), NULL, 0);
++    g_assert_cmphex(reg_read(&l, INT_STS) & FLASH_TX_ERR, ==, 0);
++    flash_send(&l, dma, HEADER(0x01, 5, 129), data, 133);
++    g_assert_cmphex(reg_read(&l, INT_STS) & FLASH_TX_ERR, ==, FLASH_TX_ERR);
++
++    /* Length 0 is 4096, the largest read and one part each of its data */
++    flash_send(&l, dma, HEADER(0x00, 0, 0), addr, 4);
++    peer_expect_flash(&l, 4, HEADER(0x00, 0, 0), addr, 4);
++    peer_take(&l, 3, 4);
++    peer_send_flash(&l, 4, 4, HEADER(0x0f, 0, 0), data, 4096);
++    peer_expect_taken(&l, 3, 0, 4);
++    flash_take(&l, dma, HEADER(0x0b, 0, 128), data, 128);
++    flash_take(&l, dma, HEADER(0x09, 0, 128), data + 128, 128);
++
++    /* The rest is gone when the host ends the channel */
++    g_assert_cmphex(reg_read(&l, FLASH_RX_CTRL) & PENDING, ==, PENDING);
++    peer_config(&l, 0x40, 0x7204);
++    reg_write(&l, FLASH_RX_CTRL, PENDING);
++    g_assert_cmphex(reg_read(&l, FLASH_RX_CTRL), ==, 0);
++    link_close(&l);
++}
++
++/* What the firmware must not ask the host */
++static void test_flash_host_refused(void)
++{
++    static const struct {
++        uint32_t header;
++        unsigned len;
++    } refused[] = {
++        { HEADER(0x00, 0, 65), 4 },
++        { HEADER(0x00, 0, 64), 5 },
++        { HEADER(0x01, 0, 65), 69 },
++        { HEADER(0x01, 0, 0), 4 },
++        { HEADER(0x02, 0, 0), 4 },
++        { HEADER(0x02, 0, 3), 4 },
++        { HEADER(0x02, 0, 6), 4 },
++        { HEADER(0x06, 0, 0), 0 },
++        { HEADER(0x21, 0, 3), 3 },
++    };
++    uint8_t data[80] = { };
++    Link l = { };
++    int i;
++
++    flash_up(&l, 0, 0x1100);
++    for (i = 0; i < ARRAY_SIZE(refused); i++) {
++        flash_send(&l, false, refused[i].header, data, refused[i].len);
++        g_assert_cmphex(reg_read(&l, INT_STS), ==, FLASH_TX_ERR);
++        g_assert_cmphex(reg_read(&l, FLASH_TX_CTRL) & PENDING, ==, 0);
++        reg_write(&l, INT_STS, ~0u);
++    }
++    /* Memory that is not there */
++    reg_write(&l, FLASH_TX_DMA, 0xfffffff0);
++    reg_write(&l, CTRL, reg_read(&l, CTRL) | FLASH_DMA);
++    reg_write(&l, FLASH_TX_CTRL, PENDING | HEADER(0x00, 0, 64));
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, FLASH_TX_ERR);
++    /* Nothing of it has gone to the host */
++    peer_sync(&l);
++    link_close(&l);
++}
++
++/* Neither the request nor its completion is lost or done twice */
++static void test_flash_host_reconnect(void)
++{
++    static const uint8_t addr[4] = { 0, 0, 0x10, 0 };
++    uint8_t data[64];
++    Link l = { };
++
++    flash_up(&l, 0, 0x1100);
++    fill(data, sizeof(data));
++    flash_send(&l, false, HEADER(0x00, 1, 64), addr, 4);
++    peer_expect_flash(&l, 1, HEADER(0x00, 1, 64), addr, 4);
++    peer_leave(&l);
++    peer_connect(&l);
++    peer_expect_flash(&l, 1, HEADER(0x00, 1, 64), addr, 4);
++    peer_take(&l, 3, 1);
++    peer_sync(&l);
++    reg_write(&l, INT_STS, ~0u);
++
++    /* The peer that has it does not get it again */
++    peer_leave(&l);
++    peer_connect(&l);
++    peer_sync(&l);
++
++    /* Another one does, though the firmware has long heard that it is sent */
++    l.id++;
++    peer_leave(&l);
++    peer_connect(&l);
++    peer_expect_flash(&l, 1, HEADER(0x00, 1, 64), addr, 4);
++    /* so what the first one knew of it counts no more */
++    peer_send_flash(&l, 1, 1, HEADER(0x0f, 1, 64), data, 64);
++    peer_expect_taken(&l, 3, 1, 1);
++    peer_take(&l, 3, 1);
++    peer_send_flash(&l, 2, 1, HEADER(0x0f, 1, 64), data, 64);
++    peer_leave(&l);
++    peer_connect(&l);
++    g_assert_cmpuint(l.qemu_flash_taken, ==, 2);
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, FLASH_RX_INT);
++    flash_take(&l, false, HEADER(0x0f, 1, 64), data, 64);
++
++    /* It is complete, and a second completion comes to nothing */
++    peer_send_flash(&l, 3, 1, HEADER(0x0f, 1, 64), data, 64);
++    peer_expect_taken(&l, 3, 1, 3);
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, 0);
++    link_close(&l);
++}
++
++/* A wrong number of one channel has no effect on the other */
++static void test_flash_lost_count(void)
++{
++    Link l = { };
++
++    oob_up(&l, false);
++    oob_send(&l, 0x11, 3);
++    peer_expect_oob(&l, 1, 0x11, 3);
++    l.taken = 1;
++    l.flash_taken = 1;
++    peer_socket(&l);
++    peer_hello(&l);
++    g_assert_false(peer_next(&l));
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, 0);
++    peer_connect(&l);
++    peer_expect_oob(&l, 1, 0x11, 3);
++    link_close(&l);
++}
++
++/* The completion of a request that a restart has forgotten is not the next's */
++static void test_flash_host_restart(void)
++{
++    static const uint8_t addr[4] = { 0, 0, 0x10, 0 };
++    uint8_t data[64] = { };
++    Link l = { };
++
++    flash_up(&l, 0, 0x1100);
++    flash_send(&l, false, HEADER(0x00, 1, 64), addr, 4);
++    peer_expect_flash(&l, 1, HEADER(0x00, 1, 64), addr, 4);
++    peer_take(&l, 3, 1);
++    peer_sync(&l);
++
++    qtest_system_reset(l.qts);
++    peer_expect(&l, 'S');
++    flash_ready(&l, 0);
++    peer_expect(&l, 'S');
++    flash_send(&l, false, HEADER(0x00, 1, 64), addr, 4);
++    peer_expect_flash(&l, 2, HEADER(0x00, 1, 64), addr, 4);
++    peer_take(&l, 3, 2);
++    peer_send_flash(&l, 1, 1, HEADER(0x0f, 1, 64), data, 64);
++    peer_expect_taken(&l, 3, 1, 1);
++    g_assert_cmphex(reg_read(&l, FLASH_RX_CTRL), ==, 0);
++    peer_send_flash(&l, 2, 2, HEADER(0x0e, 1, 0), NULL, 0);
++    peer_expect_taken(&l, 3, 0, 2);
++    flash_take(&l, false, HEADER(0x0e, 1, 0), NULL, 0);
++    link_close(&l);
++}
++
++/* A completion that is not one of the request ends the connection */
++static void test_flash_host_wrong(void)
++{
++    static const struct {
++        uint32_t header;
++        unsigned len;
++    } wrong[] = {
++        { HEADER(0x0f, 2, 64), 64 },
++        { HEADER(0x0f, 1, 63), 63 },
++        { HEADER(0x0b, 1, 64), 64 },
++        { HEADER(0x06, 1, 0), 0 },
++        { HEADER(0x00, 1, 64), 4 },
++    };
++    static const uint8_t addr[4] = { 0, 0, 0x10, 0 };
++    uint8_t data[64] = { };
++    Link l = { };
++    int i;
++
++    flash_up(&l, 0, 0x1100);
++    flash_send(&l, false, HEADER(0x00, 1, 64), addr, 4);
++    peer_expect_flash(&l, 1, HEADER(0x00, 1, 64), addr, 4);
++    peer_take(&l, 3, 1);
++    peer_sync(&l);
++    reg_write(&l, INT_STS, ~0u);
++    for (i = 0; i < ARRAY_SIZE(wrong); i++) {
++        peer_send_flash(&l, 1, 1, wrong[i].header, data, wrong[i].len);
++        g_assert_false(peer_next(&l));
++        peer_connect(&l);
++        g_assert_cmphex(reg_read(&l, INT_STS), ==, 0);
++    }
++    peer_send_flash(&l, 1, 1, HEADER(0x0f, 1, 64), data, 64);
++    peer_expect_taken(&l, 3, 0, 1);
++    link_close(&l);
++}
++
++/* The host's accesses to the controller's flash, served by the firmware */
++static void test_flash_target(const void *opaque)
++{
++    bool dma = GPOINTER_TO_INT(opaque);
++    static const uint8_t addr[4] = { 0x00, 0x20, 0x00, 0x10 };
++    uint8_t data[260];
++    Link l = { };
++
++    /* Payloads of 256 bytes, reads of 512 */
++    flash_up(&l, FLASH_SOFT | (dma ? FLASH_DMA : 0), 0x4b00);
++    fill(data, sizeof(data));
++    peer_send_flash(&l, 1, 0, HEADER(0x00, 7, 512), addr, 4);
++    peer_expect_taken(&l, 3, 0, 1);
++
++    /* The next one waits until the firmware has read the first */
++    memcpy(data, addr, 4);
++    peer_send_flash(&l, 2, 0, HEADER(0x01, 8, 256), data, 260);
++    peer_sync(&l);
++    flash_take(&l, dma, HEADER(0x00, 7, 512), addr, 4);
++    peer_expect_taken(&l, 3, 0, 2);
++    flash_take(&l, dma, HEADER(0x01, 8, 256), data, 260);
++    peer_send_flash(&l, 3, 0, HEADER(0x02, 9, 2), addr, 4);
++    peer_expect_taken(&l, 3, 0, 3);
++    flash_take(&l, dma, HEADER(0x02, 9, 2), addr, 4);
++
++    /* The firmware splits its data itself */
++    flash_send(&l, dma, HEADER(0x0b, 7, 256), data, 256);
++    peer_expect_flash(&l, 1, HEADER(0x0b, 7, 256), data, 256);
++    peer_take(&l, 3, 1);
++    peer_sync(&l);
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, FLASH_TX_INT);
++    flash_send(&l, dma, HEADER(0x0d, 7, 256), data, 256);
++    peer_expect_flash(&l, 2, HEADER(0x0d, 7, 256), data, 256);
++    peer_take(&l, 3, 2);
++    peer_sync(&l);
++    flash_send(&l, dma, HEADER(0x06, 8, 0), NULL, 0);
++    peer_expect_flash(&l, 3, HEADER(0x06, 8, 0), data, 0);
++    peer_take(&l, 3, 3);
++    peer_sync(&l);
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, FLASH_TX_INT);
++
++    /* It has no flash to ask for now, nor larger payloads */
++    flash_send(&l, dma, HEADER(0x00, 0, 64), addr, 4);
++    g_assert_cmphex(reg_read(&l, INT_STS) & FLASH_TX_ERR, ==, FLASH_TX_ERR);
++    reg_write(&l, INT_STS, ~0u);
++    flash_send(&l, dma, HEADER(0x0f, 0, 257), data, 257);
++    g_assert_cmphex(reg_read(&l, INT_STS) & FLASH_TX_ERR, ==, FLASH_TX_ERR);
++    link_close(&l);
++}
++
++/* The controller reads its flash by itself, from the window */
++static void test_flash_target_mixed(void)
++{
++    static const uint8_t addr[4] = { 0x01, 0x00, 0x10, 0x00 };
++    static const uint8_t end[4] = { 0x00, 0xff, 0xff, 0xc0 };
++    static const uint8_t over[4] = { 0x00, 0xff, 0xff, 0xc1 };
++    uint8_t data[150];
++    Link l = { };
++
++    flash_up(&l, FLASH_MIXED, 0x7900);
++    fill(data, sizeof(data));
++    qtest_memwrite(l.qts, WINDOW + 0x1000, data, sizeof(data));
++    /* The window's own bits of the address do not count */
++    peer_send_flash(&l, 1, 0, HEADER(0x00, 7, 150), addr, 4);
++    peer_expect_taken(&l, 3, 0, 1);
++    peer_expect_flash(&l, 1, HEADER(0x0b, 7, 64), data, 64);
++
++    /* A part that is not taken comes again, and the rest after it */
++    peer_leave(&l);
++    peer_connect(&l);
++    peer_expect_flash(&l, 1, HEADER(0x0b, 7, 64), data, 64);
++    peer_take(&l, 3, 1);
++    peer_expect_flash(&l, 2, HEADER(0x09, 7, 64), data + 64, 64);
++    /* A write is the firmware's to do, after what is being read */
++    peer_send_flash(&l, 2, 0, HEADER(0x02, 8, 0), addr, 4);
++    peer_take(&l, 3, 2);
++    peer_expect_flash(&l, 3, HEADER(0x0d, 7, 22), data + 128, 22);
++    peer_take(&l, 3, 3);
++    peer_expect_taken(&l, 3, 0, 2);
++    flash_take(&l, false, HEADER(0x02, 8, 0), addr, 4);
++    /* The firmware sees nothing of the reads */
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, 0);
++
++    memset(data, 0, sizeof(data));
++    peer_send_flash(&l, 3, 0, HEADER(0x00, 1, 64), end, 4);
++    peer_expect_taken(&l, 3, 0, 3);
++    peer_expect_flash(&l, 4, HEADER(0x0f, 1, 64), data, 64);
++    peer_take(&l, 3, 4);
++    /* Beyond the window's end there is nothing */
++    peer_send_flash(&l, 4, 0, HEADER(0x00, 1, 64), over, 4);
++    peer_expect_taken(&l, 3, 0, 4);
++    peer_expect_flash(&l, 5, HEADER(0x0e, 1, 0), data, 0);
++    peer_take(&l, 3, 5);
++
++    /* Another peer does not get what it has not asked for */
++    peer_send_flash(&l, 5, 0, HEADER(0x00, 1, 128), end, 4);
++    peer_expect_taken(&l, 3, 0, 5);
++    peer_expect_flash(&l, 6, HEADER(0x0b, 1, 64), data, 64);
++    l.id++;
++    peer_leave(&l);
++    peer_connect(&l);
++    peer_sync(&l);
++    peer_send_flash(&l, 1, 0, HEADER(0x00, 2, 1), end, 4);
++    peer_expect_taken(&l, 3, 0, 1);
++    peer_expect_flash(&l, 1, HEADER(0x0f, 2, 1), data, 1);
++    link_close(&l);
++}
++
++/* The mode in which hardware does it all fails, rather than never ends */
++static void test_flash_target_hardware(void)
++{
++    static const uint8_t addr[4];
++    Link l = { };
++
++    flash_up(&l, FLASH_HARD, 0x1900);
++    peer_send_flash(&l, 1, 0, HEADER(0x00, 1, 64), addr, 4);
++    peer_expect_taken(&l, 3, 0, 1);
++    peer_expect_flash(&l, 1, HEADER(0x0e, 1, 0), addr, 0);
++    peer_take(&l, 3, 1);
++    peer_send_flash(&l, 2, 0, HEADER(0x02, 2, 0), addr, 4);
++    peer_expect_taken(&l, 3, 0, 2);
++    peer_expect_flash(&l, 2, HEADER(0x0e, 2, 0), addr, 0);
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, 0);
++    link_close(&l);
++}
++
++static void test_flash_target_wrong(void)
++{
++    static const struct {
++        uint32_t header;
++        unsigned len;
++        uint32_t request;
++    } wrong[] = {
++        { HEADER(0x00, 0, 65), 4 },
++        { HEADER(0x00, 0, 64), 4, 1 },
++        { HEADER(0x01, 0, 65), 69 },
++        { HEADER(0x02, 0, 1), 4 },
++        { HEADER(0x06, 0, 0), 0 },
++    };
++    uint8_t data[69] = { };
++    Link l = { };
++    int i;
++
++    flash_up(&l, FLASH_SOFT, 0x1900);
++    for (i = 0; i < ARRAY_SIZE(wrong); i++) {
++        peer_send_flash(&l, 1, wrong[i].request, wrong[i].header, data,
++                        wrong[i].len);
++        g_assert_false(peer_next(&l));
++        peer_connect(&l);
++        g_assert_cmphex(reg_read(&l, INT_STS), ==, 0);
++    }
++    /* A channel that is off takes nothing, and does not mind */
++    peer_config(&l, 0x40, 0x1904);
++    peer_send_flash(&l, 1, 0, HEADER(0x00, 0, 65), data, 4);
++    peer_expect_taken(&l, 3, 1, 1);
++    link_close(&l);
++}
++
++/* A buffer that is nowhere: the firmware is told, and the rest is dropped */
++static void test_flash_abort(void)
++{
++    static const uint8_t addr[4];
++    uint8_t data[128] = { };
++    Link l = { };
++    int i;
++
++    flash_up(&l, FLASH_DMA, 0x2100);
++    for (i = 1; i < 3; i++) {
++        reg_write(&l, FLASH_RX_DMA, i == 1 ? 0xfffffff0 : FLASH_RX_BUF);
++        flash_send(&l, true, HEADER(0x00, 1, 128), addr, 4);
++        peer_expect_flash(&l, i, HEADER(0x00, 1, 128), addr, 4);
++        peer_take(&l, 3, i);
++        peer_send_flash(&l, i, i, HEADER(0x0f, 1, 128), data, 128);
++        peer_expect_taken(&l, 3, 0, i);
++        g_assert_cmphex(reg_read(&l, INT_STS), ==,
++                        FLASH_TX_INT | (i == 1 ? FLASH_RX_ABT : FLASH_RX_INT));
++        reg_write(&l, INT_STS, FLASH_TX_INT | FLASH_RX_ABT);
++    }
++    flash_take(&l, true, HEADER(0x0b, 1, 64), data, 64);
++
++    /* A firmware that stops receiving does not get the rest either */
++    g_assert_cmphex(reg_read(&l, FLASH_RX_CTRL) & PENDING, ==, PENDING);
++    flash_send(&l, true, HEADER(0x00, 1, 128), addr, 4);
++    peer_expect_flash(&l, 3, HEADER(0x00, 1, 128), addr, 4);
++    peer_take(&l, 3, 3);
++    reg_write(&l, FLASH_RX_CTRL, PENDING);
++    peer_send_flash(&l, 3, 3, HEADER(0x0f, 1, 128), data, 128);
++    peer_expect_taken(&l, 3, 0, 3);
++    reg_write(&l, CTRL, reg_read(&l, CTRL) & ~FLASH_RX_RUN);
++    g_assert_cmphex(reg_read(&l, FLASH_RX_CTRL), ==, 0);
++    reg_write(&l, CTRL, reg_read(&l, CTRL) | FLASH_RX_RUN);
++    reg_write(&l, FLASH_RX_CTRL, PENDING);
++    g_assert_cmphex(reg_read(&l, FLASH_RX_CTRL), ==, 0);
++    link_close(&l);
++}
++
++/* The host's requests end with a reset, also with one that it does not see */
++static void test_flash_target_reset(void)
++{
++    static const uint8_t addr[4];
++    uint8_t data[128] = { };
++    uint32_t resets;
++    Link l = { };
++    int i;
++
++    flash_up(&l, FLASH_SOFT, 0x2900);
++    resets = peer_state(&l, RESETS);
++    peer_send_flash(&l, 1, 0, HEADER(0x00, 1, 64), addr, 4);
++    peer_expect_taken(&l, 3, 0, 1);
++    peer_leave(&l);
++    block_reset(&l);
++    flash_ready(&l, FLASH_SOFT);
++    peer_connect(&l);
++    g_assert_cmpuint(l.qemu_flash_taken, ==, 1);
++    g_assert_cmphex(peer_state(&l, FLASH), ==, 0x32967);
++    g_assert_cmpuint(peer_state(&l, RESETS), ==, resets + 1);
++    g_assert_cmphex(reg_read(&l, FLASH_RX_CTRL), ==, 0);
++
++    /* A read is cut between its parts, by the reset of the channel alone too */
++    for (i = 0; i < 2; i++) {
++        uint32_t number = 1 + i * 2;
++
++        flash_ready(&l, FLASH_MIXED);
++        peer_expect(&l, 'S');
++        peer_expect(&l, 'S');
++        g_assert_cmphex(peer_state(&l, FLASH), ==, 0x32967);
++        resets = peer_state(&l, RESETS);
++        peer_send_flash(&l, number + 1, 0, HEADER(0x00, 1, 128), addr, 4);
++        peer_expect_taken(&l, 3, 0, number + 1);
++        peer_expect_flash(&l, number, HEADER(0x0b, 1, 64), data, 64);
++        if (i) {
++            reg_write(&l, CTRL, FLASH_RDY);
++        } else {
++            block_reset(&l);
++        }
++        peer_expect(&l, 'S');
++        g_assert_cmpuint(peer_state(&l, RESETS), ==, resets + 1);
++        flash_ready(&l, FLASH_MIXED);
++        peer_take(&l, 3, number);
++        peer_send_flash(&l, number + 2, 0, HEADER(0x00, 7, 64), addr, 4);
++        do {
++            g_assert_true(peer_next(&l));
++        } while (l.type == 'S');
++        g_assert_cmpint(l.type, ==, 'K');
++        peer_expect_flash(&l, number + 1, HEADER(0x0f, 7, 64), data, 64);
++        peer_take(&l, 3, number + 1);
++        peer_sync(&l);
++    }
++    link_close(&l);
++}
++
++/* A request ends when the host makes the channel lead to the other's flash */
++static void test_flash_turned(void)
++{
++    static const uint8_t addr[4];
++    Link l = { };
++
++    flash_up(&l, FLASH_SOFT, 0x7200);
++    flash_send(&l, false, HEADER(0x00, 1, 64), addr, 4);
++    peer_expect_flash(&l, 1, HEADER(0x00, 1, 64), addr, 4);
++    g_assert_cmphex(reg_read(&l, FLASH_TX_CTRL) & PENDING, ==, PENDING);
++    peer_config(&l, 0x40, 0x7a05);
++    g_assert_cmphex(peer_state(&l, FLASH), ==, 0x37a67);
++    g_assert_cmphex(reg_read(&l, FLASH_TX_CTRL) & PENDING, ==, 0);
++    link_close(&l);
++}
++
++/* A completion that waits does not become a request, nor the other way */
++static void test_flash_turned_waiting(void)
++{
++    static const uint8_t addr[4];
++    Link l = { };
++    int i;
++
++    flash_up(&l, FLASH_SOFT, 0x1100);
++    for (i = 1; i < 3; i++) {
++        flash_send(&l, false, HEADER(0x02, i, 1), addr, 4);
++        peer_expect_flash(&l, i, HEADER(0x02, i, 1), addr, 4);
++        peer_take(&l, 3, i);
++        peer_send_flash(&l, i, i, HEADER(0x06, i, 0), NULL, 0);
++        if (i == 1) {
++            peer_expect_taken(&l, 3, 0, 1);
++        }
++    }
++    peer_config(&l, 0x40, 0x1905);
++    peer_expect_taken(&l, 3, 1, 2);
++    /* The first one is still the firmware's */
++    reg_write(&l, INT_STS, ~0u);
++    g_assert_cmphex(reg_read(&l, FLASH_RX_CTRL), ==, PENDING | HEADER(6, 1, 0));
++    reg_write(&l, FLASH_RX_CTRL, PENDING);
++    g_assert_cmphex(reg_read(&l, FLASH_RX_CTRL), ==, 0);
++
++    for (i = 3; i < 5; i++) {
++        peer_send_flash(&l, i, 0, HEADER(0x02, i, 0), addr, 4);
++        if (i == 3) {
++            peer_expect_taken(&l, 3, 0, 3);
++        }
++    }
++    peer_config(&l, 0x40, 0x1105);
++    peer_expect_taken(&l, 3, 1, 4);
++    g_assert_cmphex(reg_read(&l, FLASH_RX_CTRL), ==, 0);
++    g_assert_cmphex(reg_read(&l, INT_STS) & FLASH_RX_INT, ==, 0);
++    link_close(&l);
++}
++
++/* Once another peer has reset the channel, it may use the last one's tags */
++static void test_flash_target_restart(const void *opaque)
++{
++    bool reset = GPOINTER_TO_INT(opaque);
++    static const uint8_t addr[4] = { 0x12, 0x34, 0x50, 0x00 };
++    Link l = { };
++
++    flash_up(&l, FLASH_SOFT, 0x1900);
++    reg_write(&l, INT_EN, FLASH_RX_INT);
++    peer_send_flash(&l, 1, 0, HEADER(0x02, 1, 0), addr, 4);
++    peer_expect_taken(&l, 3, 0, 1);
++    g_assert_true(irq(&l));
++    l.id++;
++    peer_leave(&l);
++    peer_connect(&l);
++    if (reset) {
++        peer_reset(&l, false);
++        peer_reset(&l, true);
++    } else {
++        peer_config(&l, 0x40, 0x1904);
++    }
++    g_assert_cmphex(reg_read(&l, FLASH_RX_CTRL), ==, 0);
++    g_assert_cmphex(reg_read(&l, FLASH_RX_DATA), ==, 0);
++    g_assert_false(irq(&l));
++
++    peer_config(&l, 0x40, 0x1905);
++    peer_send_flash(&l, 1, 0, HEADER(0x00, 1, 64), addr, 4);
++    peer_expect_taken(&l, 3, 0, 1);
++    flash_take(&l, false, HEADER(0x00, 1, 64), addr, 4);
++    link_close(&l);
++}
++
++static void driver_ctrl(Link *l, uint32_t clear, uint32_t set)
++{
++    reg_write(l, CTRL, (reg_read(l, CTRL) & ~clear) | set);
++}
++
++/* What the AST2600's driver in Aspeed's SDK does, in its order */
++static void driver_start(Link *l)
++{
++    int i;
++
++    driver_ctrl(l, PERIPHERAL_RUN | PERIPHERAL_RDY, 0);
++    driver_ctrl(l, 0, PERIPHERAL_RUN);
++    driver_ctrl(l, 0, PERIPHERAL_RDY);
++
++    reg_write(l, INT_EN_CLR, GPIO_INT | SYSEVT_INT | SYSEVT1_INT);
++    reg_write(l, INT_STS, GPIO_INT | SYSEVT_INT | SYSEVT1_INT);
++    reg_write(l, GPIO_DIR, 0);
++    reg_write(l, INT_EN, GPIO_INT);
++    driver_ctrl(l, 0, GPIO_SOFT | WIRES_RDY);
++    reg_write(l, INT_EN, reg_read(l, INT_EN) | RST_RELEASE);
++    reg_write(l, SYSEVT_EN, 0xffffffff);
++    reg_write(l, SYSEVT1_EN, 1);
++
++    driver_ctrl(l, OOB_RUN | OOB_DMA | OOB_RDY, 0);
++    driver_ctrl(l, 0, OOB_RUN);
++    for (i = 0; i < RING_LEN; i++) {
++        qtest_writel(l->qts, TX_RING + i * 16, TX_BUF(i));
++        qtest_writel(l->qts, RX_RING + i * 8, RX_BUF(i));
++        qtest_writel(l->qts, RX_RING + i * 8 + 4, 0);
++    }
++    reg_write(l, OOB_TX_DMA, TX_RING);
++    reg_write(l, OOB_TX_RPTR, KEY);
++    reg_write(l, OOB_TX_WPTR, 0);
++    reg_write(l, OOB_TX_NUM, RING_LEN);
++    reg_write(l, OOB_RX_DMA, RX_RING);
++    reg_write(l, OOB_RX_RPTR, KEY);
++    reg_write(l, OOB_RX_WPTR, 0);
++    reg_write(l, OOB_RX_NUM, RING_LEN);
++    driver_ctrl(l, 0, OOB_DMA);
++    reg_write(l, OOB_RX_WPTR, RUN);
++    reg_write(l, INT_EN, OOB_RX_INT);
++    driver_ctrl(l, 0, OOB_RDY);
++
++    driver_ctrl(l, FLASH_RUN | FLASH_DMA | FLASH_RDY, 0);
++    driver_ctrl(l, 0, FLASH_RUN);
++    driver_ctrl(l, FLASH_SOFT | FLASH_HARD, FLASH_HARD);
++    reg_write(l, FLASH_TX_DMA, FLASH_TX_BUF);
++    reg_write(l, FLASH_RX_DMA, FLASH_RX_BUF);
++    driver_ctrl(l, 0, FLASH_DMA);
++    reg_write(l, INT_EN, FLASH_RX_INT);
++    driver_ctrl(l, 0, FLASH_RDY);
++}
++
++/*
++ * The driver answers the release of Reset# with a reset of the controller and
++ * begins anew. The host, which does not see that, may be faster than it.
++ */
++static void test_driver_order(void)
++{
++    static const uint8_t released = 1;
++    static const uint8_t configs[][6] = {
++        { 0x10, 0, 0x01, 0x11 },
++        { 0x20, 0, 0x01, 0, 0x3f },
++        { 0x30, 0, 0x01, 0x01 },
++        { 0x40, 0, 0x05, 0x11 },
++    };
++    static const uint8_t wires[] = { 0x02, 0x77, 0x03, 0x77, 0x07, 0x11 };
++    static const uint8_t addr[4];
++    uint32_t resets;
++    Link l = { };
++    int i;
++
++    link_open(&l);
++    driver_start(&l);
++    reg_write(&l, INT_EN, RST_RELEASE);
++    peer_connect(&l);
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f00);
++    resets = peer_state(&l, RESETS);
++    g_assert_false(irq(&l));
++
++    peer_send(&l, 'R', &released, 1);
++    for (i = 0; i < ARRAY_SIZE(configs); i++) {
++        peer_send(&l, 'C', configs[i], sizeof(configs[i]));
++    }
++    peer_send(&l, 'V', wires, sizeof(wires));
++    while ((reg_read(&l, SYSEVT) & HOST_WARN) == 0) {
++        /* QEMU has not handled the last of them */
++    }
++    g_assert_true(irq(&l));
++    g_assert_cmphex(reg_read(&l, INT_STS) & RST_RELEASE, ==, RST_RELEASE);
++    block_reset(&l);
++    g_assert_false(irq(&l));
++    driver_start(&l);
++    reg_write(&l, INT_EN, RST_RELEASE);
++    g_assert_false(irq(&l));
++
++    /* The state of before the reset comes first */
++    do {
++        g_assert_true(peer_next(&l));
++    } while (l.type != 'S' || peer_state(&l, RESETS) == resets ||
++             !(peer_state(&l, FLASH) & 2));
++    g_assert_cmpuint(peer_state(&l, RESETS), ==, resets + 1);
++    g_assert_cmphex(peer_state(&l, PERIPHERAL), ==, 0x1133);
++    g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f3f03);
++    g_assert_cmphex(peer_state(&l, OOB), ==, 0x133);
++    g_assert_cmphex(peer_state(&l, FLASH), ==, 0x31167);
++    g_assert_cmphex(peer_group(&l, 0x04), ==, 0xdd);
++    g_assert_cmphex(peer_group(&l, 0x05), ==, 0xf9);
++    g_assert_cmphex(peer_group(&l, 0x06), ==, 0xff);
++
++    oob_queue(&l, 0x11, 3);
++    peer_expect_oob(&l, 1, 0x11, 3);
++    peer_send_oob(&l, 1, 0x22, 3);
++    peer_expect_taken(&l, 2, 0, 1);
++    g_assert_cmphex(qtest_readb(l.qts, RX_BUF(0)), ==, 0x22);
++    flash_send(&l, true, HEADER(0x02, 1, 1), addr, 4);
++    peer_expect_flash(&l, 1, HEADER(0x02, 1, 1), addr, 4);
++    peer_take(&l, 3, 1);
++    peer_send_flash(&l, 1, 1, HEADER(0x06, 1, 0), NULL, 0);
++    peer_expect_taken(&l, 3, 0, 1);
++    flash_take(&l, true, HEADER(0x06, 1, 0), NULL, 0);
++    link_close(&l);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -1599,5 +2474,35 @@ int main(int argc, char **argv)
+     qtest_add_func("/ast2600/espi/oob/other-resets", test_oob_other_resets);
+     qtest_add_func("/ast2600/espi/oob/slow-peer", test_oob_slow_peer);
+ 
++    qtest_add_data_func("/ast2600/espi/flash/host", GINT_TO_POINTER(0),
++                        test_flash_host);
++    qtest_add_data_func("/ast2600/espi/flash/host-dma", GINT_TO_POINTER(1),
++                        test_flash_host);
++    qtest_add_func("/ast2600/espi/flash/host-refused", test_flash_host_refused);
++    qtest_add_func("/ast2600/espi/flash/host-reconnect",
++                   test_flash_host_reconnect);
++    qtest_add_func("/ast2600/espi/flash/lost-count", test_flash_lost_count);
++    qtest_add_func("/ast2600/espi/flash/host-restart", test_flash_host_restart);
++    qtest_add_func("/ast2600/espi/flash/host-wrong", test_flash_host_wrong);
++    qtest_add_data_func("/ast2600/espi/flash/target", GINT_TO_POINTER(0),
++                        test_flash_target);
++    qtest_add_data_func("/ast2600/espi/flash/target-dma", GINT_TO_POINTER(1),
++                        test_flash_target);
++    qtest_add_func("/ast2600/espi/flash/target-mixed", test_flash_target_mixed);
++    qtest_add_func("/ast2600/espi/flash/target-hardware",
++                   test_flash_target_hardware);
++    qtest_add_func("/ast2600/espi/flash/target-wrong", test_flash_target_wrong);
++    qtest_add_func("/ast2600/espi/flash/abort", test_flash_abort);
++    qtest_add_func("/ast2600/espi/flash/turned", test_flash_turned);
++    qtest_add_func("/ast2600/espi/flash/stop-oob", test_flash_stop_oob);
++    qtest_add_func("/ast2600/espi/flash/turned-waiting",
++                   test_flash_turned_waiting);
++    qtest_add_func("/ast2600/espi/flash/target-reset", test_flash_target_reset);
++    qtest_add_data_func("/ast2600/espi/flash/target-restart",
++                        GINT_TO_POINTER(1), test_flash_target_restart);
++    qtest_add_data_func("/ast2600/espi/flash/target-off", GINT_TO_POINTER(0),
++                        test_flash_target_restart);
++    qtest_add_func("/ast2600/espi/driver-order", test_driver_order);
++
+     return g_test_run();
+ }

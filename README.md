@@ -57,6 +57,14 @@ message says what it changes and why. A number that is missing is that of a patc
 | `0056` | The CPR modes of migration (`cpr-reboot`, `cpr-transfer`, `cpr-exec`) stay blocked for `vfio-user-pci` devices, as in 11.2.0, though `0050` lets the normal mode through |
 | `0057` | `pcie-root-port` takes `x-speed` and `x-width`, the names before 11.2.0, as well as `speed` and `width` |
 | `0058` | A guest forwarding rule can lead to a unix socket, with a connection of its own for each connection of the guest: `guestfwd=tcp:ADDRESS:PORT-connect:PATH`. QEMU starts nothing for it, so it works under `-sandbox on,spawn=deny`, where `cmd:` does not |
+| `0059` | The snoop channels of the Aspeed LPC block: a BMC gets its host's POST codes from a program outside QEMU, which writes each byte to the property `snoop0` or `snoop1` of the block (`/machine/soc/lpc`) over QMP. The property reads 1 until the firmware has taken the byte; only then may the next one be written |
+| `0060` to `0063` | The eSPI controller of the AST2600, and `espi-extern`: a program outside QEMU plays the host's end of its link over a socket, with the virtual wires, the bus's reset and the configuration (`0060`), OOB messages (`0061`) and accesses to the flash of either side (`0062`). In the mode in which the hardware serves the host's accesses, the host reads the flash behind the first SPI controller (`0063`); that it is this flash is inferred, and writes and erases fail there. The protocol is in the patches' `docs/system/devices/espi-extern.rst` |
+| `0070` | A fix to VFIO devices, `vfio-user-pci` among them: QEMU no longer aborts, now and then, when a reset of the machine takes the last such device out |
+| `0071` | A fix to the `vfio-user-pci` client: QEMU no longer aborts when the server ends with a request unread, which a Unix socket reports as a reset and not as an end of file. The guest runs on, and its accesses to the device fail |
+| `0072` | A fix to the `vfio-user-pci` client: when the connection to the server ends, what waits for a reply fails at once, and so does each later access. In 11.2.0 the machine stands still for `x-msg-timeout`, 5 seconds, once or at every access. A server that ends in order sees QEMU's end of file at once. A server that sends what cannot be a message is taken for gone |
+| `0073` | A fix to the `vfio-user-pci` client: a reply that comes after `x-msg-timeout`, because the server's host was busy or slept, is thrown away, and the device works on; the access that waited for it has failed. A server that ends or hangs in the middle of a reply no longer crashes QEMU |
+| `0074` | A fix to the `vfio-user-pci` client: a change of the machine's memory, such as the firmware makes at a reboot, no longer ends QEMU ("DMA mapping failed, unable to continue") if the device's server is gone |
+| `0075` | QEMU no longer aborts as it ends if the server of a `vfio-user-pci` device with `enable-migration=on` is gone: the migration object, to which the device reports that it cannot be stopped, was freed before the devices were stopped |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 | `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
@@ -451,7 +459,7 @@ details go to `logs/smoke-<tag>.log`. It checks:
 - x86_64 OVMF on q35 with a virtio-net NIC, a virtio-rng device, and IPv4 and IPv6
   PXE turned off reaches HTTP boot (`>>Start HTTP Boot over IPv4` on serial);
 - QEMU's own qtests `aspeed_gpio-test` and `aspeed_lpc-test` (arm; the latter is added
-  by the KCS patch), `ipmi-kcs-test` (x86_64), `pcie-placeholder-test` (x86_64, added by the
+  by the KCS patch and extended by the snoop patch), `ipmi-kcs-test` (x86_64), `pcie-placeholder-test` (x86_64, added by the
   PCIe placeholder patch), `xio3130-test` (x86_64, added by the switch-port link patch),
   `pcie-sriov-test` (x86_64, added by the SR-IOV load patch), `vfio-user-test` (x86_64 on Linux,
   added by the vfio-user patches, with a small server of its own),
@@ -464,8 +472,9 @@ details go to `logs/smoke-<tag>.log`. It checks:
   complex interrupt patch), `aspeed-emmc-test` (arm, added by the eMMC patch),
   `aspeed-ftgmac100-test` (arm, added by the FTGMAC100 patches), `aspeed-i2c-extern-test` (arm,
   added by the I2C target patch), `aspeed-i2c-extern-controller-test` (arm, added by the I2C
-  controller patch), `aspeed-flash-drive-test` (arm, added by the flash drive unit patch) and
-  `aspeed-secondary-start-test` (arm, added by the AST2600 start, `SEV` and TLB flush patches);
+  controller patch), `aspeed-flash-drive-test` (arm, added by the flash drive unit patch),
+  `aspeed-secondary-start-test` (arm, added by the AST2600 start, `SEV` and TLB flush patches) and
+  `aspeed-espi-extern-test` (arm, added by the eSPI patches);
 - `guestfwd-connect-test` (x86_64, added by the patch for `connect:`);
 - libslirp's `restrictedudptest`, `hostfwdeoftest` and `guestfwdoutsidetest`, added by the libslirp
   patches `slirp/0001`, `slirp/0002` and `slirp/0004`; `slirp/0003` adds two cases to the second. They

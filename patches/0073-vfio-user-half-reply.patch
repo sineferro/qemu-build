@@ -1,0 +1,509 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Mon, 28 Dec 2026 13:40:17 -0500
+Subject: [PATCH] hw/vfio-user/proxy: throw away a late reply
+
+A server may only be slow: its host was busy, or slept for some seconds.
+Its reply then comes when the time to wait for it is up. QEMU takes a
+reply that nobody waits for as a sign that the server cannot be trusted,
+and ends the connection, so the guest loses the device for good.
+
+Keep a message in the place of each request that was sent and given up,
+with the ID and the reply size of that. When the reply comes, read it into a
+buffer of its own, close its FDs, and go on. A reply to a request that
+there never was, or larger than its request allows, still ends the
+connection. The messages stay in the order of the requests, so that
+with message IDs, which are 16 bits wide, an older request gets the older
+reply.
+
+A reply of which only a part has come is in neither the list of pending
+messages nor that of outgoing ones, only in part_recv. If the time is up
+then, whoever waits for the reply takes the message out of the pending
+list a second time, and QEMU crashes. If it did not, the rest of the reply
+would go to a buffer that was freed by then. Put another message in its
+place here too, which receives the rest.
+
+When the connection fails, at a read or at a write, end the message in
+part_recv like the others, and free it when the device goes.
+
+A reply may also end in the moment in which the time is up. It is in no
+list by then either, so leave it alone.
+
+New cases in the qtest have the server send a reply after the time is up:
+without a body, with one, with one in two parts, with its last part alone,
+with an FD, and when another request has its ID. The guest's next read
+must work. In others the reply is too large, or breaks off because the
+server ends or hangs, before the time is up or after. Another has a write
+fail while half a request is here. A message that is not freed is only a
+leak, which the qtest cannot see.
+---
+ hw/vfio-user/proxy.c         |  83 ++++++++++--
+ tests/qtest/vfio-user-test.c | 250 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 320 insertions(+), 13 deletions(-)
+
+diff --git a/hw/vfio-user/proxy.c b/hw/vfio-user/proxy.c
+index 1ab3bf8..9c0ef72 100644
+--- a/hw/vfio-user/proxy.c
++++ b/hw/vfio-user/proxy.c
+@@ -166,7 +166,8 @@ static void vfio_user_fail_list(VFIOUserProxy *proxy, VFIOUserMsgQ *list)
+ 
+ /*
+  * The connection is of no more use, so no reply comes: end all that waits
+- * for one, or to be sent. A message in neither list is the caller's to end.
++ * for one, or to be sent, and what is here in part. Any other message is the
++ * caller's to end.
+  */
+ static void vfio_user_fail(VFIOUserProxy *proxy)
+ {
+@@ -176,6 +177,59 @@ static void vfio_user_fail(VFIOUserProxy *proxy)
+     vfio_user_fail_list(proxy, &proxy->pending);
+     vfio_user_fail_list(proxy, &proxy->outgoing);
+     proxy->num_outgoing = 0;
++    if (proxy->part_recv != NULL) {
++        vfio_user_end(proxy, proxy->part_recv);
++        proxy->part_recv = NULL;
++    }
++}
++
++static void vfio_user_close_fds(const int *fds, size_t numfds)
++{
++    for (size_t i = 0; i < numfds; i++) {
++        close(fds[i]);
++    }
++}
++
++/*
++ * Nobody waits for the reply to this message any longer, but it may still come,
++ * or the rest of it. The caller takes the message and its buffer back, so
++ * another message takes its place, to receive the reply and throw it away.
++ */
++static void vfio_user_give_up(VFIOUserProxy *proxy, VFIOUserMsg *msg)
++{
++    VFIOUserMsg *late;
++
++    if (msg->complete) {
++        /* It ended just as the time was up, and is in no list any more. */
++        return;
++    }
++    if (!msg->pending) {
++        /* It was never sent. */
++        QTAILQ_REMOVE(&proxy->outgoing, msg, next);
++        return;
++    }
++
++    late = vfio_user_getmsg(proxy, NULL, NULL);
++    late->id = msg->id;
++    late->rsize = msg->rsize;
++    late->type = VFIO_MSG_NOWAIT;
++    late->pending = true;
++
++    if (proxy->part_recv == msg) {
++        late->hdr = g_malloc0(msg->hdr->size);
++        *late->hdr = *msg->hdr;
++        if (msg->fds != NULL) {
++            vfio_user_close_fds(msg->fds->fds, msg->fds->recv_fds);
++        }
++        proxy->part_recv = late;
++    } else {
++        /*
++         * In the same place, so that the older request gets the older reply
++         * if the message IDs have come round to this one by then.
++         */
++        QTAILQ_INSERT_BEFORE(msg, late, next);
++        QTAILQ_REMOVE(&proxy->pending, msg, next);
++    }
+ }
+ 
+ VFIOUserFDs *vfio_user_getfds(int numfds)
+@@ -335,7 +389,7 @@ static int vfio_user_recv_one(VFIOUserProxy *proxy, Error **errp)
+     size_t numfds = 0;
+     char *data = NULL;
+     VFIOUserHdr hdr;
+-    int i, ret;
++    int ret;
+ 
+     /*
+      * Complete any partial reads
+@@ -382,6 +436,13 @@ static int vfio_user_recv_one(VFIOUserProxy *proxy, Error **errp)
+             error_setg(errp, "reply larger than recv buffer");
+             goto err;
+         }
++
++        if (msg->hdr == NULL) {
++            /* The reply to a request that was given up */
++            msg->hdr = g_malloc0(hdr.size);
++            vfio_user_close_fds(fdp, numfds);
++            numfds = 0;
++        }
+     } else {
+         void *buf;
+ 
+@@ -463,9 +524,7 @@ fatal:
+ err:
+     vfio_user_fail(proxy);
+ 
+-    for (i = 0; i < numfds; i++) {
+-        close(fdp[i]);
+-    }
++    vfio_user_close_fds(fdp, numfds);
+     if (msg != NULL) {
+         vfio_user_end(proxy, msg);
+     }
+@@ -769,10 +828,7 @@ bool vfio_user_send_wait(VFIOUserProxy *proxy, VFIOUserHdr *hdr,
+         while (!msg->complete) {
+             if (!qemu_cond_timedwait(&msg->cv, &proxy->lock,
+                                      proxy->wait_time)) {
+-                VFIOUserMsgQ *list;
+-
+-                list = msg->pending ? &proxy->pending : &proxy->outgoing;
+-                QTAILQ_REMOVE(list, msg, next);
++                vfio_user_give_up(proxy, msg);
+                 error_setg_errno(errp, ETIMEDOUT,
+                                  "timed out waiting for reply");
+                 ok = false;
+@@ -847,10 +903,7 @@ void vfio_user_wait_reqs(VFIOUserProxy *proxy)
+         while (!msg->complete) {
+             if (!qemu_cond_timedwait(&msg->cv, &proxy->lock,
+                                      proxy->wait_time)) {
+-                VFIOUserMsgQ *list;
+-
+-                list = msg->pending ? &proxy->pending : &proxy->outgoing;
+-                QTAILQ_REMOVE(list, msg, next);
++                vfio_user_give_up(proxy, msg);
+                 error_printf("vfio_wait_reqs - timed out\n");
+                 break;
+             }
+@@ -1047,6 +1100,10 @@ void vfio_user_disconnect(VFIOUserProxy *proxy)
+     proxy->req_bh = NULL;
+ 
+     proxy->state = VFIO_PROXY_CLOSING;
++    if (proxy->part_recv != NULL) {
++        vfio_user_end(proxy, proxy->part_recv);
++        proxy->part_recv = NULL;
++    }
+     QTAILQ_FOREACH_SAFE(r1, &proxy->outgoing, next, r2) {
+         qemu_cond_destroy(&r1->cv);
+         QTAILQ_REMOVE(&proxy->outgoing, r1, next);
+diff --git a/tests/qtest/vfio-user-test.c b/tests/qtest/vfio-user-test.c
+index 9c659cd..302b65e 100644
+--- a/tests/qtest/vfio-user-test.c
++++ b/tests/qtest/vfio-user-test.c
+@@ -5,7 +5,9 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include <linux/sockios.h>
+ #include <linux/vfio.h>
++#include <poll.h>
+ #include <sys/ioctl.h>
+ #include <sys/un.h>
+ #include "qemu/bswap.h"
+@@ -51,8 +53,26 @@ typedef enum End {
+     END_LARGE,      /* a reply larger than its request allows */
+     END_FDS,        /* a reply with an FD that was not asked for */
+     END_REQUEST,    /* a request that is too large */
++    END_HALFWAY,    /* closed with half of its reply sent */
++    END_STUCK,      /* half of its reply sent, and no more */
++    END_DEAF,       /* half of a request sent, and reads no more */
+ } End;
+ 
++/* What comes after QEMU has given up the request that it belongs to. */
++typedef enum Late {
++    LATE_NOT,
++    LATE_EMPTY,     /* a reply without a body */
++    LATE_WHOLE,
++    LATE_PARTS,     /* a reply whose body comes in two parts */
++    LATE_REST,      /* only the last part, as the first came in time */
++    LATE_FD,        /* a reply with an FD */
++    LATE_ID,        /* a reply whose ID another request has by now */
++    /* After these the server is of no more use: */
++    LATE_LARGE,     /* a reply larger than its request allows */
++    LATE_BROKEN,    /* half of a reply, and the end */
++    LATE_STUCK,     /* half of a reply, and no more until QEMU closes */
++} Late;
++
+ /* A device that answers the client, in a thread, until the client leaves. */
+ typedef struct Server {
+     char *path;
+@@ -62,7 +82,11 @@ typedef struct Server {
+     int resets;
+     End end;
+     bool held;              /* QEMU has more to send than it can */
++    bool deaf;
+     bool left;
++    Late late;
++    bool given_up;
++    bool late_sent;
+     uint8_t config[PCIE_CONFIG_SPACE_SIZE];
+ 
+     uint64_t mig_flags;     /* 0: the server has no migration */
+@@ -280,6 +304,135 @@ static void send_wrong(int fd, VFIOUserHdr *hdr, End end)
+                     sizeof(*hdr));
+ }
+ 
++static void wait_until_read(int fd)
++{
++    int unread = 1;
++
++    while (unread) {
++        g_usleep(1000);
++        g_assert_cmpint(ioctl(fd, SIOCOUTQ, &unread), ==, 0);
++    }
++}
++
++static void send_half(int fd, VFIOUserHdr *hdr, End end)
++{
++    ssize_t half = hdr->size - 1;
++
++    g_assert_cmpint(send(fd, hdr, half, MSG_NOSIGNAL), ==, half);
++    if (end == END_STUCK) {
++        read_all(fd, hdr, 1);
++        return;
++    }
++    wait_until_read(fd);
++}
++
++/* A write to a server that reads no more fails, though it is still there. */
++static void go_deaf(Server *s, int fd, VFIOUserHdr *hdr)
++{
++    struct pollfd end = { .fd = fd };
++
++    hdr->flags = VFIO_USER_REQUEST;
++    hdr->size = sizeof(*hdr) + 1;
++    g_assert_cmpint(send(fd, hdr, sizeof(*hdr), MSG_NOSIGNAL), ==,
++                    sizeof(*hdr));
++    wait_until_read(fd);
++    shutdown(fd, SHUT_RD);
++    qatomic_set(&s->deaf, true);
++    /* POLLHUP */
++    g_assert_cmpint(poll(&end, 1, -1), ==, 1);
++}
++
++static void send_part(int fd, const void *buf, size_t len)
++{
++    g_assert_cmpint(send(fd, buf, len, MSG_NOSIGNAL), ==, len);
++}
++
++/* Sends the reply when its ID comes round again, before the reply to that. */
++static void send_at_same_id(Server *s, int fd, VFIOUserHdr *hdr)
++{
++    g_autofree VFIOUserRegionRW *late = g_memdup2(hdr, hdr->size);
++    bool same;
++
++    memset(late->data, 0, late->count);
++    do {
++        g_assert_true(read_all(fd, hdr, sizeof(*hdr)));
++        g_assert_true(read_all(fd, hdr + 1, hdr->size - sizeof(*hdr)));
++        same = hdr->id == late->hdr.id;
++        if (same) {
++            send_part(fd, late, late->hdr.size);
++            qatomic_set(&s->late_sent, true);
++        }
++        hdr->flags = 0;
++        hdr->size = answer(s, hdr);
++        hdr->flags |= VFIO_USER_REPLY;
++        send_part(fd, hdr, hdr->size);
++    } while (!same);
++}
++
++/* Returns whether the server goes on. */
++static bool send_late(Server *s, int fd, VFIOUserHdr *hdr, Late late)
++{
++    size_t half = hdr->size - 1;
++    struct pollfd end = {};
++    int fds[2];
++
++    if (late == LATE_REST) {
++        send_part(fd, hdr, half);
++    }
++    while (!qatomic_read(&s->given_up)) {
++        g_usleep(1000);
++    }
++
++    switch (late) {
++    case LATE_EMPTY:
++        hdr->size = refuse(hdr);
++        hdr->flags |= VFIO_USER_REPLY;
++        /* fall through */
++    case LATE_WHOLE:
++        send_part(fd, hdr, hdr->size);
++        break;
++    case LATE_PARTS:
++        send_part(fd, hdr, half);
++        wait_until_read(fd);
++        /* fall through */
++    case LATE_REST:
++        send_part(fd, (char *)hdr + half, 1);
++        break;
++    case LATE_FD:
++        g_assert_cmpint(pipe(fds), ==, 0);
++        send_with_fd(fd, hdr, hdr->size, fds[1]);
++        close(fds[1]);
++        /* POLLHUP, once QEMU has closed it too */
++        end.fd = fds[0];
++        g_assert_cmpint(poll(&end, 1, -1), ==, 1);
++        close(fds[0]);
++        break;
++    case LATE_ID:
++        send_at_same_id(s, fd, hdr);
++        break;
++    case LATE_LARGE:
++        hdr->size = 32 * KiB;
++        send_part(fd, hdr, sizeof(*hdr));
++        read_all(fd, hdr, 1);
++        break;
++    case LATE_BROKEN:
++    case LATE_STUCK:
++        send_part(fd, hdr, half);
++        wait_until_read(fd);
++        break;
++    default:
++        g_assert_not_reached();
++    }
++    qatomic_set(&s->late_sent, true);
++    if (late == LATE_STUCK) {
++        /* QEMU may ask for more, but gets no answer. */
++        while (read_all(fd, hdr, 1)) {
++            ;
++        }
++    }
++    return late < LATE_LARGE;
++}
++
+ static void *serve(void *opaque)
+ {
+     Server *s = opaque;
+@@ -290,6 +443,7 @@ static void *serve(void *opaque)
+     while (read_all(fd, hdr, sizeof(*hdr))) {
+         bool quiet = hdr->flags & VFIO_USER_NO_REPLY;
+         End end = qatomic_read(&s->end);
++        Late late = qatomic_xchg(&s->late, LATE_NOT);
+ 
+         if (end == END_FULL) {
+             int unread;
+@@ -327,9 +481,23 @@ static void *serve(void *opaque)
+         hdr->flags = 0;
+         hdr->size = answer(s, hdr);
+         hdr->flags |= VFIO_USER_REPLY;
++        if (end == END_HALFWAY || end == END_STUCK) {
++            send_half(fd, hdr, end);
++            break;
++        }
++        if (late != LATE_NOT) {
++            if (!send_late(s, fd, hdr, late)) {
++                break;
++            }
++            continue;
++        }
+         if (!quiet && send(fd, hdr, hdr->size, MSG_NOSIGNAL) != hdr->size) {
+             break;
+         }
++        if (end == END_DEAF) {
++            go_deaf(s, fd, hdr);
++            break;
++        }
+     }
+     close(fd);
+     qatomic_set(&s->left, true);
+@@ -858,6 +1026,12 @@ static int64_t end_at_read(End end, int timeout, bool queued)
+         }
+         qatomic_set(&s.held, true);
+     }
++    if (end == END_DEAF) {
++        g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_VENDOR_ID)), ==, PF_ID);
++        while (!qatomic_read(&s.deaf)) {
++            g_usleep(1000);
++        }
++    }
+     for (int i = 0; i < 3; i++) {
+         g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_VENDOR_ID)), ==, ABSENT);
+     }
+@@ -896,6 +1070,67 @@ static void test_wrong_message(void)
+     }
+ }
+ 
++/* A reply that breaks off, because the server ends or because it hangs. */
++static void test_half_reply(void)
++{
++    const int timeout = 20000;
++
++    g_assert_cmpint(end_at_read(END_HALFWAY, timeout, false), <, timeout);
++    end_at_read(END_STUCK, 1000, false);
++}
++
++/* The server answers a read when QEMU no longer waits for that. */
++static QTestState *start_late(Server *s, const char *dir, Late late)
++{
++    QTestState *qts = start_ending(s, dir, 1000, false);
++
++    qatomic_set(&s->late, late);
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_VENDOR_ID)), ==, ABSENT);
++    qatomic_set(&s->given_up, true);
++    return qts;
++}
++
++/* The late reply is thrown away, and the device works on. */
++static void test_late_reply(const void *opaque)
++{
++    g_autofree char *dir = g_dir_make_tmp("vfio-user-XXXXXX", NULL);
++    Server s;
++    QTestState *qts = start_late(&s, dir, GPOINTER_TO_INT(opaque));
++
++    do {
++        g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_VENDOR_ID)), ==, PF_ID);
++    } while (!qatomic_read(&s.late_sent));
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_VENDOR_ID)), ==, PF_ID);
++    stop_ending(qts, &s, dir);
++}
++
++/* The connection ends at a late reply, or in the middle of one. */
++static void test_late_end(void)
++{
++    for (Late late = LATE_LARGE; late <= LATE_STUCK; late++) {
++        g_autofree char *dir = g_dir_make_tmp("vfio-user-XXXXXX", NULL);
++        Server s;
++        QTestState *qts = start_late(&s, dir, late);
++
++        while (!qatomic_read(&s.late_sent)) {
++            g_usleep(1000);
++        }
++        if (late != LATE_STUCK) {
++            g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_VENDOR_ID)), ==,
++                            ABSENT);
++        }
++        stop_ending(qts, &s, dir);
++    }
++}
++
++/* A write fails while a part of a request is here. */
++static void test_half_request(void)
++{
++    const int timeout = 20000;
++
++    g_assert_cmpint(end_at_read(END_DEAF, timeout, false), <, timeout);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -913,5 +1148,20 @@ int main(int argc, char **argv)
+     qtest_add_func("/vfio-user/reset-by-server", test_reset_by_server);
+     qtest_add_func("/vfio-user/end-of-server", test_end_of_server);
+     qtest_add_func("/vfio-user/wrong-message", test_wrong_message);
++    qtest_add_func("/vfio-user/half-reply", test_half_reply);
++    qtest_add_func("/vfio-user/half-request", test_half_request);
++    qtest_add_data_func("/vfio-user/late-reply/empty",
++                        GINT_TO_POINTER(LATE_EMPTY), test_late_reply);
++    qtest_add_data_func("/vfio-user/late-reply/whole",
++                        GINT_TO_POINTER(LATE_WHOLE), test_late_reply);
++    qtest_add_data_func("/vfio-user/late-reply/parts",
++                        GINT_TO_POINTER(LATE_PARTS), test_late_reply);
++    qtest_add_data_func("/vfio-user/late-reply/rest",
++                        GINT_TO_POINTER(LATE_REST), test_late_reply);
++    qtest_add_data_func("/vfio-user/late-reply/fd",
++                        GINT_TO_POINTER(LATE_FD), test_late_reply);
++    qtest_add_data_func("/vfio-user/late-reply/same-id",
++                        GINT_TO_POINTER(LATE_ID), test_late_reply);
++    qtest_add_func("/vfio-user/late-end", test_late_end);
+     return g_test_run();
+ }

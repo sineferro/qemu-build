@@ -1,0 +1,599 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Mon, 28 Dec 2026 13:49:15 -0500
+Subject: [PATCH] hw/misc/aspeed_espi: read the flash behind SPI1 for the host
+ in hardware
+
+In one of the modes of the flash channel the hardware serves the host's
+accesses without the firmware.  The driver in ASPEED's SDK for the AST2600
+starts in it.  Every request failed there, so with that driver the host
+could not read the flash of its BMC at all.
+
+Serve the reads from the flash behind the first SPI controller, through its
+window at 0x30000000.  No public document says which flash the hardware
+takes: that it is this one is inferred from public sources.  Writes and
+erases still fail.
+
+A read through the window puts its command on the wires of the SPI bus.  If
+the firmware is in a transaction of its own there, in user mode, the chip
+would take that for a part of it, and both would get wrong data.  Let the
+SPI controller say when one of its chip selects is in user mode, and let the
+host's read wait meanwhile.  The same goes for the mixed mode, if the
+firmware has set its window to this controller's.
+
+The qtest writes the flash as the firmware does and reads it as the host,
+before, during and after the firmware's transactions, on both chip selects.
+It also covers a controller without a chip, and what fails.
+---
+ docs/system/devices/espi-extern.rst   |  23 ++-
+ hw/arm/aspeed_ast2600.c               |   3 +
+ hw/misc/aspeed_espi.c                 |  85 +++++++++--
+ hw/ssi/aspeed_smc.c                   |  14 ++
+ include/hw/misc/aspeed_espi.h         |   4 +
+ include/hw/ssi/aspeed_smc.h           |   2 +
+ tests/qtest/aspeed-espi-extern-test.c | 212 ++++++++++++++++++++++++--
+ 7 files changed, 315 insertions(+), 28 deletions(-)
+
+diff --git a/docs/system/devices/espi-extern.rst b/docs/system/devices/espi-extern.rst
+index 80dd69d..c653da1 100644
+--- a/docs/system/devices/espi-extern.rst
++++ b/docs/system/devices/espi-extern.rst
+@@ -281,10 +281,25 @@ completes:
+   ``S`` is not among them if the result is 0. After a reconnect a request whose
+   ``K`` did not arrive may be on either side of the reset, so it counts as gone.
+ * A completion with a tag that the program does not wait for is to be ignored.
+-* The firmware selects who serves the requests. It may be the firmware. Or the
+-  controller itself serves reads, from a window of the BMC's memory that the
+-  firmware has set, and the firmware the rest. Or the controller serves all;
+-  that mode is not modelled, and each request in it fails with 0Eh.
++* The firmware selects who serves the requests:
++
++  * the firmware itself;
++  * the controller serves reads, from a window of the BMC's memory that the
++    firmware has set, and the firmware the rest;
++  * the hardware serves all. This is what the driver in ASPEED's SDK for the
++    AST2600 starts with. QEMU serves the reads from the flash behind the first
++    SPI controller, whose window is at 30000000h in the BMC's memory. **That it
++    is this flash is inferred** from public sources, none of which says it.
++    Writes and erases are not modelled in this mode, and fail with 0Eh.
++
++* A read that the hardware serves gets what the BMC reads there: also what the
++  firmware has written a moment ago, and where the SPI controller has no chip,
++  the zeros that the BMC reads. Only an address beyond the 256 MiB of the window
++  fails, with 0Eh.
++* Such a read waits while the firmware has a chip select of the first SPI
++  controller in user mode, in which it sends commands to a flash, as long as
++  that takes. So does one from a window that the firmware has set to that
++  controller's. One from the window of another SPI controller does not.
+ 
+ ``K``: taken
+ ~~~~~~~~~~~~
+diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
+index 25d1e0a..a9fe3a0 100644
+--- a/hw/arm/aspeed_ast2600.c
++++ b/hw/arm/aspeed_ast2600.c
+@@ -890,6 +890,9 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+     qdev_connect_gpio_out_named(DEVICE(&s->scu), "espi-reset", 0,
+                                 qdev_get_gpio_in_named(DEVICE(&a->espi),
+                                                        "reset", 0));
++    qdev_connect_gpio_out_named(DEVICE(&s->spi[0]), "user-mode", 0,
++                                qdev_get_gpio_in_named(DEVICE(&a->espi),
++                                                       "spi1-user-mode", 0));
+ 
+     /* I3C */
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->i3c), errp)) {
+diff --git a/hw/misc/aspeed_espi.c b/hw/misc/aspeed_espi.c
+index 23a61c8..61e1b9a 100644
+--- a/hw/misc/aspeed_espi.c
++++ b/hw/misc/aspeed_espi.c
+@@ -12,6 +12,7 @@
+ #include "qapi/error.h"
+ #include "qemu/bitops.h"
+ #include "qemu/log.h"
++#include "qemu/main-loop.h"
+ #include "qemu/module.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
+@@ -34,6 +35,7 @@
+ #define   CTRL_FLASH_MODE(v)    extract32(v, 10, 2)
+ #define     FLASH_MODE_MIXED    0
+ #define     FLASH_MODE_SOFTWARE 1
++#define     FLASH_MODE_HARDWARE 2
+ #define   CTRL_GPIO_SOFTWARE    BIT(9)
+ #define   CTRL_FLASH_RDY        BIT(7)
+ #define   CTRL_OOB_RDY          BIT(4)
+@@ -705,16 +707,42 @@ static void aspeed_espi_tx_done(AspeedESPIState *s, ESPIChannel c, uint32_t irq)
+     aspeed_espi_raise(s, irq);
+ }
+ 
+-/* Reads from the window, whose base has the bits of the address that are its */
+-static bool aspeed_espi_read_window(AspeedESPIState *s, uint32_t addr,
+-                                    uint8_t *data, unsigned len)
++/*
++ * No public document says which flash the hardware serves by itself. That it is
++ * the one behind the first SPI controller is inferred from public sources.
++ */
++#define SPI1_WINDOW             0x30000000
++#define SPI1_WINDOW_SIZE        0x10000000
++
++typedef struct Window {
++    uint32_t base;
++    /* The offset of its last byte */
++    uint32_t last;
++    /* The bits of the host's address that count */
++    uint32_t mask;
++} Window;
++
++/* The memory that the host reads as the controller's flash */
++static Window aspeed_espi_window(AspeedESPIState *s)
+ {
+     uint32_t window = s->regs[FLASH_WINDOW];
+     uint32_t mask = ~(extract32(window, 8, 8) << 24);
+ 
+-    if ((addr & mask) + (uint64_t)len <= (uint64_t)mask + 1 &&
+-        address_space_read(&s->memory_as,
+-                           (window & FLASH_WINDOW_BASE) | (addr & mask),
++    if (CTRL_FLASH_MODE(s->regs[CTRL]) == FLASH_MODE_HARDWARE) {
++        return (Window) { SPI1_WINDOW, SPI1_WINDOW_SIZE - 1, UINT32_MAX };
++    }
++    /* The other bits come from the base */
++    return (Window) { window & FLASH_WINDOW_BASE, mask, mask };
++}
++
++static bool aspeed_espi_read_window(AspeedESPIState *s, uint32_t addr,
++                                    uint8_t *data, unsigned len)
++{
++    Window w = aspeed_espi_window(s);
++    uint32_t offset = addr & w.mask;
++
++    if (offset + (uint64_t)len <= (uint64_t)w.last + 1 &&
++        address_space_read(&s->memory_as, w.base | offset,
+                            MEMTXATTRS_UNSPECIFIED, data, len) == MEMTX_OK) {
+         return true;
+     }
+@@ -722,6 +750,17 @@ static bool aspeed_espi_read_window(AspeedESPIState *s, uint32_t addr,
+     return false;
+ }
+ 
++/*
++ * A read through the SPI controller's window would become a part of what the
++ * firmware sends to the chip in user mode
++ */
++static bool aspeed_espi_window_busy(AspeedESPIState *s)
++{
++    return s->spi1_user &&
++           QEMU_ALIGN_DOWN(aspeed_espi_window(s).base, SPI1_WINDOW_SIZE) ==
++           SPI1_WINDOW;
++}
++
+ /* The next part of what the controller itself completes */
+ static unsigned aspeed_espi_get_reply(AspeedESPIState *s, uint8_t *packet)
+ {
+@@ -770,6 +809,9 @@ static unsigned aspeed_espi_get_packet(ESPITarget *t, ESPIChannel c,
+     }
+     if (c == ESPI_CHANNEL_FLASH) {
+         if (s->flash.replying) {
++            if (!s->flash.fails && aspeed_espi_window_busy(s)) {
++                return 0;
++            }
+             s->channel[c].taking = true;
+             return aspeed_espi_get_reply(s, packet);
+         }
+@@ -953,12 +995,14 @@ static bool aspeed_espi_put_flash(AspeedESPIState *s, const uint8_t *packet)
+     }
+     if (aspeed_espi_flash_is_target(s) && mode != FLASH_MODE_SOFTWARE &&
+         (packet[0] == ESPI_CYC_FLASH_READ || mode != FLASH_MODE_MIXED)) {
+-        if (mode != FLASH_MODE_MIXED) {
+-            qemu_log_mask(LOG_UNIMP, "%s: no flash is served by hardware\n",
++        f->replying = true;
++        f->fails = mode != FLASH_MODE_MIXED &&
++                   (mode != FLASH_MODE_HARDWARE ||
++                    packet[0] != ESPI_CYC_FLASH_READ);
++        if (f->fails) {
++            qemu_log_mask(LOG_UNIMP, "%s: the hardware only reads the flash\n",
+                           __func__);
+         }
+-        f->replying = true;
+-        f->fails = mode != FLASH_MODE_MIXED;
+         f->reply_tag = tag;
+         f->reply_addr = ldl_be_p(data);
+         f->reply_len = espi_flash_len(packet);
+@@ -1232,6 +1276,22 @@ static void aspeed_espi_reset_line(void *opaque, int n, int level)
+     }
+ }
+ 
++static void aspeed_espi_spi1_free(void *opaque)
++{
++    aspeed_espi_notify(opaque);
++}
++
++static void aspeed_espi_spi1_user_mode(void *opaque, int n, int level)
++{
++    AspeedESPIState *s = opaque;
++
++    if (s->spi1_user && !level) {
++        /* Later: the SPI controller is still in the access that did it */
++        qemu_bh_schedule(s->spi1_free);
++    }
++    s->spi1_user = level;
++}
++
+ static void aspeed_espi_reset_hold(Object *obj, ResetType type)
+ {
+     aspeed_espi_reset_block(ASPEED_ESPI_AST2600(obj));
+@@ -1260,6 +1320,10 @@ static void aspeed_espi_realize(DeviceState *dev, Error **errp)
+     sysbus_init_mmio(sbd, &s->iomem);
+     sysbus_init_irq(sbd, &s->irq);
+     qdev_init_gpio_in_named(dev, aspeed_espi_reset_line, "reset", 1);
++    qdev_init_gpio_in_named(dev, aspeed_espi_spi1_user_mode, "spi1-user-mode",
++                            1);
++    s->spi1_free = qemu_bh_new_guarded(aspeed_espi_spi1_free, s,
++                                       &dev->mem_reentrancy_guard);
+ 
+     /* No reset of the machine does this: the host's end is not in it */
+     s->link_reset = true;
+@@ -1351,6 +1415,7 @@ static const VMStateDescription vmstate_aspeed_espi = {
+         VMSTATE_UINT32_ARRAY(sysevt, AspeedESPIState, 2),
+         VMSTATE_UINT32(resets, AspeedESPIState),
+         VMSTATE_UINT32(flash_resets, AspeedESPIState),
++        VMSTATE_BOOL(spi1_user, AspeedESPIState),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+diff --git a/hw/ssi/aspeed_smc.c b/hw/ssi/aspeed_smc.c
+index f82947e..9e6310a 100644
+--- a/hw/ssi/aspeed_smc.c
++++ b/hw/ssi/aspeed_smc.c
+@@ -592,6 +592,17 @@ static const MemoryRegionOps aspeed_smc_flash_ops = {
+     },
+ };
+ 
++static void aspeed_smc_update_user_mode(AspeedSMCState *s)
++{
++    bool user = false;
++    int i;
++
++    for (i = 0; i < s->flashes[0].asc->cs_num_max; i++) {
++        user |= aspeed_smc_flash_mode(&s->flashes[i]) == CTRL_USERMODE;
++    }
++    qemu_set_irq(s->user_mode, user);
++}
++
+ static void aspeed_smc_flash_update_ctrl(AspeedSMCFlash *fl, uint32_t value)
+ {
+     AspeedSMCState *s = fl->controller;
+@@ -623,6 +634,7 @@ static void aspeed_smc_flash_update_ctrl(AspeedSMCFlash *fl, uint32_t value)
+     if (unselect != s->unselect) {
+         aspeed_smc_flash_do_select(fl, unselect);
+     }
++    aspeed_smc_update_user_mode(s);
+ }
+ 
+ static void aspeed_smc_reset_hold(Object *obj, ResetType type)
+@@ -666,6 +678,7 @@ static void aspeed_smc_reset_hold(Object *obj, ResetType type)
+         aspeed_smc_flash_set_segment_region(s, i,
+                     asc->segment_to_reg(s, &asc->segments[i]));
+     }
++    aspeed_smc_update_user_mode(s);
+ }
+ 
+ static MemTxResult aspeed_smc_read(void *opaque, hwaddr addr, uint64_t *data,
+@@ -1162,6 +1175,7 @@ static void aspeed_smc_realize(DeviceState *dev, Error **errp)
+     /* Setup cs_lines for peripherals */
+     s->cs_lines = g_new0(qemu_irq, asc->cs_num_max);
+     qdev_init_gpio_out_named(DEVICE(s), s->cs_lines, "cs", asc->cs_num_max);
++    qdev_init_gpio_out_named(DEVICE(s), &s->user_mode, "user-mode", 1);
+ 
+     /* The memory region for the controller registers */
+     memory_region_init_io(&s->mmio, OBJECT(s), &aspeed_smc_ops, s,
+diff --git a/include/hw/misc/aspeed_espi.h b/include/hw/misc/aspeed_espi.h
+index 6e35705..649d63b 100644
+--- a/include/hw/misc/aspeed_espi.h
++++ b/include/hw/misc/aspeed_espi.h
+@@ -80,6 +80,10 @@ struct AspeedESPIState {
+     /* Each bit is driven by one of the two */
+     uint32_t sysevt[2];
+ 
++    /* The firmware has the first SPI controller's chips to itself */
++    bool spi1_user;
++    QEMUBH *spi1_free;
++
+     /* How often the block was reset, and the flash channel alone */
+     uint32_t resets;
+     uint32_t flash_resets;
+diff --git a/include/hw/ssi/aspeed_smc.h b/include/hw/ssi/aspeed_smc.h
+index 5f391fc..dc165f1 100644
+--- a/include/hw/ssi/aspeed_smc.h
++++ b/include/hw/ssi/aspeed_smc.h
+@@ -60,6 +60,8 @@ struct AspeedSMCState {
+     qemu_irq irq;
+ 
+     qemu_irq *cs_lines;
++    /* High while the firmware may be in a transaction of its own */
++    qemu_irq user_mode;
+     bool inject_failure;
+ 
+     SSIBus *spi;
+diff --git a/tests/qtest/aspeed-espi-extern-test.c b/tests/qtest/aspeed-espi-extern-test.c
+index d8bb97f..f3b942f 100644
+--- a/tests/qtest/aspeed-espi-extern-test.c
++++ b/tests/qtest/aspeed-espi-extern-test.c
+@@ -109,6 +109,17 @@
+ 
+ #define PAYLOAD_MAX     4107
+ 
++/* The first SPI controller, and the flash in the BMC's memory */
++#define SPI1            0x1e630000
++#define   SPI_WRITABLE  (3u << 16)
++#define   SPI_CTRL(cs)  (0x10 + (cs) * 4)
++#define   SPI_UNSELECT  (1u << 2)
++#define   SPI_USER      3
++#define SPI1_FLASH      0x30000000
++#define   SPI_PP        0x02
++#define   SPI_READ      0x03
++#define   SPI_WREN      0x06
++
+ #define DRAM            0x80000000
+ #define TX_RING         (DRAM + 0x100000)
+ #define RX_RING         (DRAM + 0x101000)
+@@ -155,7 +166,7 @@ static bool irq(Link *l)
+     return qtest_get_irq(l->qts, 0);
+ }
+ 
+-static void link_open(Link *l)
++static void link_open_with(Link *l, const char *options)
+ {
+     g_autoptr(GError) err = NULL;
+ 
+@@ -164,14 +175,19 @@ static void link_open(Link *l)
+     l->dir = g_dir_make_tmp("espi-extern-XXXXXX", &err);
+     g_assert_no_error(err);
+     l->path = g_build_filename(l->dir, "s", NULL);
+-    l->qts = qtest_initf("-machine ast2600-evb "
++    l->qts = qtest_initf("-machine ast2600-evb %s "
+                          "-chardev socket,id=c,path=%s,server=on,wait=off "
+                          "-device espi-extern,id=host,chardev=c,"
+-                         "target=/machine/soc/espi", l->path);
++                         "target=/machine/soc/espi", options, l->path);
+     qtest_irq_intercept_out_named(l->qts, "/machine/soc/espi",
+                                   "sysbus-irq");
+ }
+ 
++static void link_open(Link *l)
++{
++    link_open_with(l, "");
++}
++
+ static void link_close(Link *l)
+ {
+     if (l->fd >= 0) {
+@@ -1648,9 +1664,8 @@ static void flash_ready(Link *l, uint32_t ctrl)
+ }
+ 
+ /* @conf selects sizes and whose flash it is; the controller's has bit 11 */
+-static void flash_up(Link *l, uint32_t ctrl, uint32_t conf)
++static void flash_start(Link *l, uint32_t ctrl, uint32_t conf)
+ {
+-    link_open(l);
+     flash_ready(l, ctrl);
+     peer_connect(l);
+     peer_reset(l, true);
+@@ -1659,6 +1674,12 @@ static void flash_up(Link *l, uint32_t ctrl, uint32_t conf)
+     reg_write(l, INT_STS, ~0u);
+ }
+ 
++static void flash_up(Link *l, uint32_t ctrl, uint32_t conf)
++{
++    link_open(l);
++    flash_start(l, ctrl, conf);
++}
++
+ /* The firmware sends a packet of the flash channel */
+ static void flash_send(Link *l, bool dma, uint32_t header, const uint8_t *data,
+                        unsigned len)
+@@ -2082,24 +2103,179 @@ static void test_flash_target_mixed(void)
+     link_close(&l);
+ }
+ 
+-/* The mode in which hardware does it all fails, rather than never ends */
+-static void test_flash_target_hardware(void)
++static void spi_start(Link *l, int cs)
+ {
+-    static const uint8_t addr[4];
++    qtest_writel(l->qts, SPI1 + SPI_CTRL(cs), SPI_USER);
++}
++
++static void spi_stop(Link *l, int cs)
++{
++    qtest_writel(l->qts, SPI1 + SPI_CTRL(cs), SPI_USER | SPI_UNSELECT);
++    qtest_writel(l->qts, SPI1 + SPI_CTRL(cs), SPI_UNSELECT);
++}
++
++/* A command to the first chip, with an address if it takes one */
++static void spi_command(Link *l, uint8_t command, int address)
++{
++    int i;
++
++    qtest_writeb(l->qts, SPI1_FLASH, command);
++    for (i = 16; address >= 0 && i >= 0; i -= 8) {
++        qtest_writeb(l->qts, SPI1_FLASH, address >> i);
++    }
++}
++
++/* The firmware writes to its flash; the bits have to be set */
++static void spi_program(Link *l, uint32_t address, const uint8_t *data,
++                        unsigned len)
++{
++    int i;
++
++    qtest_writel(l->qts, SPI1, SPI_WRITABLE);
++    spi_start(l, 0);
++    spi_command(l, SPI_WREN, -1);
++    spi_stop(l, 0);
++    spi_start(l, 0);
++    spi_command(l, SPI_PP, address);
++    for (i = 0; i < len; i++) {
++        qtest_writeb(l->qts, SPI1_FLASH, data[i]);
++    }
++    spi_stop(l, 0);
++}
++
++/*
++ * The hardware reads the flash behind the SPI controller, without disturbing
++ * the firmware, which may have set the window of the mixed mode to it as well
++ */
++static void test_flash_target_hardware(const void *opaque)
++{
++    bool mixed = GPOINTER_TO_INT(opaque);
++    static const uint8_t addr[4] = { 0x00, 0x00, 0x10, 0x00 };
++    static const uint8_t next[4] = { 0x00, 0x00, 0x11, 0x00 };
++    static const uint8_t last[4] = { 0x0f, 0xff, 0xff, 0xc1 };
++    uint8_t data[128];
++    Link l = { };
++    int i;
++
++    flash_up(&l, mixed ? FLASH_MIXED : FLASH_HARD, 0x2900);
++    if (mixed) {
++        reg_write(&l, FLASH_WINDOW, SPI1_FLASH | 0xf000);
++    }
++    fill(data, sizeof(data));
++    spi_program(&l, 0x1000, data, sizeof(data));
++    peer_send_flash(&l, 1, 0, HEADER(0x00, 1, 128), addr, 4);
++    peer_expect_taken(&l, 3, 0, 1);
++    peer_expect_flash(&l, 1, HEADER(0x0b, 1, 64), data, 64);
++
++    /* The firmware begins to read, and the host's read waits for its end */
++    spi_start(&l, 0);
++    spi_command(&l, SPI_READ, 0x1000);
++    g_assert_cmphex(qtest_readb(l.qts, SPI1_FLASH), ==, data[0]);
++    peer_take(&l, 3, 1);
++    peer_sync(&l);
++    for (i = 1; i < 128; i++) {
++        g_assert_cmphex(qtest_readb(l.qts, SPI1_FLASH), ==, data[i]);
++    }
++    peer_sync(&l);
++    spi_stop(&l, 0);
++    peer_expect_flash(&l, 2, HEADER(0x0d, 1, 64), data + 64, 64);
++    peer_take(&l, 3, 2);
++
++    /* The other chip has the same wires, and a user mode of its own */
++    spi_start(&l, 0);
++    spi_start(&l, 1);
++    peer_send_flash(&l, 2, 0, HEADER(0x00, 2, 64), next, 4);
++    peer_expect_taken(&l, 3, 0, 2);
++    spi_stop(&l, 0);
++    peer_sync(&l);
++    spi_stop(&l, 1);
++    memset(data, 0xff, sizeof(data));
++    peer_expect_flash(&l, 3, HEADER(0x0f, 2, 64), data, 64);
++    peer_take(&l, 3, 3);
++
++    /* What the firmware has written since */
++    fill(data, 64);
++    spi_program(&l, 0x1100, data, 64);
++    peer_send_flash(&l, 3, 0, HEADER(0x00, 3, 64), next, 4);
++    peer_expect_taken(&l, 3, 0, 3);
++    peer_expect_flash(&l, 4, HEADER(0x0f, 3, 64), data, 64);
++    peer_take(&l, 3, 4);
++
++    peer_send_flash(&l, 4, 0, HEADER(0x00, 4, 64), last, 4);
++    peer_expect_taken(&l, 3, 0, 4);
++    peer_expect_flash(&l, 5, HEADER(0x0e, 4, 0), data, 0);
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, 0);
++    link_close(&l);
++}
++
++/* Beyond the reads it fails, rather than never ends */
++static void test_flash_target_hardware_refused(void)
++{
++    static const uint8_t outside[4] = { 0x10 };
++    uint8_t data[5] = { };
+     Link l = { };
+ 
+     flash_up(&l, FLASH_HARD, 0x1900);
+-    peer_send_flash(&l, 1, 0, HEADER(0x00, 1, 64), addr, 4);
++    /* That does not wait for the flash */
++    spi_start(&l, 0);
++    peer_send_flash(&l, 1, 0, HEADER(0x01, 1, 1), data, 5);
+     peer_expect_taken(&l, 3, 0, 1);
+-    peer_expect_flash(&l, 1, HEADER(0x0e, 1, 0), addr, 0);
++    peer_expect_flash(&l, 1, HEADER(0x0e, 1, 0), data, 0);
+     peer_take(&l, 3, 1);
+-    peer_send_flash(&l, 2, 0, HEADER(0x02, 2, 0), addr, 4);
++    peer_send_flash(&l, 2, 0, HEADER(0x02, 2, 0), data, 4);
+     peer_expect_taken(&l, 3, 0, 2);
+-    peer_expect_flash(&l, 2, HEADER(0x0e, 2, 0), addr, 0);
++    peer_expect_flash(&l, 2, HEADER(0x0e, 2, 0), data, 0);
++    peer_take(&l, 3, 2);
++    spi_stop(&l, 0);
++
++    peer_send_flash(&l, 3, 0, HEADER(0x00, 3, 64), outside, 4);
++    peer_expect_taken(&l, 3, 0, 3);
++    peer_expect_flash(&l, 3, HEADER(0x0e, 3, 0), data, 0);
+     g_assert_cmphex(reg_read(&l, INT_STS), ==, 0);
+     link_close(&l);
+ }
+ 
++/* A reset ends the firmware's transaction, and the next reads do not wait */
++static void test_flash_target_hardware_reset(void)
++{
++    static const uint8_t addr[4];
++    uint8_t data[64];
++    Link l = { };
++
++    flash_up(&l, FLASH_HARD, 0x1900);
++    spi_start(&l, 0);
++    qtest_system_reset(l.qts);
++    peer_expect(&l, 'S');
++    flash_ready(&l, FLASH_HARD);
++    peer_expect(&l, 'S');
++    memset(data, 0xff, sizeof(data));
++    peer_send_flash(&l, 1, 0, HEADER(0x00, 1, 64), addr, 4);
++    peer_expect_taken(&l, 3, 0, 1);
++    peer_expect_flash(&l, 1, HEADER(0x0f, 1, 64), data, 64);
++    peer_take(&l, 3, 1);
++    link_close(&l);
++}
++
++/* The controller does not know that there is no chip, nor does the BMC */
++static void test_flash_target_hardware_empty(void)
++{
++    static const uint8_t addr[4];
++    uint8_t data[64], bmc[64];
++    Link l = { };
++
++    link_open_with(&l, "-nodefaults");
++    flash_start(&l, FLASH_HARD, 0x1900);
++    qtest_memread(l.qts, SPI1_FLASH, bmc, sizeof(bmc));
++    memset(data, 0, sizeof(data));
++    g_assert_cmpmem(bmc, sizeof(bmc), data, sizeof(data));
++    peer_send_flash(&l, 1, 0, HEADER(0x00, 1, 64), addr, 4);
++    peer_expect_taken(&l, 3, 0, 1);
++    peer_expect_flash(&l, 1, HEADER(0x0f, 1, 64), data, 64);
++    peer_take(&l, 3, 1);
++    peer_sync(&l);
++    link_close(&l);
++}
++
+ static void test_flash_target_wrong(void)
+ {
+     static const struct {
+@@ -2489,8 +2665,16 @@ int main(int argc, char **argv)
+     qtest_add_data_func("/ast2600/espi/flash/target-dma", GINT_TO_POINTER(1),
+                         test_flash_target);
+     qtest_add_func("/ast2600/espi/flash/target-mixed", test_flash_target_mixed);
+-    qtest_add_func("/ast2600/espi/flash/target-hardware",
+-                   test_flash_target_hardware);
++    qtest_add_data_func("/ast2600/espi/flash/target-hardware",
++                        GINT_TO_POINTER(0), test_flash_target_hardware);
++    qtest_add_data_func("/ast2600/espi/flash/target-mixed-spi",
++                        GINT_TO_POINTER(1), test_flash_target_hardware);
++    qtest_add_func("/ast2600/espi/flash/target-hardware-refused",
++                   test_flash_target_hardware_refused);
++    qtest_add_func("/ast2600/espi/flash/target-hardware-reset",
++                   test_flash_target_hardware_reset);
++    qtest_add_func("/ast2600/espi/flash/target-hardware-empty",
++                   test_flash_target_hardware_empty);
+     qtest_add_func("/ast2600/espi/flash/target-wrong", test_flash_target_wrong);
+     qtest_add_func("/ast2600/espi/flash/abort", test_flash_abort);
+     qtest_add_func("/ast2600/espi/flash/turned", test_flash_turned);

@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Mon, 28 Dec 2026 13:59:02 -0500
+Subject: [PATCH] vfio/container: leave the reset handler registered
+
+The VFIO code registers a reset handler with the first device and takes
+it back as the last one is freed. If a reset takes that device out, as
+it does for an unplug that the guest did not answer, the two can meet.
+The device is freed by the RCU thread as soon as that gets the BQL, and
+a reset lets go of the BQL whenever it runs work on a CPU. The handler
+then vanishes from the list that the reset is walking, and QEMU aborts
+by the assertion in resettable_container_child_foreach().
+
+It is seldom, as the RCU thread waits for some 50 ms first, but a loaded
+host or a device that is slow to reset makes it likelier.
+
+Leave the handler registered. Without a device it does nothing.
+
+No test of its own: the time at which the RCU thread gets the BQL cannot
+be set from outside. With a pause without the BQL after each step of a
+reset, the unplug case of vfio-user-test always fails without this
+change and passes with it.
+---
+ hw/vfio/container.c | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/hw/vfio/container.c b/hw/vfio/container.c
+index d09a663..ea8dc34 100644
+--- a/hw/vfio/container.c
++++ b/hw/vfio/container.c
+@@ -30,6 +30,7 @@ static QLIST_HEAD(, VFIOAddressSpace) vfio_address_spaces =
+ 
+ VFIOAddressSpace *vfio_address_space_get(AddressSpace *as)
+ {
++    static bool reset_registered;
+     VFIOAddressSpace *space;
+ 
+     QLIST_FOREACH(space, &vfio_address_spaces, list) {
+@@ -43,8 +44,13 @@ VFIOAddressSpace *vfio_address_space_get(AddressSpace *as)
+     space->as = as;
+     QLIST_INIT(&space->containers);
+ 
+-    if (QLIST_EMPTY(&vfio_address_spaces)) {
++    /*
++     * It stays registered: the last device may be freed in the middle of a
++     * reset that took it out, when no handler can be unregistered.
++     */
++    if (!reset_registered) {
+         qemu_register_reset(vfio_device_reset_handler, NULL);
++        reset_registered = true;
+     }
+ 
+     QLIST_INSERT_HEAD(&vfio_address_spaces, space, list);
+@@ -60,10 +66,6 @@ void vfio_address_space_put(VFIOAddressSpace *space)
+ 
+     QLIST_REMOVE(space, list);
+     g_free(space);
+-
+-    if (QLIST_EMPTY(&vfio_address_spaces)) {
+-        qemu_unregister_reset(vfio_device_reset_handler, NULL);
+-    }
+ }
+ 
+ void vfio_address_space_insert(VFIOAddressSpace *space,

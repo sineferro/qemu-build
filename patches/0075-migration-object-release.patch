@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Mon, 28 Dec 2026 13:40:17 -0500
+Subject: [PATCH] migration: keep the migration object until the devices have
+ stopped
+
+qemu_cleanup() calls migration_shutdown(), which drops the migration
+object, and only then vm_shutdown(), which stops the devices. A VFIO
+device that supports migration changes its state at a stop. If that
+fails, as it does for a vfio-user device whose server is gone,
+vfio_vmstate_change() reports it by migration_file_set_error(), which
+takes a lock in the object that was freed. QEMU aborts at its end, by
+the assertion in qemu_mutex_lock_impl() that the mutex is initialized.
+
+Cancel the migration first, as before, but drop the object after
+vm_shutdown().
+
+A new case in the qtest of vfio-user ends QEMU after the server of a
+device that can migrate has gone. QEMU aborts without this change.
+---
+ include/migration/misc.h     |  1 +
+ migration/migration.c        |  7 ++++++-
+ system/runstate.c            |  1 +
+ tests/qtest/vfio-user-test.c | 17 +++++++++++++++++
+ 4 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/include/migration/misc.h b/include/migration/misc.h
+index 86cc7ee..f7f54db 100644
+--- a/include/migration/misc.h
++++ b/include/migration/misc.h
+@@ -55,6 +55,7 @@ void qemu_loadvm_start_load_thread(MigrationLoadThread function,
+ /* migration/migration.c */
+ void migration_object_init(void);
+ void migration_shutdown(void);
++void migration_object_release(void);
+ 
+ bool migration_is_running(void);
+ bool migration_thread_is_self(void);
+diff --git a/migration/migration.c b/migration/migration.c
+index 5686209..073fc88 100644
+--- a/migration/migration.c
++++ b/migration/migration.c
+@@ -403,7 +403,6 @@ void migration_shutdown(void)
+      * stop the migration using this structure
+      */
+     migration_cancel();
+-    object_unref(OBJECT(current_migration));
+ 
+     /*
+      * Cancel outgoing migration of dirty bitmaps. It should
+@@ -419,6 +418,12 @@ void migration_shutdown(void)
+     dirty_bitmap_mig_cancel_incoming();
+ }
+ 
++/* The devices report errors to the object until they have stopped. */
++void migration_object_release(void)
++{
++    object_unref(OBJECT(current_migration));
++}
++
+ /* For outgoing */
+ MigrationState *migrate_get_current(void)
+ {
+diff --git a/system/runstate.c b/system/runstate.c
+index 56bfc5b..c9fd5db 100644
+--- a/system/runstate.c
++++ b/system/runstate.c
+@@ -1156,6 +1156,7 @@ void qemu_cleanup(int status)
+ 
+     /* No more vcpu or device emulation activity beyond this point */
+     vm_shutdown();
++    migration_object_release();
+     replay_finish();
+ 
+     /*
+diff --git a/tests/qtest/vfio-user-test.c b/tests/qtest/vfio-user-test.c
+index bb0afae..2acc77e 100644
+--- a/tests/qtest/vfio-user-test.c
++++ b/tests/qtest/vfio-user-test.c
+@@ -1160,6 +1160,22 @@ static void test_memory_change(void)
+     }
+ }
+ 
++/* The device cannot be stopped, which QEMU does as it ends. */
++static void test_quit_after_server(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("vfio-user-XXXXXX", NULL);
++    Server s;
++    QTestState *qts = start_migratable(&s, dir, 0, "");
++
++    enable_port(qts);
++    qatomic_set(&s.end, END_READ);
++    g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_VENDOR_ID)), ==, ABSENT);
++
++    qtest_quit(qts);
++    server_join(&s);
++    rmdir(dir);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -1193,5 +1209,6 @@ int main(int argc, char **argv)
+                         GINT_TO_POINTER(LATE_ID), test_late_reply);
+     qtest_add_func("/vfio-user/late-end", test_late_end);
+     qtest_add_func("/vfio-user/memory-change", test_memory_change);
++    qtest_add_func("/vfio-user/quit-after-server", test_quit_after_server);
+     return g_test_run();
+ }

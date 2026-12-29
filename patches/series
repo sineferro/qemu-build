@@ -52,3 +52,14 @@
 0056-vfio-user-block-cpr.patch
 0057-pcie-root-port-old-names.patch
 0058-guestfwd-connect.patch
+0059-aspeed-lpc-snoop.patch
+0060-aspeed-espi.patch
+0061-aspeed-espi-oob.patch
+0062-aspeed-espi-flash.patch
+0063-aspeed-espi-flash-spi1.patch
+0070-vfio-reset-handler.patch
+0071-vfio-user-error-set-twice.patch
+0072-vfio-user-end-requests.patch
+0073-vfio-user-half-reply.patch
+0074-vfio-user-memory-change.patch
+0075-migration-object-release.patch

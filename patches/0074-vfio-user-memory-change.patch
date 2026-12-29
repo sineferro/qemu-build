@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Mon, 28 Dec 2026 13:40:17 -0500
+Subject: [PATCH] hw/vfio-user/container: let the guest's memory change without
+ a server
+
+When the memory of a machine changes, the VFIO code maps the new RAM for
+each device, and if that fails it ends QEMU with a hardware error ("DMA
+mapping failed, unable to continue"). A vfio-user device whose server is
+gone fails each mapping. So the machine goes on without the server only
+until its memory changes next, as when the firmware switches the shadow
+RAM of the BIOS area at the guest's next reboot.
+
+Without its server the device does no DMA, so it needs no mapping. Take
+a mapping as done once the connection has failed, also if that happens
+while the mapping is on its way.
+
+A new case in the qtest changes the shadow RAM as the server ends, and
+again after, and resets the machine. QEMU ends itself without this
+change.
+---
+ hw/vfio-user/container.c     |  8 ++++++++
+ hw/vfio-user/proxy.c         |  8 ++++++++
+ hw/vfio-user/proxy.h         |  1 +
+ tests/qtest/vfio-user-test.c | 30 ++++++++++++++++++++++++++++++
+ 4 files changed, 47 insertions(+)
+
+diff --git a/hw/vfio-user/container.c b/hw/vfio-user/container.c
+index dc23b06..adf5d7b 100644
+--- a/hw/vfio-user/container.c
++++ b/hw/vfio-user/container.c
+@@ -151,6 +151,14 @@ static int vfio_user_dma_map(const VFIOContainer *bcontainer, hwaddr iova,
+         g_free(msgp);
+     }
+ 
++    /*
++     * Without its server the device does no DMA, so it needs no mapping, and
++     * an error would end the machine.
++     */
++    if (ret && vfio_user_has_failed(container->proxy)) {
++        return 0;
++    }
++
+     return ret;
+ }
+ 
+diff --git a/hw/vfio-user/proxy.c b/hw/vfio-user/proxy.c
+index 9c0ef72..306533a 100644
+--- a/hw/vfio-user/proxy.c
++++ b/hw/vfio-user/proxy.c
+@@ -883,6 +883,14 @@ bool vfio_user_send_async(VFIOUserProxy *proxy, VFIOUserHdr *hdr,
+     return true;
+ }
+ 
++/* Whether the connection to the server has ended. It does not come back. */
++bool vfio_user_has_failed(VFIOUserProxy *proxy)
++{
++    QEMU_LOCK_GUARD(&proxy->lock);
++
++    return proxy->state != VFIO_PROXY_CONNECTED;
++}
++
+ void vfio_user_wait_reqs(VFIOUserProxy *proxy)
+ {
+     VFIOUserMsg *msg;
+diff --git a/hw/vfio-user/proxy.h b/hw/vfio-user/proxy.h
+index 4b9834a..a2d44a7 100644
+--- a/hw/vfio-user/proxy.h
++++ b/hw/vfio-user/proxy.h
+@@ -118,6 +118,7 @@ void vfio_user_disable_posted_writes(VFIOUserProxy *proxy);
+ 
+ void vfio_user_request_msg(VFIOUserHdr *hdr, uint16_t cmd,
+                            uint32_t size, uint32_t flags);
++bool vfio_user_has_failed(VFIOUserProxy *proxy);
+ void vfio_user_wait_reqs(VFIOUserProxy *proxy);
+ bool vfio_user_send_wait(VFIOUserProxy *proxy, VFIOUserHdr *hdr,
+                          VFIOUserFDs *fds, int rsize, Error **errp);
+diff --git a/tests/qtest/vfio-user-test.c b/tests/qtest/vfio-user-test.c
+index 302b65e..bb0afae 100644
+--- a/tests/qtest/vfio-user-test.c
++++ b/tests/qtest/vfio-user-test.c
+@@ -1131,6 +1131,35 @@ static void test_half_request(void)
+     g_assert_cmpint(end_at_read(END_DEAF, timeout, false), <, timeout);
+ }
+ 
++/* Lets the CPU see RAM at 0xc0000 to 0xeffff, or no longer. */
++static void set_pam(QTestState *qts, bool ram)
++{
++    for (int i = 1; i < 7; i++) {
++        qtest_outl(qts, 0xcf8, 0x80000000 | ((MCH_HOST_BRIDGE_PAM0 + i) & ~3));
++        qtest_outb(qts, 0xcfc + ((MCH_HOST_BRIDGE_PAM0 + i) & 3),
++                   ram ? 0x33 : 0);
++    }
++}
++
++/* The machine's memory changes as the server ends, and after. */
++static void test_memory_change(void)
++{
++    static const End ends[] = { END_UNREAD, END_READ };
++
++    for (int i = 0; i < ARRAY_SIZE(ends); i++) {
++        g_autofree char *dir = g_dir_make_tmp("vfio-user-XXXXXX", NULL);
++        Server s;
++        QTestState *qts = start_ending(&s, dir, 20000, false);
++
++        qatomic_set(&s.end, ends[i]);
++        set_pam(qts, true);
++        set_pam(qts, false);
++        set_pam(qts, true);
++        qtest_system_reset(qts);
++        stop_ending(qts, &s, dir);
++    }
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -1163,5 +1192,6 @@ int main(int argc, char **argv)
+     qtest_add_data_func("/vfio-user/late-reply/same-id",
+                         GINT_TO_POINTER(LATE_ID), test_late_reply);
+     qtest_add_func("/vfio-user/late-end", test_late_end);
++    qtest_add_func("/vfio-user/memory-change", test_memory_change);
+     return g_test_run();
+ }
