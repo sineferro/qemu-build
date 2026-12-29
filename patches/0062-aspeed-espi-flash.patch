@@ -21,17 +21,18 @@ program names the request that it completes, as a firmware that has
 restarted may have used the tag again.
 
 The qtest covers both ways, with and without DMA, the parts and the limits,
-the modes, and reconnects and a restart at each stage of a request.
+the modes, reconnects and a restart at each stage of a request, and a wrong
+count of this channel, which leaves the messages of the other as they were.
 ---
  docs/system/arm/aspeed.rst            |   4 +-
- docs/system/devices/espi-extern.rst   | 148 ++++-
+ docs/system/devices/espi-extern.rst   | 151 ++++-
  hw/arm/aspeed_ast2600.c               |   2 +
  hw/misc/aspeed_espi.c                 | 425 +++++++++++-
  hw/misc/espi-extern.c                 | 155 ++++-
  include/hw/misc/aspeed_espi.h         |  31 +-
  include/hw/misc/espi.h                |  75 ++-
- tests/qtest/aspeed-espi-extern-test.c | 915 +++++++++++++++++++++++++-
- 8 files changed, 1662 insertions(+), 93 deletions(-)
+ tests/qtest/aspeed-espi-extern-test.c | 933 +++++++++++++++++++++++++-
+ 8 files changed, 1683 insertions(+), 93 deletions(-)
 
 diff --git a/docs/system/arm/aspeed.rst b/docs/system/arm/aspeed.rst
 index fd031a0..cc78bf6 100644
@@ -49,7 +50,7 @@ index fd031a0..cc78bf6 100644
  
  Missing devices
 diff --git a/docs/system/devices/espi-extern.rst b/docs/system/devices/espi-extern.rst
-index 5177785..4ce40a2 100644
+index b80644c..80dd69d 100644
 --- a/docs/system/devices/espi-extern.rst
 +++ b/docs/system/devices/espi-extern.rst
 @@ -46,12 +46,14 @@ Bytes   Meaning
@@ -210,15 +211,16 @@ index 5177785..4ce40a2 100644
  
  QEMU takes a message when the firmware has a buffer for it. While it has none,
  which includes a restart of the BMC, the message waits in QEMU, and the program
-@@ -247,8 +329,26 @@ of the last message that its sender has taken:
-   another message.
+@@ -251,8 +333,27 @@ ends the connection and forgets the other's identity: with the next connection
+ they are new to each other.
  
- In any other case they are new to each other: both count from 1 again, and what
--was not taken is sent again. Each end remembers the other's identity from the
--hello on.
-+was not taken is sent again. QEMU also sends the firmware's flash request again
-+if it is not complete, even if the other program had taken it. Each end remembers
-+the other's identity from the hello on.
+ If one of the two does not know the other's identity, they are new to each
+-other: both count from 1 again, and what was not taken is sent again. Each end
+-remembers the other's identity from the hello on.
++other: both count from 1 again, and what was not taken is sent again. QEMU also
++sends the firmware's flash request again if it is not complete, even if the
++other program had taken it. Each end remembers the other's identity from the
++hello on.
 +
 +What the other program had asked of the BMC's flash is its own: the controller
 +stops, but the firmware may still complete it. As the link knows a request only
@@ -239,7 +241,7 @@ index 5177785..4ce40a2 100644
  
  A message that waits in QEMU when the connection ends is not taken, and QEMU
  forgets it. It is the program's to send it again.
-@@ -264,18 +364,20 @@ Reset                  What it does
+@@ -268,18 +369,20 @@ Reset                  What it does
  Reset# asserted        The configuration and all wires go to their defaults.
                         The firmware's settings stay. It gets an interrupt at the
                         release. What is on its way is gone: what the firmware
@@ -265,7 +267,7 @@ index 5177785..4ce40a2 100644
  =====================  ========================================================
  
  A driver may reset the controller at each release of Reset#, so that a channel
-@@ -287,6 +389,9 @@ received.
+@@ -291,6 +394,9 @@ received.
  A message that QEMU has sent before a reset is still to be answered with a
  ``K``, which then has no other effect.
  
@@ -275,23 +277,25 @@ index 5177785..4ce40a2 100644
  The defaults of the wires are those of the specification: high for those of
  index 04h to 07h that are active when low, and low for all others. As both ends
  know them, a reset sends no wires, except that QEMU sends the group 06h after
-@@ -305,8 +410,9 @@ it disconnected still counts, except for a message that was cut.
+@@ -309,9 +415,10 @@ it disconnected still counts, except for a message that was cut.
  
  A wrong message ends the connection, with a warning, and changes nothing. That
  is one with an unknown type, with a second byte that is not 0, with a length or
 -a level that is not possible, one before the hello, a message out of turn or a
--``K`` for none. The next program may connect at once.
+-``K`` for none. A hello with a wrong number of a message taken is one too, after
+-which QEMU no longer knows the program. The next program may connect at once.
 +a level that is not possible, one before the hello, a message out of turn, a
 +``K`` for none, or a packet that the specification or the selected sizes do not
-+allow. The next program may connect at once.
++allow. A hello with a wrong number of a message taken is one too, after which
++QEMU no longer knows the program. The next program may connect at once.
  
  Slow programs
  ~~~~~~~~~~~~~
 diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
-index 3c1869c..6855b25 100644
+index caf552d..25d1e0a 100644
 --- a/hw/arm/aspeed_ast2600.c
 +++ b/hw/arm/aspeed_ast2600.c
-@@ -873,6 +873,8 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+@@ -878,6 +878,8 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
      /* eSPI */
      object_property_set_link(OBJECT(&a->espi), "dram", OBJECT(s->dram_mr),
                               &error_abort);
@@ -968,7 +972,7 @@ index 0bcc925..23a61c8 100644
  
  static const TypeInfo aspeed_espi_types[] = {
 diff --git a/hw/misc/espi-extern.c b/hw/misc/espi-extern.c
-index 6df2eef..593cd50 100644
+index 3ceacc8..351f13d 100644
 --- a/hw/misc/espi-extern.c
 +++ b/hw/misc/espi-extern.c
 @@ -26,7 +26,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(ESPIExternState, ESPI_EXTERN)
@@ -1139,9 +1143,9 @@ index 6df2eef..593cd50 100644
          }
      }
  }
-@@ -378,6 +411,9 @@ static bool espi_extern_resume(ESPIExternState *s, const uint8_t *p)
-     int i;
- 
+@@ -390,6 +423,9 @@ static bool espi_extern_resume(ESPIExternState *s, const uint8_t *p)
+         }
+     }
      s->peer = peer;
 +    if (!known) {
 +        ESPI_TARGET_GET_CLASS(s->target)->renew(s->target);
@@ -1149,7 +1153,7 @@ index 6df2eef..593cd50 100644
      for (i = 0; i < ESPI_CHANNELS; i++) {
          Stream *m = &s->stream[i];
          uint32_t taken = ldl_le_p(p + 20 + i * 4);
-@@ -461,26 +497,93 @@ static const char *espi_extern_taken(ESPIExternState *s, const uint8_t *p)
+@@ -471,26 +507,93 @@ static const char *espi_extern_taken(ESPIExternState *s, const uint8_t *p)
      return "the peer named a channel that is not there";
  }
  
@@ -1252,7 +1256,7 @@ index 6df2eef..593cd50 100644
      m->holding = true;
      return NULL;
  }
-@@ -533,6 +636,8 @@ static const char *espi_extern_message(ESPIExternState *s, uint8_t type,
+@@ -543,6 +646,8 @@ static const char *espi_extern_message(ESPIExternState *s, uint8_t type,
          return NULL;
      case FRAME_OOB:
          return espi_extern_packet(s, ESPI_CHANNEL_OOB, p, len);
@@ -1444,7 +1448,7 @@ index 291055e..af0c2fa 100644
  
  #endif
 diff --git a/tests/qtest/aspeed-espi-extern-test.c b/tests/qtest/aspeed-espi-extern-test.c
-index 9a4e0d2..27a826b 100644
+index 3bc0d8f..d8bb97f 100644
 --- a/tests/qtest/aspeed-espi-extern-test.c
 +++ b/tests/qtest/aspeed-espi-extern-test.c
 @@ -9,6 +9,7 @@
@@ -1659,16 +1663,7 @@ index 9a4e0d2..27a826b 100644
      stl_le_p(taken + 2, number);
      peer_send(l, 'K', taken, sizeof(taken));
  }
-@@ -1416,7 +1462,7 @@ static void test_oob_in_reconnect(void)
- /* A peer that says other numbers than there were is wrong */
- static void test_oob_lost_count(void)
- {
--    uint8_t hello[24] = { 1 };
-+    uint8_t hello[28] = { 1 };
-     Link l = { };
- 
-     oob_up(&l, false);
-@@ -1561,6 +1607,816 @@ static void test_oob_slow_peer(void)
+@@ -1560,6 +1606,835 @@ static void test_oob_slow_peer(void)
      link_close(&l);
  }
  
@@ -1954,6 +1949,25 @@ index 9a4e0d2..27a826b 100644
 +    peer_send_flash(&l, 3, 1, HEADER(0x0f, 1, 64), data, 64);
 +    peer_expect_taken(&l, 3, 1, 3);
 +    g_assert_cmphex(reg_read(&l, INT_STS), ==, 0);
++    link_close(&l);
++}
++
++/* A wrong number of one channel has no effect on the other */
++static void test_flash_lost_count(void)
++{
++    Link l = { };
++
++    oob_up(&l, false);
++    oob_send(&l, 0x11, 3);
++    peer_expect_oob(&l, 1, 0x11, 3);
++    l.taken = 1;
++    l.flash_taken = 1;
++    peer_socket(&l);
++    peer_hello(&l);
++    g_assert_false(peer_next(&l));
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, 0);
++    peer_connect(&l);
++    peer_expect_oob(&l, 1, 0x11, 3);
 +    link_close(&l);
 +}
 +
@@ -2485,7 +2499,7 @@ index 9a4e0d2..27a826b 100644
  int main(int argc, char **argv)
  {
      g_test_init(&argc, &argv, NULL);
-@@ -1600,5 +2456,34 @@ int main(int argc, char **argv)
+@@ -1599,5 +2474,35 @@ int main(int argc, char **argv)
      qtest_add_func("/ast2600/espi/oob/other-resets", test_oob_other_resets);
      qtest_add_func("/ast2600/espi/oob/slow-peer", test_oob_slow_peer);
  
@@ -2496,6 +2510,7 @@ index 9a4e0d2..27a826b 100644
 +    qtest_add_func("/ast2600/espi/flash/host-refused", test_flash_host_refused);
 +    qtest_add_func("/ast2600/espi/flash/host-reconnect",
 +                   test_flash_host_reconnect);
++    qtest_add_func("/ast2600/espi/flash/lost-count", test_flash_lost_count);
 +    qtest_add_func("/ast2600/espi/flash/host-restart", test_flash_host_restart);
 +    qtest_add_func("/ast2600/espi/flash/host-wrong", test_flash_host_wrong);
 +    qtest_add_data_func("/ast2600/espi/flash/target", GINT_TO_POINTER(0),

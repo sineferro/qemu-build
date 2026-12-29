@@ -15,22 +15,24 @@ hears that it is sent once the host has it.
 espi-extern passes the messages on.  Unlike wires they are not levels, and
 the program outside may leave at any time, so they are numbered and the
 other end acknowledges each.  After a reconnect the two hellos say which
-was taken last, and only one that was not is sent again.  A message to the
-firmware waits in QEMU for a buffer, one at a time, and holds up nothing
-else.
+was taken last, and only one that was not is sent again.  If they say what
+cannot be, QEMU ends the connection and has forgotten the program at the
+next one, as the program may not see it.  A message to the firmware waits
+in QEMU for a buffer, one at a time, and holds up nothing else.
 
 The qtest covers both ways with both sets of registers, their limits, the
-resets, and reconnects before and after a message is taken.
+resets, and reconnects before and after a message is taken, and with a
+wrong count.
 ---
  docs/system/arm/aspeed.rst            |   4 +-
- docs/system/devices/espi-extern.rst   | 130 +++++-
+ docs/system/devices/espi-extern.rst   | 135 +++++-
  hw/arm/aspeed_ast2600.c               |   2 +
- hw/misc/aspeed_espi.c                 | 417 +++++++++++++++++-
- hw/misc/espi-extern.c                 | 249 ++++++++++-
+ hw/misc/aspeed_espi.c                 | 417 ++++++++++++++++++-
+ hw/misc/espi-extern.c                 | 259 +++++++++++-
  include/hw/misc/aspeed_espi.h         |  17 +
  include/hw/misc/espi.h                |  44 ++
- tests/qtest/aspeed-espi-extern-test.c | 580 +++++++++++++++++++++++++-
- 8 files changed, 1394 insertions(+), 49 deletions(-)
+ tests/qtest/aspeed-espi-extern-test.c | 579 +++++++++++++++++++++++++-
+ 8 files changed, 1408 insertions(+), 49 deletions(-)
 
 diff --git a/docs/system/arm/aspeed.rst b/docs/system/arm/aspeed.rst
 index dcca314..fd031a0 100644
@@ -48,7 +50,7 @@ index dcca314..fd031a0 100644
  
  Missing devices
 diff --git a/docs/system/devices/espi-extern.rst b/docs/system/devices/espi-extern.rst
-index 3f32139..5177785 100644
+index 3f32139..b80644c 100644
 --- a/docs/system/devices/espi-extern.rst
 +++ b/docs/system/devices/espi-extern.rst
 @@ -46,11 +46,13 @@ Bytes   Meaning
@@ -97,7 +99,7 @@ index 3f32139..5177785 100644
  ======  =====================================================
  
  The registers are what GET_CONFIGURATION reads, with the bits where the
-@@ -173,6 +183,76 @@ The group 07h is ignored while PLTRST# is asserted. So a program that tells all
+@@ -173,6 +183,80 @@ The group 07h is ignored while PLTRST# is asserted. So a program that tells all
  its wires again sends 03h, with PLTRST#, before 07h. The groups of one message
  count in their order.
  
@@ -164,9 +166,13 @@ index 3f32139..5177785 100644
 +  number. If it has dropped that because of a reset, it may use the number for
 +  another message.
 +
-+In any other case they are new to each other: both count from 1 again, and what
-+was not taken is sent again. Each end remembers the other's identity from the
-+hello on.
++Any other number is wrong. The other end may not see that, so the one that does
++ends the connection and forgets the other's identity: with the next connection
++they are new to each other.
++
++If one of the two does not know the other's identity, they are new to each
++other: both count from 1 again, and what was not taken is sent again. Each end
++remembers the other's identity from the hello on.
 +
 +A message that waits in QEMU when the connection ends is not taken, and QEMU
 +forgets it. It is the program's to send it again.
@@ -174,7 +180,7 @@ index 3f32139..5177785 100644
  Resets
  ------
  
-@@ -183,18 +263,29 @@ Reset                  What it does
+@@ -183,18 +267,29 @@ Reset                  What it does
  =====================  ========================================================
  Reset# asserted        The configuration and all wires go to their defaults.
                         The firmware's settings stay. It gets an interrupt at the
@@ -209,7 +215,7 @@ index 3f32139..5177785 100644
  
  The defaults of the wires are those of the specification: high for those of
  index 04h to 07h that are active when low, and low for all others. As both ends
-@@ -206,24 +297,24 @@ Connections
+@@ -206,24 +301,25 @@ Connections
  
  While no program is connected nothing changes on the host's side of the link:
  the wires keep their levels, and Reset# and the configuration stay as they are.
@@ -229,7 +235,8 @@ index 3f32139..5177785 100644
 -a level that is not possible, or one before the hello. The next program may
 -connect at once.
 +a level that is not possible, one before the hello, a message out of turn or a
-+``K`` for none. The next program may connect at once.
++``K`` for none. A hello with a wrong number of a message taken is one too, after
++which QEMU no longer knows the program. The next program may connect at once.
  
  Slow programs
  ~~~~~~~~~~~~~
@@ -243,7 +250,7 @@ index 3f32139..5177785 100644
  
  Limits
  ------
-@@ -231,4 +322,5 @@ Limits
+@@ -231,4 +327,5 @@ Limits
  A machine with ``espi-extern`` cannot be migrated or saved: what the program has
  done since is not in the saved state. A controller without it can.
  
@@ -251,10 +258,10 @@ index 3f32139..5177785 100644
 +Memory and I/O cycles of the peripheral channel are not modelled. A PEC that the
 +firmware asks the controller to add to an OOB message is not added.
 diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
-index 759c3c3..3c1869c 100644
+index 8667d5f..caf552d 100644
 --- a/hw/arm/aspeed_ast2600.c
 +++ b/hw/arm/aspeed_ast2600.c
-@@ -871,6 +871,8 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+@@ -876,6 +876,8 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
                         aspeed_soc_ast2600_get_irq(s, ASPEED_DEV_ACRY));
  
      /* eSPI */
@@ -843,7 +850,7 @@ index cba235c..0bcc925 100644
  
  static const TypeInfo aspeed_espi_types[] = {
 diff --git a/hw/misc/espi-extern.c b/hw/misc/espi-extern.c
-index fc0b0cf..6df2eef 100644
+index fc0b0cf..3ceacc8 100644
 --- a/hw/misc/espi-extern.c
 +++ b/hw/misc/espi-extern.c
 @@ -26,22 +26,53 @@ OBJECT_DECLARE_SIMPLE_TYPE(ESPIExternState, ESPI_EXTERN)
@@ -1055,20 +1062,32 @@ index fc0b0cf..6df2eef 100644
              /* and the next */
          }
      } while (s->again);
-@@ -241,6 +367,38 @@ static void espi_extern_changed(Notifier *n, void *data)
+@@ -241,6 +367,48 @@ static void espi_extern_changed(Notifier *n, void *data)
      espi_extern_send(container_of(n, ESPIExternState, changed));
  }
  
 +static const char wrong_length[] =
 +    "the peer sent a message of a wrong length";
 +
-+/* Both ends come to the same: they go on where they were, or start anew */
++/*
++ * Both ends come to the same: they go on where they were, or start anew. Wrong
++ * counts may show at one end only, so that they start anew with the next
++ * connection, in which this end knows nobody.
++ */
 +static bool espi_extern_resume(ESPIExternState *s, const uint8_t *p)
 +{
 +    uint64_t peer = ldq_le_p(p + 4);
 +    bool known = peer == s->peer && ldq_le_p(p + 12) == s->id;
 +    int i;
 +
++    for (i = 0; known && i < ESPI_CHANNELS; i++) {
++        const Stream *m = &s->stream[i];
++
++        if (m->sent - ldl_le_p(p + 20 + i * 4) > m->waiting) {
++            s->peer = 0;
++            return false;
++        }
++    }
 +    s->peer = peer;
 +    for (i = 0; i < ESPI_CHANNELS; i++) {
 +        Stream *m = &s->stream[i];
@@ -1081,10 +1100,8 @@ index fc0b0cf..6df2eef 100644
 +            if (m->waiting) {
 +                ESPI_TARGET_GET_CLASS(s->target)->sent(s->target, i);
 +            }
-+        } else if (m->waiting && taken == m->sent - 1) {
-+            m->sent--;
 +        } else {
-+            return false;
++            m->sent--;
 +        }
 +        m->waiting = false;
 +    }
@@ -1094,7 +1111,7 @@ index fc0b0cf..6df2eef 100644
  /* Returns why the message is wrong, or NULL */
  static const char *espi_extern_hello(ESPIExternState *s, const uint8_t *p,
                                       unsigned len)
-@@ -253,7 +411,13 @@ static const char *espi_extern_hello(ESPIExternState *s, const uint8_t *p,
+@@ -253,7 +421,13 @@ static const char *espi_extern_hello(ESPIExternState *s, const uint8_t *p,
          return "the peer speaks another version of the protocol";
      }
      if (len != HELLO_LEN) {
@@ -1109,7 +1126,7 @@ index fc0b0cf..6df2eef 100644
      }
      s->greeted = true;
      s->tell_state = true;
-@@ -277,12 +441,54 @@ static void espi_extern_put_wires(ESPIExternState *s, uint8_t index,
+@@ -277,12 +451,54 @@ static void espi_extern_put_wires(ESPIExternState *s, uint8_t index,
      ESPI_TARGET_GET_CLASS(s->target)->put_wires(s->target, index, data);
  }
  
@@ -1166,7 +1183,7 @@ index fc0b0cf..6df2eef 100644
      unsigned i;
  
      if (type == FRAME_HELLO) {
-@@ -325,6 +531,10 @@ static const char *espi_extern_message(ESPIExternState *s, uint8_t type,
+@@ -325,6 +541,10 @@ static const char *espi_extern_message(ESPIExternState *s, uint8_t type,
              espi_extern_put_wires(s, p[i], p[i + 1]);
          }
          return NULL;
@@ -1177,7 +1194,7 @@ index fc0b0cf..6df2eef 100644
      default:
          return "the peer sent an unknown message";
      }
-@@ -375,6 +585,20 @@ static void espi_extern_receive(void *opaque, const uint8_t *buf, int size)
+@@ -375,6 +595,20 @@ static void espi_extern_receive(void *opaque, const uint8_t *buf, int size)
      espi_extern_send(s);
  }
  
@@ -1198,7 +1215,7 @@ index fc0b0cf..6df2eef 100644
  static void espi_extern_event(void *opaque, QEMUChrEvent event)
  {
      ESPIExternState *s = opaque;
-@@ -384,8 +608,7 @@ static void espi_extern_event(void *opaque, QEMUChrEvent event)
+@@ -384,8 +618,7 @@ static void espi_extern_event(void *opaque, QEMUChrEvent event)
          trace_espi_extern_connected(espi_extern_id(s), true);
          espi_extern_closed(s);
          s->connected = true;
@@ -1208,7 +1225,7 @@ index fc0b0cf..6df2eef 100644
          espi_extern_send(s);
          break;
      case CHR_EVENT_CLOSED:
-@@ -410,6 +633,8 @@ static void espi_extern_realize(DeviceState *dev, Error **errp)
+@@ -410,6 +643,8 @@ static void espi_extern_realize(DeviceState *dev, Error **errp)
          error_setg(errp, "'target' must name an eSPI controller");
          return;
      }
@@ -1325,7 +1342,7 @@ index b3d81e4..291055e 100644
  
  #endif
 diff --git a/tests/qtest/aspeed-espi-extern-test.c b/tests/qtest/aspeed-espi-extern-test.c
-index 78b0c2a..9a4e0d2 100644
+index 78b0c2a..3bc0d8f 100644
 --- a/tests/qtest/aspeed-espi-extern-test.c
 +++ b/tests/qtest/aspeed-espi-extern-test.c
 @@ -22,15 +22,37 @@
@@ -1517,7 +1534,7 @@ index 78b0c2a..9a4e0d2 100644
      };
      g_autofree char *file = NULL;
      g_autofree char *uri = NULL;
-@@ -1022,6 +1086,481 @@ static void test_refused(void)
+@@ -1022,6 +1086,480 @@ static void test_refused(void)
      }
  }
  
@@ -1848,21 +1865,20 @@ index 78b0c2a..9a4e0d2 100644
 +    link_close(&l);
 +}
 +
-+/* A peer that says other numbers than there were is wrong */
++/* A peer that says other numbers than there were is wrong, and starts anew */
 +static void test_oob_lost_count(void)
 +{
-+    uint8_t hello[24] = { 1 };
 +    Link l = { };
 +
 +    oob_up(&l, false);
-+    peer_leave(&l);
++    oob_send(&l, 0x11, 3);
++    peer_expect_oob(&l, 1, 0x11, 3);
++    l.taken = 2;
 +    peer_socket(&l);
-+    peer_expect(&l, 'H');
-+    stq_le_p(hello + 4, l.id);
-+    stq_le_p(hello + 12, l.qemu);
-+    stl_le_p(hello + 20, 1);
-+    peer_send(&l, 'H', hello, sizeof(hello));
++    peer_hello(&l);
 +    g_assert_false(peer_next(&l));
++    peer_connect(&l);
++    peer_expect_oob(&l, 1, 0x11, 3);
 +    link_close(&l);
 +}
 +
@@ -1999,7 +2015,7 @@ index 78b0c2a..9a4e0d2 100644
  int main(int argc, char **argv)
  {
      g_test_init(&argc, &argv, NULL);
-@@ -1047,6 +1586,19 @@ int main(int argc, char **argv)
+@@ -1047,6 +1585,19 @@ int main(int argc, char **argv)
      qtest_add_func("/ast2600/espi/unimplemented", test_unimplemented);
      qtest_add_func("/ast2600/espi/migration", test_migration);
      qtest_add_func("/ast2600/espi/refused", test_refused);

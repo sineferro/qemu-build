@@ -35,7 +35,7 @@ It also covers a controller without a chip, and what fails.
  7 files changed, 315 insertions(+), 28 deletions(-)
 
 diff --git a/docs/system/devices/espi-extern.rst b/docs/system/devices/espi-extern.rst
-index 4ce40a2..95ffddf 100644
+index 80dd69d..c653da1 100644
 --- a/docs/system/devices/espi-extern.rst
 +++ b/docs/system/devices/espi-extern.rst
 @@ -281,10 +281,25 @@ completes:
@@ -69,10 +69,10 @@ index 4ce40a2..95ffddf 100644
  ``K``: taken
  ~~~~~~~~~~~~
 diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
-index 6855b25..e20edb5 100644
+index 25d1e0a..a9fe3a0 100644
 --- a/hw/arm/aspeed_ast2600.c
 +++ b/hw/arm/aspeed_ast2600.c
-@@ -885,6 +885,9 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+@@ -890,6 +890,9 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
      qdev_connect_gpio_out_named(DEVICE(&s->scu), "espi-reset", 0,
                                  qdev_get_gpio_in_named(DEVICE(&a->espi),
                                                         "reset", 0));
@@ -315,7 +315,7 @@ index 5f391fc..dc165f1 100644
  
      SSIBus *spi;
 diff --git a/tests/qtest/aspeed-espi-extern-test.c b/tests/qtest/aspeed-espi-extern-test.c
-index 27a826b..1c288be 100644
+index d8bb97f..f3b942f 100644
 --- a/tests/qtest/aspeed-espi-extern-test.c
 +++ b/tests/qtest/aspeed-espi-extern-test.c
 @@ -109,6 +109,17 @@
@@ -367,7 +367,7 @@ index 27a826b..1c288be 100644
  static void link_close(Link *l)
  {
      if (l->fd >= 0) {
-@@ -1649,9 +1665,8 @@ static void flash_ready(Link *l, uint32_t ctrl)
+@@ -1648,9 +1664,8 @@ static void flash_ready(Link *l, uint32_t ctrl)
  }
  
  /* @conf selects sizes and whose flash it is; the controller's has bit 11 */
@@ -378,7 +378,7 @@ index 27a826b..1c288be 100644
      flash_ready(l, ctrl);
      peer_connect(l);
      peer_reset(l, true);
-@@ -1660,6 +1675,12 @@ static void flash_up(Link *l, uint32_t ctrl, uint32_t conf)
+@@ -1659,6 +1674,12 @@ static void flash_up(Link *l, uint32_t ctrl, uint32_t conf)
      reg_write(l, INT_STS, ~0u);
  }
  
@@ -391,7 +391,7 @@ index 27a826b..1c288be 100644
  /* The firmware sends a packet of the flash channel */
  static void flash_send(Link *l, bool dma, uint32_t header, const uint8_t *data,
                         unsigned len)
-@@ -2064,24 +2085,179 @@ static void test_flash_target_mixed(void)
+@@ -2082,24 +2103,179 @@ static void test_flash_target_mixed(void)
      link_close(&l);
  }
  
@@ -578,7 +578,7 @@ index 27a826b..1c288be 100644
  static void test_flash_target_wrong(void)
  {
      static const struct {
-@@ -2470,8 +2646,16 @@ int main(int argc, char **argv)
+@@ -2489,8 +2665,16 @@ int main(int argc, char **argv)
      qtest_add_data_func("/ast2600/espi/flash/target-dma", GINT_TO_POINTER(1),
                          test_flash_target);
      qtest_add_func("/ast2600/espi/flash/target-mixed", test_flash_target_mixed);
