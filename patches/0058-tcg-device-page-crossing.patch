@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Tue, 29 Dec 2026 14:38:34 -0500
+Subject: [PATCH] accel/tcg: run an instruction that crosses a page of a device
+
+When the CPU runs from memory that is a device to QEMU, each instruction
+is translated on its own and its bytes are recorded as they are read. One
+that starts at the end of a page and is read in two parts, such as a
+32-bit Thumb instruction, has its second part in the next page.
+record_save() expects translator_ld() to have noted that page, which it
+does not do if the first page is a device, and QEMU aborts:
+
+  record_save: Assertion `db->pc_second_page != -1' failed.
+
+An Aspeed machine runs this way from its boot flash with
+execute-in-place=on, or with -nodefaults and the flash chips given with
+-device, as docs/system/arm/aspeed.rst shows. Firmware built as Thumb
+code, as U-Boot's SPL often is, soon has such an instruction.
+
+Note the second page in that case too.
+
+The qtest runs a movw that crosses a page from the flash itself.
+---
+ accel/tcg/translator.c               |  4 ++++
+ tests/qtest/aspeed-boot-flash-test.c | 25 +++++++++++++++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index 2083f42..ec9869a 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -303,6 +303,10 @@ static bool translator_ld(CPUArchState *env, DisasContextBase *db,
+     if (unlikely(tb_page_addr0(tb) == -1)) {
+         /* We capped translation with first page MMIO in tb_gen_code. */
+         tcg_debug_assert(db->max_insns == 1);
++        /* That one insn may still cross into a second page. */
++        if ((db->pc_first ^ pc) & TARGET_PAGE_MASK) {
++            db->pc_second_page = pc & TARGET_PAGE_MASK;
++        }
+         return false;
+     }
+ 
+diff --git a/tests/qtest/aspeed-boot-flash-test.c b/tests/qtest/aspeed-boot-flash-test.c
+index db8f7bb..033742f 100644
+--- a/tests/qtest/aspeed-boot-flash-test.c
++++ b/tests/qtest/aspeed-boot-flash-test.c
+@@ -36,6 +36,7 @@
+ 
+ #define MARK_DONE 0x600d0005
+ #define MARK_ABORT 0x0bad0005
++#define MARK_THUMB 0x1234
+ 
+ #define MOVW(rd, v) (0xe3000000 | (((v) & 0xf000) << 4) | ((rd) << 12) | \
+                      ((v) & 0xfff))
+@@ -48,6 +49,7 @@
+                                 (((to) - (from) - 2) & 0xffffff))
+ #define B(from, to) BRANCH(0xe, from, to)
+ #define BNE(from, to) BRANCH(0x1, from, to)
++#define BX(rm) (0xe12fff10 | (rm))
+ #define MRC_MPIDR_R0 0xee100fb0
+ #define ANDS_R0_FF 0xe21000ff
+ #define WFI 0xe320f003
+@@ -87,6 +89,18 @@ static const uint32_t write_prog[] = {
+     /* 57 */                STR(5, 6, MARK), B(58, 51),
+ };
+ 
++/*
++ * Both cores: r0 = the Thumb entry point, r2 = SRAM. The movw starts in the
++ * last two bytes of the first page.
++ */
++static const uint32_t cross_prog[] = {
++    /* 0 */                 MOVW(0, 0xffc | 1), SET(2, SRAM), BX(0),
++    [0xffc / 4] =
++    /* nop; movw r1, */     0xf241bf00,
++    /* #0x1234; str r1, [r2] */ 0x60112134,
++    /* wfi; b to it */      0xe7fdbf30,
++};
++
+ static QTestState *start(const uint32_t *prog, size_t n, const char *machine)
+ {
+     g_autofree char *path = NULL;
+@@ -136,9 +150,20 @@ static void test_write_disabled(void)
+     qtest_quit(s);
+ }
+ 
++/* An instruction that crosses a page runs from the flash itself */
++static void test_cross_page(void)
++{
++    QTestState *s = start(cross_prog, ARRAY_SIZE(cross_prog),
++                          "ast2600-evb,execute-in-place=on");
++
++    g_assert_cmphex(wait_mark(s), ==, MARK_THUMB);
++    qtest_quit(s);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+     qtest_add_func("/ast2600/boot-flash/write-disabled", test_write_disabled);
++    qtest_add_func("/ast2600/boot-flash/cross-page", test_cross_page);
+     return g_test_run();
+ }

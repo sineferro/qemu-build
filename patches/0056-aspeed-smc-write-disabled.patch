@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Tue, 29 Dec 2026 14:38:34 -0500
+Subject: [PATCH] hw/ssi/aspeed_smc: drop a write to a write-protected chip
+ without a bus error
+
+Each chip select of the Aspeed FMC and SPI controllers has a write enable
+bit in the CE Type Setting register (CONF, bit 16 on). While it is clear,
+the chip is read-only through the flash window. Firmware turns it off and
+on at run time: Linux's spi-aspeed-smc clears it when it releases a chip.
+
+QEMU does not pass such a write to the chip, but it also fails the CPU's
+access. The guest takes an external abort, which is fatal in a Linux
+driver: "Unhandled fault: external abort on non-linefetch", then a panic.
+
+Drop the write and let the access complete. It is still logged as a
+guest error.
+
+A DMA write to such a chip changes too. It stopped at the first word, with
+the DMA length register as it was. It now runs to its end, drops every
+word and leaves a length of 0. It is reported as done either way.
+
+No public source says what the controller answers, so this is a choice.
+It is what the model already does for a write to a part of the window that
+no chip select covers.
+
+The new qtest runs a program from the boot flash of an ast2600-evb, as a
+qtest's own accesses do not report a bus error. With the bit clear it
+sends a Write Enable command in user mode. The access must not abort, and
+the flash's status must not show the command; with the bit set it must.
+---
+ hw/ssi/aspeed_smc.c                  |   2 +-
+ tests/qtest/aspeed-boot-flash-test.c | 144 +++++++++++++++++++++++++++
+ tests/qtest/meson.build              |   1 +
+ 3 files changed, 146 insertions(+), 1 deletion(-)
+ create mode 100644 tests/qtest/aspeed-boot-flash-test.c
+
+diff --git a/hw/ssi/aspeed_smc.c b/hw/ssi/aspeed_smc.c
+index 9e6310a..115ec43 100644
+--- a/hw/ssi/aspeed_smc.c
++++ b/hw/ssi/aspeed_smc.c
+@@ -555,7 +555,7 @@ static MemTxResult aspeed_smc_flash_write(void *opaque, hwaddr addr,
+ 
+     if (!aspeed_smc_is_writable(fl)) {
+         aspeed_smc_error("flash is not writable at 0x%" HWADDR_PRIx, addr);
+-        return MEMTX_ERROR;
++        return MEMTX_OK;
+     }
+ 
+     switch (aspeed_smc_flash_mode(fl)) {
+diff --git a/tests/qtest/aspeed-boot-flash-test.c b/tests/qtest/aspeed-boot-flash-test.c
+new file mode 100644
+index 0000000..db8f7bb
+--- /dev/null
++++ b/tests/qtest/aspeed-boot-flash-test.c
+@@ -0,0 +1,144 @@
++/*
++ * QTest testcase for how the CPU sees the ASPEED boot flash window
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * The cores of an ast2600-evb run a small program from the boot flash. The
++ * secondary core halts at once.
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "qemu/bswap.h"
++
++#define FLASH_SIZE (64 * 1024 * 1024)
++#define WAIT_MS 10000
++
++#define SRAM 0x10000000
++#define FMC_BASE 0x1e620000
++#define FMC_CONF 0x00
++#define FMC_CTRL0 0x10
++#define FMC_WINDOW 0x20000000
++
++#define CONF_SPI 0x2a
++#define CONF_WRITE_CS0 (1 << 16)
++#define CTRL_USER_CS_HIGH 0x607
++#define CTRL_USER_CS_LOW 0x603
++
++#define CMD_WREN 0x06
++#define CMD_RDSR 0x05
++#define SR_WEL 0x02
++
++/* Words of SRAM that the program leaves for the test */
++#define MARK 0x00
++#define SR_DISABLED 0x04
++#define SR_ENABLED 0x08
++
++#define MARK_DONE 0x600d0005
++#define MARK_ABORT 0x0bad0005
++
++#define MOVW(rd, v) (0xe3000000 | (((v) & 0xf000) << 4) | ((rd) << 12) | \
++                     ((v) & 0xfff))
++#define MOVT(rd, v) (0xe3400000 | ((((v) >> 16) & 0xf000) << 4) | \
++                     ((rd) << 12) | (((v) >> 16) & 0xfff))
++#define STR(rt, rn, off) (0xe5800000 | ((rn) << 16) | ((rt) << 12) | (off))
++#define STRB(rt, rn) (0xe5c00000 | ((rn) << 16) | ((rt) << 12))
++#define LDRB(rt, rn) (0xe5d00000 | ((rn) << 16) | ((rt) << 12))
++#define BRANCH(cond, from, to) (((uint32_t)(cond) << 28) | 0x0a000000 | \
++                                (((to) - (from) - 2) & 0xffffff))
++#define B(from, to) BRANCH(0xe, from, to)
++#define BNE(from, to) BRANCH(0x1, from, to)
++#define MRC_MPIDR_R0 0xee100fb0
++#define ANDS_R0_FF 0xe21000ff
++#define WFI 0xe320f003
++
++#define SET(rd, v) MOVW(rd, v), MOVT(rd, v)
++#define CS_LOW STR(4, 1, FMC_CTRL0)
++#define CS_HIGH STR(3, 1, FMC_CTRL0)
++
++/*
++ * r1 = FMC, r2 = its flash window, r3 and r4 = user mode with the chip
++ * select high and low, r5 scratch, r6 = SRAM
++ */
++static const uint32_t write_prog[] = {
++    /* 0: reset */          B(0, 8),
++    /* 1 */                 B(1, 1), B(2, 2), B(3, 3),
++    /* 4: data abort */     B(4, 53),
++    /* 5 */                 B(5, 5), B(6, 6), B(7, 7),
++    /* 8 */                 MRC_MPIDR_R0, ANDS_R0_FF, BNE(10, 51),
++    /* 11 */                SET(1, FMC_BASE), SET(2, FMC_WINDOW),
++    /* 15 */                SET(6, SRAM),
++    /* 17 */                MOVW(3, CTRL_USER_CS_HIGH),
++    /* 18 */                MOVW(4, CTRL_USER_CS_LOW),
++    /* 19: disabled */      MOVW(5, CONF_SPI), STR(5, 1, FMC_CONF),
++    /* 21 */                CS_HIGH, CS_LOW,
++    /* 23 */                MOVW(5, CMD_WREN), STRB(5, 2), CS_HIGH,
++    /* 26: enabled */       SET(5, CONF_SPI | CONF_WRITE_CS0),
++    /* 28 */                STR(5, 1, FMC_CONF), CS_LOW,
++    /* 30 */                MOVW(5, CMD_RDSR), STRB(5, 2), LDRB(5, 2),
++    /* 33 */                CS_HIGH, STR(5, 6, SR_DISABLED), CS_LOW,
++    /* 36 */                MOVW(5, CMD_WREN), STRB(5, 2), CS_HIGH, CS_LOW,
++    /* 40 */                MOVW(5, CMD_RDSR), STRB(5, 2), LDRB(5, 2),
++    /* 43 */                CS_HIGH, STR(5, 6, SR_ENABLED),
++    /* 45 */                SET(5, MARK_DONE), STR(5, 6, MARK),
++    /* 48 */                B(48, 51), B(49, 49), B(50, 50),
++    /* 51: halt */          WFI, B(52, 51),
++    /* 53: abort */         SET(6, SRAM), SET(5, MARK_ABORT),
++    /* 57 */                STR(5, 6, MARK), B(58, 51),
++};
++
++static QTestState *start(const uint32_t *prog, size_t n, const char *machine)
++{
++    g_autofree char *path = NULL;
++    QTestState *s;
++    size_t i;
++    int fd;
++
++    fd = g_file_open_tmp("qtest.boot-flash.XXXXXX", &path, NULL);
++    g_assert(fd >= 0);
++    g_assert(ftruncate(fd, FLASH_SIZE) == 0);
++    for (i = 0; i < n; i++) {
++        uint32_t le = cpu_to_le32(prog[i]);
++
++        g_assert(pwrite(fd, &le, 4, i * 4) == 4);
++    }
++    close(fd);
++
++    s = qtest_initf("-machine %s -accel tcg "
++                    "-drive file=%s,format=raw,if=mtd,unit=0", machine, path);
++    unlink(path);
++    return s;
++}
++
++static uint32_t wait_mark(QTestState *s)
++{
++    gint64 end = g_get_monotonic_time() + WAIT_MS * 1000;
++    uint32_t mark;
++
++    while (!(mark = qtest_readl(s, SRAM + MARK)) &&
++           g_get_monotonic_time() < end) {
++        g_usleep(10 * 1000);
++    }
++    return mark;
++}
++
++/*
++ * A write to a chip whose write enable bit is clear does not reach the chip
++ * and does not abort the CPU's access.
++ */
++static void test_write_disabled(void)
++{
++    QTestState *s = start(write_prog, ARRAY_SIZE(write_prog), "ast2600-evb");
++
++    g_assert_cmphex(wait_mark(s), ==, MARK_DONE);
++    g_assert_cmphex(qtest_readl(s, SRAM + SR_DISABLED), ==, 0);
++    g_assert_cmphex(qtest_readl(s, SRAM + SR_ENABLED), ==, SR_WEL);
++    qtest_quit(s);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/ast2600/boot-flash/write-disabled", test_write_disabled);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index ff16b6c..e7fed5b 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -249,6 +249,7 @@ qtests_npcm8xx = \
+   ['npcm_gmac-test']
+ qtests_aspeed = \
+   ['aspeed-acry-test',
++   'aspeed-boot-flash-test',
+    'aspeed-emmc-test',
+    'aspeed-espi-extern-test',
+    'aspeed_gpio-test',

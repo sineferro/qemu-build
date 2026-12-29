@@ -29,10 +29,8 @@ SR-IOV capability:
 - igb, nvme and composed virtio-net have SR-IOV, but fixed IDs, and
   user-created VFs must share the PF's vendor ID.
 
-The SR-IOV capability is placed last in extended config space because
-pcie_sriov_pf_reset() writes one dword past the end of the capability
-(the quad write for the last VF BAR) and would clobber the header of a
-capability that follows it.
+The SR-IOV capability is placed last in extended config space, as in
+igb, nvme and virtio-pci.
 
 The qtest enables MMCONFIG on q35 and checks the identity registers,
 the link fields, DSN, VPD reads and ignored VPD writes, BAR0 absent and
@@ -42,10 +40,10 @@ properties.
 ---
  hw/misc/Kconfig                     |   5 +
  hw/misc/meson.build                 |   1 +
- hw/misc/pcie-placeholder.c          | 313 ++++++++++++++++++++++++++++
+ hw/misc/pcie-placeholder.c          | 310 ++++++++++++++++++++++++++++
  tests/qtest/meson.build             |   1 +
  tests/qtest/pcie-placeholder-test.c | 275 ++++++++++++++++++++++++
- 5 files changed, 595 insertions(+)
+ 5 files changed, 592 insertions(+)
  create mode 100644 hw/misc/pcie-placeholder.c
  create mode 100644 tests/qtest/pcie-placeholder-test.c
 
@@ -79,10 +77,10 @@ index 7a071af..335f5ef 100644
  system_ss.add(when: 'CONFIG_EMPTY_SLOT', if_true: files('empty_slot.c'))
 diff --git a/hw/misc/pcie-placeholder.c b/hw/misc/pcie-placeholder.c
 new file mode 100644
-index 0000000..763c781
+index 0000000..b6d58bd
 --- /dev/null
 +++ b/hw/misc/pcie-placeholder.c
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,310 @@
 +/*
 + * PCIe placeholder endpoint
 + *
@@ -283,10 +281,7 @@ index 0000000..763c781
 +        pcie_dev_ser_num_init(dev, ext, s->dsn);
 +        ext += PCI_EXT_CAP_DSN_SIZEOF;
 +    }
-+    /*
-+     * SR-IOV goes last: pcie_sriov_pf_reset() writes one dword past the
-+     * end of the capability, which would clobber a following header.
-+     */
++    /* SR-IOV goes last, as in igb, nvme and virtio-pci. */
 +    if (s->total_vfs) {
 +        return pcie_sriov_pf_init(dev, ext, TYPE_PCIE_PLACEHOLDER,
 +                                  s->vf_device_id, s->total_vfs, s->total_vfs,

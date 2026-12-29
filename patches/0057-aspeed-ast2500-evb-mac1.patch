@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Tue, 29 Dec 2026 14:38:34 -0500
+Subject: [PATCH] hw/arm/aspeed_ast2500_evb: connect the second Ethernet port
+
+The AST2500 EVB has two Ethernet ports, one for each MAC of the SoC.
+Linux's device tree for the board enables both, and the board's hardware
+strap in QEMU sets both to RGMII.
+
+QEMU connects only the first. It warns that a second -nic was not
+created, and the second MAC has no peer, so firmware whose network is on
+that port cannot be reached.
+
+Give the second MAC the second -nic. A machine started with one -nic
+stays as it was.
+
+The qtest gives each port a -nic with a MAC address of its own and reads
+the addresses back from the two controllers.
+---
+ hw/arm/aspeed_ast2500_evb.c         |  1 +
+ tests/qtest/aspeed-ftgmac100-test.c | 18 ++++++++++++++++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/hw/arm/aspeed_ast2500_evb.c b/hw/arm/aspeed_ast2500_evb.c
+index 6ca2a36..3bd19fa 100644
+--- a/hw/arm/aspeed_ast2500_evb.c
++++ b/hw/arm/aspeed_ast2500_evb.c
+@@ -49,6 +49,7 @@ static void aspeed_machine_ast2500_evb_class_init(ObjectClass *oc,
+     amc->fmc_model = "mx25l25635e";
+     amc->spi_model = "mx25l25635f";
+     amc->num_cs    = 1;
++    amc->macs_mask = ASPEED_MAC0_ON | ASPEED_MAC1_ON;
+     amc->i2c_init  = ast2500_evb_i2c_init;
+     mc->default_ram_size       = 512 * MiB;
+     aspeed_machine_class_init_cpus_defaults(mc);
+diff --git a/tests/qtest/aspeed-ftgmac100-test.c b/tests/qtest/aspeed-ftgmac100-test.c
+index 235f76d..78b4dbe 100644
+--- a/tests/qtest/aspeed-ftgmac100-test.c
++++ b/tests/qtest/aspeed-ftgmac100-test.c
+@@ -9,7 +9,10 @@
+ #include "qemu/bswap.h"
+ 
+ #define MAC0_BASE       0x1e660000
++#define MAC1_BASE       0x1e680000
+ 
++#define MAC_MADR        0x08
++#define MAC_LADR        0x0c
+ #define ISR             0x00
+ #define ISR_RPKT_BUF    (1u << 0)
+ #define ISR_NO_RXBUF    (1u << 2)
+@@ -390,6 +393,20 @@ static void test_rx_vlan(void)
+     close(sv[0]);
+ }
+ 
++/* The board has two ports: the second -nic goes to the second controller */
++static void test_evb_ports(void)
++{
++    QTestState *qts = qtest_init("-machine ast2500-evb"
++                                 " -nic hubport,hubid=0,mac=52:54:00:aa:00:01"
++                                 " -nic hubport,hubid=1,mac=52:54:00:aa:00:02");
++
++    g_assert_cmphex(qtest_readl(qts, MAC0_BASE + MAC_MADR), ==, 0x5254);
++    g_assert_cmphex(qtest_readl(qts, MAC0_BASE + MAC_LADR), ==, 0x00aa0001);
++    g_assert_cmphex(qtest_readl(qts, MAC1_BASE + MAC_MADR), ==, 0x5254);
++    g_assert_cmphex(qtest_readl(qts, MAC1_BASE + MAC_LADR), ==, 0x00aa0002);
++    qtest_quit(qts);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -399,6 +416,7 @@ int main(int argc, char **argv)
+     qtest_add_func("/ftgmac100/rx/status", test_rx_status);
+     qtest_add_func("/ftgmac100/rx/span", test_rx_span);
+     qtest_add_func("/ftgmac100/rx/vlan", test_rx_vlan);
++    qtest_add_func("/ftgmac100/evb/ports", test_evb_ports);
+ 
+     return g_test_run();
+ }

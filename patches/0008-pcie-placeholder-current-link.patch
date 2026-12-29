@@ -40,7 +40,7 @@ above the capability and a value outside the enum.
  2 files changed, 100 insertions(+)
 
 diff --git a/hw/misc/pcie-placeholder.c b/hw/misc/pcie-placeholder.c
-index 2a5c055..5ae4c1f 100644
+index b6d58bd..eeb5a58 100644
 --- a/hw/misc/pcie-placeholder.c
 +++ b/hw/misc/pcie-placeholder.c
 @@ -49,6 +49,8 @@ struct PCIePlaceholderState {
@@ -52,7 +52,7 @@ index 2a5c055..5ae4c1f 100644
      uint16_t total_vfs;
      uint16_t vf_device_id;
      uint16_t vf_offset;
-@@ -176,6 +178,11 @@ static bool placeholder_realize_pf(PCIDevice *dev, Error **errp)
+@@ -163,6 +165,11 @@ static bool placeholder_realize_pf(PCIDevice *dev, Error **errp)
          error_setg(errp, "bar0-size must be 0 or a power of two of 16 or more");
          return false;
      }
@@ -64,7 +64,7 @@ index 2a5c055..5ae4c1f 100644
  
      pci_config_set_vendor_id(c, s->vendor_id);
      pci_config_set_device_id(c, s->device_id);
-@@ -190,6 +197,11 @@ static bool placeholder_realize_pf(PCIDevice *dev, Error **errp)
+@@ -177,6 +184,11 @@ static bool placeholder_realize_pf(PCIDevice *dev, Error **errp)
          return false;
      }
      pcie_cap_fill_link_ep_usp(dev, s->width, s->speed, false);
@@ -76,7 +76,7 @@ index 2a5c055..5ae4c1f 100644
  
      if (s->vpd_file && !placeholder_load_vpd(s, errp)) {
          return false;
-@@ -226,6 +238,13 @@ static void placeholder_realize(PCIDevice *dev, Error **errp)
+@@ -211,6 +223,13 @@ static void placeholder_realize(PCIDevice *dev, Error **errp)
  {
      PCIePlaceholderState *s = PCIE_PLACEHOLDER(dev);
  
@@ -90,7 +90,7 @@ index 2a5c055..5ae4c1f 100644
      if (pci_is_vf(dev)) {
          placeholder_realize_vf(dev, errp);
      } else if (!placeholder_realize_pf(dev, errp)) {
-@@ -283,6 +302,10 @@ static const Property placeholder_properties[] = {
+@@ -268,6 +287,10 @@ static const Property placeholder_properties[] = {
                                  PCIE_LINK_SPEED_2_5),
      DEFINE_PROP_PCIE_LINK_WIDTH("link-width", PCIePlaceholderState, width,
                                  PCIE_LINK_WIDTH_1),
@@ -102,10 +102,10 @@ index 2a5c055..5ae4c1f 100644
      DEFINE_PROP_UINT16("sriov-vf-device-id", PCIePlaceholderState,
                         vf_device_id, 0),
 diff --git a/tests/qtest/pcie-placeholder-test.c b/tests/qtest/pcie-placeholder-test.c
-index e662924..1058efe 100644
+index 6833b3a..9f708f2 100644
 --- a/tests/qtest/pcie-placeholder-test.c
 +++ b/tests/qtest/pcie-placeholder-test.c
-@@ -134,6 +134,53 @@ static void test_identity(void)
+@@ -129,6 +129,53 @@ static void test_identity(void)
      unlink(path);
  }
  
@@ -159,7 +159,7 @@ index e662924..1058efe 100644
  static void test_bare(void)
  {
      QTestState *qts = start("");
-@@ -177,6 +224,24 @@ static uint32_t vf_class(QTestState *qts, int n)
+@@ -172,6 +219,24 @@ static uint32_t vf_class(QTestState *qts, int n)
      return qtest_readl(qts, ecam(PF + n, PCI_CLASS_REVISION));
  }
  
@@ -184,7 +184,7 @@ index e662924..1058efe 100644
  static void test_sriov(void)
  {
      QTestState *qts = start(",class-code=0x020000,revision=0x05,"
-@@ -294,12 +359,24 @@ static void test_bad_properties(void)
+@@ -259,12 +324,24 @@ static void test_bad_properties(void)
      plug_fails("{" IDS ", 'bar0-size': 100}", "bar0-size");
      plug_fails("{" IDS ", 'class-code': 16777216}", "class-code");
      plug_fails("{" IDS ", 'vpd-file': '/nonexistent'}", "vpd-file");

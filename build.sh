@@ -780,6 +780,7 @@ do_smoke() {
 		check "x86_64 OVMF reaches HTTP boot on user networking" ovmf_http_boot
 		check "arm ast2600-evb realizes usb-redir on EHCI1 and the UDC gadget on EHCI2" arm_usb_redir
 		check "qtest arm aspeed_gpio-test" qtest arm arm aspeed_gpio-test
+		check "qtest arm aspeed_smc-test" qtest arm arm aspeed_smc-test
 		check "qtest arm aspeed_lpc-test" qtest arm arm aspeed_lpc-test
 		check "qtest arm usb-net-test" qtest arm arm usb-net-test
 		check "qtest arm aspeed-udc-test" qtest arm arm aspeed-udc-test
@@ -793,6 +794,7 @@ do_smoke() {
 		check "qtest arm aspeed-i2c-extern-test" qtest arm arm aspeed-i2c-extern-test
 		check "qtest arm aspeed-i2c-extern-controller-test" qtest arm arm aspeed-i2c-extern-controller-test
 		check "qtest arm aspeed-flash-drive-test" qtest arm arm aspeed-flash-drive-test
+		check "qtest arm aspeed-boot-flash-test" qtest arm arm aspeed-boot-flash-test
 		check "qtest arm aspeed-secondary-start-test" qtest arm arm aspeed-secondary-start-test
 		check "qtest arm aspeed-espi-extern-test" qtest arm arm aspeed-espi-extern-test
 		check "qtest x86_64 ipmi-kcs-test" qtest x86_64 x86_64 ipmi-kcs-test

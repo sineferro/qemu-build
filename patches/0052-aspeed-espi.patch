@@ -343,7 +343,7 @@ index f29e066..4905d95 100644
      select I2C
      select I3C
 diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
-index b19b409..759c3c3 100644
+index 29482cb..8667d5f 100644
 --- a/hw/arm/aspeed_ast2600.c
 +++ b/hw/arm/aspeed_ast2600.c
 @@ -56,6 +56,7 @@ static const hwaddr aspeed_soc_ast2600_memmap[] = {
@@ -362,7 +362,7 @@ index b19b409..759c3c3 100644
      [ASPEED_DEV_IBT]       = 143,
      [ASPEED_DEV_I2C]       = 110,   /* 110 -> 125 */
      [ASPEED_DEV_PCIE0]     = 168,
-@@ -233,6 +235,7 @@ static void aspeed_soc_ast2600_init(Object *obj)
+@@ -234,6 +236,7 @@ static void aspeed_soc_ast2600_init(Object *obj)
      }
  
      object_initialize_child(obj, "udc", &a->udc, TYPE_ASPEED_UDC);
@@ -370,7 +370,7 @@ index b19b409..759c3c3 100644
      object_initialize_child(obj, "ehci2-udc-orgate", &a->ehci2_udc_orgate,
                              TYPE_OR_IRQ);
      object_initialize_child(obj, "vhub", &a->vhub, TYPE_ASPEED_VHUB_AST2600);
-@@ -867,6 +870,18 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+@@ -872,6 +875,18 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
      sysbus_connect_irq(SYS_BUS_DEVICE(&s->acry), 0,
                         aspeed_soc_ast2600_get_irq(s, ASPEED_DEV_ACRY));
  
@@ -1582,7 +1582,7 @@ index 6c425ce..0f5210e 100644
  aspeed_scu_write(uint64_t offset, unsigned size, uint32_t data) "To 0x%" PRIx64 " of size %u: 0x%" PRIx32
  aspeed_scu_read(uint64_t offset, unsigned size, uint32_t data) "To 0x%" PRIx64 " of size %u: 0x%" PRIx32
 diff --git a/include/hw/arm/aspeed_soc.h b/include/hw/arm/aspeed_soc.h
-index 64572a6..af7d2da 100644
+index 69d2a31..b5d5c7e 100644
 --- a/include/hw/arm/aspeed_soc.h
 +++ b/include/hw/arm/aspeed_soc.h
 @@ -41,6 +41,7 @@

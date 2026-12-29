@@ -23,48 +23,51 @@ see "macOS".
 ## What the patches add
 
 The order is that of `patches/series`, then `patches/slirp/series` for libslirp. Each patch's
-message says what it changes and why. A number that is missing is that of a patch that a QEMU release made unnecessary.
+message says what it changes and why.
 
 | Patches | Adds |
 |---|---|
 | `0001` | The host side of an Aspeed LPC KCS channel can set the command/data bit, so IPMI over KCS can be driven from outside the guest |
-| `0002`, `0005`, `0010` | `pcie-placeholder`: a PCIe endpoint with settable IDs, link, serial number, VPD and SR-IOV |
-| `0003`, `0006` | `usb-net` at high speed, and with a settable USB identity |
-| `0007`, `0008` | A selectable SMBIOS 3.x entry point version, and no SMBIOS IPMI record for a PCI KCS device whose address is not known |
-| `0009` | Link speed and width on the PCIe switch ports |
-| `0015` to `0020` | Fixes to QEMU's model of the ASPEED USB device controller (UDC), its qtest, and the EHCI driver the USB qtests share |
-| `0021`, `0022`, `0027` | The ASPEED USB virtual hub, on the AST2600 and AST2500 |
-| `0023` to `0026`, `0028`, `0030` | USB export: a device model in one QEMU offered over usbredir to another |
-| `0029` | An interrupt fix in the ASPEED PCIe root complex |
-| `0032` | An eMMC that reports its user area as already set up as enhanced storage |
-| `0033` | A fix to the FTGMAC100 network controller: a soft reset keeps the chosen PHY command format |
-| `0034` | `i2c-extern`: an I2C target that a program outside QEMU plays, over a socket |
-| `0035` | Aspeed I2C, old register mode: another master reads from the firmware, and the firmware refuses a byte |
-| `0036` | `i2c-extern-controller`: an I2C controller that a program outside QEMU plays, such as a host that sends IPMI over SMBus |
-| `0037` | A trace event, `i2c_start_unanswered`, for an I2C start that no device answers, with its bus and address |
-| `0038` | A fix to the ASPEED machines' `-drive if=mtd` units: the second SPI controller's flash (on `gb200nvl-bmc`) takes a unit of its own, after the first SPI controller's, instead of the FMC's second chip's |
-| `0039` | A fix to the AST2600's start: the primary core waits at reset until the secondary core reaches the SCU boot mailbox, as both cores start together on hardware, so the secondary core's entry code no longer wipes the mailbox the primary core set up |
-| `0040` | A fix to the FTGMAC100 network controller: a received frame's length and status replace those the descriptor held, so a driver that hands a descriptor back by clearing only its ready bit does not read the previous frame's length |
-| `0041` | A fix to Arm `SEV` with one TCG thread (`-accel tcg,thread=single`, or record and replay): the event ends the sending core's time slice only if it wakes a core from `WFE`. In 11.2.0 every event does, so a core that spins runs for a whole slice after each spin unlock of the other, and Linux on an AST2600 took over 100 seconds for the start of its kernel alone, where it reaches its login prompt in 60 with the fix |
-| `0042` | A fix to TLB flushes that must reach every core, such as Arm's broadcast TLB invalidations, with one TCG thread: every core's TLB is flushed at once instead of the sending core giving up its time slice for each flush, which can slow a Linux boot to a crawl, as, for example, in Linux's `stop_machine()` while one core changes kernel page permissions and the other waits |
-| `0043` | A fix to the FTGMAC100 network controller: a frame larger than the receive buffer size spans several descriptors instead of being cut off after the first, and a frame the free descriptors cannot hold is dropped whole with a no-buffer interrupt. VLAN tag removal happens before the split, so each length counts what was written |
-| `0044`, `0051` | Fixes to the `vfio-user-pci` client, for devices that a server outside QEMU plays: plugging out a device with MSI-X, and a `device_add` that fails, no longer crash QEMU |
-| `0045` to `0050` | From the QEMU list, not merged there: a machine with a `vfio-user-pci` device can be migrated or saved to a file, if the device's server supports it (`enable-migration=on`). See "Migrating vfio-user devices" |
-| `0052` | A fix to SR-IOV: a virtual function that the user created (`sriov-pf=`) keeps its state when a saved machine is loaded, instead of being reset by its physical function's load |
-| `0053` | SR-IOV on `vfio-user-pci`: each virtual function is a device with a server of its own, and names its physical function with `sriov-pf=` |
-| `0054` | Fixes to the migration of `vfio-user-pci` devices: a server that answers with a `data_fd` or with too large a data size no longer makes QEMU close its stdin or crash |
-| `0055` | The variable store of the x86_64 OVMF, `edk2-i386-vars.fd`, which 11.2.0 dropped with the 32-bit firmware though its own firmware descriptors still name it. The file itself is in `firmware/` |
-| `0056` | The CPR modes of migration (`cpr-reboot`, `cpr-transfer`, `cpr-exec`) stay blocked for `vfio-user-pci` devices, as in 11.2.0, though `0050` lets the normal mode through |
-| `0057` | `pcie-root-port` takes `x-speed` and `x-width`, the names before 11.2.0, as well as `speed` and `width` |
-| `0058` | A guest forwarding rule can lead to a unix socket, with a connection of its own for each connection of the guest: `guestfwd=tcp:ADDRESS:PORT-connect:PATH`. QEMU starts nothing for it, so it works under `-sandbox on,spawn=deny`, where `cmd:` does not |
-| `0059` | The snoop channels of the Aspeed LPC block: a BMC gets its host's POST codes from a program outside QEMU, which writes each byte to the property `snoop0` or `snoop1` of the block (`/machine/soc/lpc`) over QMP. The property reads 1 until the firmware has taken the byte; only then may the next one be written |
-| `0060` to `0063` | The eSPI controller of the AST2600, and `espi-extern`: a program outside QEMU plays the host's end of its link over a socket, with the virtual wires, the bus's reset and the configuration (`0060`), OOB messages (`0061`) and accesses to the flash of either side (`0062`). In the mode in which the hardware serves the host's accesses, the host reads the flash behind the first SPI controller (`0063`); that it is this flash is inferred, and writes and erases fail there. The protocol is in the patches' `docs/system/devices/espi-extern.rst` |
-| `0070` | A fix to VFIO devices, `vfio-user-pci` among them: QEMU no longer aborts, now and then, when a reset of the machine takes the last such device out |
-| `0071` | A fix to the `vfio-user-pci` client: QEMU no longer aborts when the server ends with a request unread, which a Unix socket reports as a reset and not as an end of file. The guest runs on, and its accesses to the device fail |
-| `0072` | A fix to the `vfio-user-pci` client: when the connection to the server ends, what waits for a reply fails at once, and so does each later access. In 11.2.0 the machine stands still for `x-msg-timeout`, 5 seconds, once or at every access. A server that ends in order sees QEMU's end of file at once. A server that sends what cannot be a message is taken for gone |
-| `0073` | A fix to the `vfio-user-pci` client: a reply that comes after `x-msg-timeout`, because the server's host was busy or slept, is thrown away, and the device works on; the access that waited for it has failed. A server that ends or hangs in the middle of a reply no longer crashes QEMU |
-| `0074` | A fix to the `vfio-user-pci` client: a change of the machine's memory, such as the firmware makes at a reboot, no longer ends QEMU ("DMA mapping failed, unable to continue") if the device's server is gone |
-| `0075` | QEMU no longer aborts as it ends if the server of a `vfio-user-pci` device with `enable-migration=on` is gone: the migration object, to which the device reports that it cannot be stopped, was freed before the devices were stopped |
+| `0002`, `0008` | `pcie-placeholder`: a PCIe endpoint with settable IDs, link, serial number, VPD and SR-IOV |
+| `0003`, `0004` | `usb-net` at high speed, and with a settable USB identity |
+| `0005`, `0006` | A selectable SMBIOS 3.x entry point version, and no SMBIOS IPMI record for a PCI KCS device whose address is not known |
+| `0007` | Link speed and width on the PCIe switch ports |
+| `0009` to `0014` | Fixes to QEMU's model of the ASPEED USB device controller (UDC), its qtest, and the EHCI driver the USB qtests share |
+| `0015`, `0016` | The ASPEED USB virtual hub, on the AST2600 and AST2500 |
+| `0017` to `0021`, `0023` | USB export: a device model in one QEMU offered over usbredir to another |
+| `0022` | An interrupt fix in the ASPEED PCIe root complex |
+| `0024` | An eMMC that reports its user area as already set up as enhanced storage |
+| `0025` | A fix to the FTGMAC100 network controller: a soft reset keeps the chosen PHY command format |
+| `0026` | `i2c-extern`: an I2C target that a program outside QEMU plays, over a socket |
+| `0027` | Aspeed I2C, old register mode: another master reads from the firmware, and the firmware refuses a byte |
+| `0028` | `i2c-extern-controller`: an I2C controller that a program outside QEMU plays, such as a host that sends IPMI over SMBus |
+| `0029` | A trace event, `i2c_start_unanswered`, for an I2C start that no device answers, with its bus and address |
+| `0030` | A fix to the ASPEED machines' `-drive if=mtd` units: the second SPI controller's flash (on `gb200nvl-bmc`) takes a unit of its own, after the first SPI controller's, instead of the FMC's second chip's |
+| `0031` | A fix to the AST2600's start: the primary core waits at reset until the secondary core reaches the SCU boot mailbox, as both cores start together on hardware, so the secondary core's entry code no longer wipes the mailbox the primary core set up |
+| `0032` | A fix to the FTGMAC100 network controller: a received frame's length and status replace those the descriptor held, so a driver that hands a descriptor back by clearing only its ready bit does not read the previous frame's length |
+| `0033` | A fix to Arm `SEV` with one TCG thread (`-accel tcg,thread=single`, or record and replay): the event ends the sending core's time slice only if it wakes a core from `WFE`. In 11.2.0 every event does, so a core that spins runs for a whole slice after each spin unlock of the other, and Linux on an AST2600 took over 100 seconds for the start of its kernel alone, where it reaches its login prompt in 60 with the fix |
+| `0034` | A fix to TLB flushes that must reach every core, such as Arm's broadcast TLB invalidations, with one TCG thread: every core's TLB is flushed at once instead of the sending core giving up its time slice for each flush, which can slow a Linux boot to a crawl, as, for example, in Linux's `stop_machine()` while one core changes kernel page permissions and the other waits |
+| `0035` | A fix to the FTGMAC100 network controller: a frame larger than the receive buffer size spans several descriptors instead of being cut off after the first, and a frame the free descriptors cannot hold is dropped whole with a no-buffer interrupt. VLAN tag removal happens before the split, so each length counts what was written |
+| `0036`, `0043` | Fixes to the `vfio-user-pci` client, for devices that a server outside QEMU plays: plugging out a device with MSI-X, and a `device_add` that fails, no longer crash QEMU |
+| `0037` to `0042` | From the QEMU list, not merged there: a machine with a `vfio-user-pci` device can be migrated or saved to a file, if the device's server supports it (`enable-migration=on`). See "Migrating vfio-user devices" |
+| `0044` | A fix to SR-IOV: a virtual function that the user created (`sriov-pf=`) keeps its state when a saved machine is loaded, instead of being reset by its physical function's load |
+| `0045` | SR-IOV on `vfio-user-pci`: each virtual function is a device with a server of its own, and names its physical function with `sriov-pf=` |
+| `0046` | Fixes to the migration of `vfio-user-pci` devices: a server that answers with a `data_fd` or with too large a data size no longer makes QEMU close its stdin or crash |
+| `0047` | The variable store of the x86_64 OVMF, `edk2-i386-vars.fd`, which 11.2.0 dropped with the 32-bit firmware though its own firmware descriptors still name it. The file itself is in `firmware/` |
+| `0048` | The CPR modes of migration (`cpr-reboot`, `cpr-transfer`, `cpr-exec`) stay blocked for `vfio-user-pci` devices, as in 11.2.0, though `0042` lets the normal mode through |
+| `0049` | `pcie-root-port` takes `x-speed` and `x-width`, the names before 11.2.0, as well as `speed` and `width` |
+| `0050` | A guest forwarding rule can lead to a unix socket, with a connection of its own for each connection of the guest: `guestfwd=tcp:ADDRESS:PORT-connect:PATH`. QEMU starts nothing for it, so it works under `-sandbox on,spawn=deny`, where `cmd:` does not |
+| `0051` | The snoop channels of the Aspeed LPC block: a BMC gets its host's POST codes from a program outside QEMU, which writes each byte to the property `snoop0` or `snoop1` of the block (`/machine/soc/lpc`) over QMP. The property reads 1 until the firmware has taken the byte; only then may the next one be written |
+| `0052` to `0055` | The eSPI controller of the AST2600, and `espi-extern`: a program outside QEMU plays the host's end of its link over a socket, with the virtual wires, the bus's reset and the configuration (`0052`), OOB messages (`0053`) and accesses to the flash of either side (`0054`). In the mode in which the hardware serves the host's accesses, the host reads the flash behind the first SPI controller (`0055`); that it is this flash is inferred, and writes and erases fail there. The protocol is in the patches' `docs/system/devices/espi-extern.rst` |
+| `0056` | A fix to the ASPEED flash controllers: a write to a chip whose write enable bit is off is dropped, as before, but no longer gives the guest a bus error, which panics Linux. A DMA write to such a chip now runs to its end and drops every word, where it stopped at the first. No public source says what the hardware answers |
+| `0057` | The second Ethernet port of `ast2500-evb`: a second `-nic` goes to the SoC's second MAC, which had no network |
+| `0058` | A fix to code that runs straight from a device, such as the boot flash of an ASPEED machine with `execute-in-place=on`, or with `-nodefaults` and the flash given with `-device`: QEMU no longer aborts at an instruction that crosses a page |
+| `0059` | A fix to VFIO devices, `vfio-user-pci` among them: QEMU no longer aborts, now and then, when a reset of the machine takes the last such device out |
+| `0060` | A fix to the `vfio-user-pci` client: QEMU no longer aborts when the server ends with a request unread, which a Unix socket reports as a reset and not as an end of file. The guest runs on, and its accesses to the device fail |
+| `0061` | A fix to the `vfio-user-pci` client: when the connection to the server ends, what waits for a reply fails at once, and so does each later access. In 11.2.0 the machine stands still for `x-msg-timeout`, 5 seconds, once or at every access. A server that ends in order sees QEMU's end of file at once. A server that sends what cannot be a message is taken for gone |
+| `0062` | A fix to the `vfio-user-pci` client: a reply that comes after `x-msg-timeout`, because the server's host was busy or slept, is thrown away, and the device works on; the access that waited for it has failed. A server that ends or hangs in the middle of a reply no longer crashes QEMU |
+| `0063` | A fix to the `vfio-user-pci` client: a change of the machine's memory, such as the firmware makes at a reboot, no longer ends QEMU ("DMA mapping failed, unable to continue") if the device's server is gone |
+| `0064` | QEMU no longer aborts as it ends if the server of a `vfio-user-pci` device with `enable-migration=on` is gone: the migration object, to which the device reports that it cannot be stopped, was freed before the devices were stopped |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 | `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
@@ -80,12 +83,12 @@ message says what it changes and why. A number that is missing is that of a patc
   servers offers peer-to-peer migration (`VFIO_MIGRATION_P2P`) and takes the `RUNNING_P2P` state. That includes a
   physical function with its virtual functions. QEMU's description of the protocol lists the state as not used in
   vfio-user, so a server that keeps to it can be migrated only as the machine's single device.
-- `data_fd` in the reply to a change of the migration state is to be -1. `0054` ignores any other value, but other
+- `data_fd` in the reply to a change of the migration state is to be -1. `0046` ignores any other value, but other
   QEMUs with the series may not.
 
 ## How the patches were written
 
-Apart from `0044` to `0050`, which are other authors' patches from the QEMU list
+Apart from `0036` to `0042`, which are other authors' patches from the QEMU list
 (see "Patches from the QEMU list"), the patches were written with agent assistance. An AI agent did much
 of the research, discovery and pathfinding. It also wrote first versions of the code,
 starting with the qtests, and those were not written again from a clean sheet.
@@ -458,7 +461,7 @@ details go to `logs/smoke-<tag>.log`. It checks:
   `ast2600-evb` runs with a `usb-redir` on EHCI1 and the UDC gadget on EHCI2;
 - x86_64 OVMF on q35 with a virtio-net NIC, a virtio-rng device, and IPv4 and IPv6
   PXE turned off reaches HTTP boot (`>>Start HTTP Boot over IPv4` on serial);
-- QEMU's own qtests `aspeed_gpio-test` and `aspeed_lpc-test` (arm; the latter is added
+- QEMU's own qtests `aspeed_gpio-test`, `aspeed_smc-test` and `aspeed_lpc-test` (arm; the last is added
   by the KCS patch and extended by the snoop patch), `ipmi-kcs-test` (x86_64), `pcie-placeholder-test` (x86_64, added by the
   PCIe placeholder patch), `xio3130-test` (x86_64, added by the switch-port link patch),
   `pcie-sriov-test` (x86_64, added by the SR-IOV load patch), `vfio-user-test` (x86_64 on Linux,
@@ -473,6 +476,8 @@ details go to `logs/smoke-<tag>.log`. It checks:
   `aspeed-ftgmac100-test` (arm, added by the FTGMAC100 patches), `aspeed-i2c-extern-test` (arm,
   added by the I2C target patch), `aspeed-i2c-extern-controller-test` (arm, added by the I2C
   controller patch), `aspeed-flash-drive-test` (arm, added by the flash drive unit patch),
+  `aspeed-boot-flash-test` (arm, added by the patches for writes to a write-protected flash chip and for code that runs
+  from a device),
   `aspeed-secondary-start-test` (arm, added by the AST2600 start, `SEV` and TLB flush patches) and
   `aspeed-espi-extern-test` (arm, added by the eSPI patches);
 - `guestfwd-connect-test` (x86_64, added by the patch for `connect:`);
@@ -652,7 +657,7 @@ in the pinned QEMU tarball. `build.sh`, the `Makefile`, `manifest`, `devices/` a
 
 The patches in `patches/` change QEMU and carry QEMU's licensing. Each new file states its
 own licence (GPL-2.0-or-later, as QEMU asks of new files). A change to an existing QEMU file
-keeps that file's licence; `hw/usb/dev-network.c`, which `0003` and `0006` change, is under
+keeps that file's licence; `hw/usb/dev-network.c`, which `0003` and `0004` change, is under
 the MIT licence in its header, and those hunks stay MIT. `keys/qemu-release.asc` is the QEMU
 release manager's public key as published on qemu.org.
 
@@ -668,7 +673,7 @@ libslirp (BSD-3-Clause, with some files under MIT), the static libraries (see "S
 libraries"), ninja (Apache-2.0), meson (Apache-2.0) and the other firmware sources keep their
 own licences.
 
-The patches from the QEMU list (`0044` to `0050`) keep their author and their trailers; a note on where they were posted
+The patches from the QEMU list (`0036` to `0042`) keep their author and their trailers; a note on where they were posted
 is added below them. A backport also keeps its `cherry picked from` line. There is none at present.
 
 ## Licensing of the built binaries and source offer
@@ -711,25 +716,26 @@ needs nothing installed.
 
 ## Patches from the QEMU list
 
-`0044` to `0050` are patches from the qemu-devel list that no release has yet. They are
-as their authors posted them, but for what a note in `0049` and `0050` names, and each names its mail:
+`0036` to `0042` are patches from the qemu-devel list that no release has yet. They are
+as their authors posted them, but for what a note in `0041` and `0042` names, and each names its mail:
 
-- `0044` is "vfio-user: Do not delete the subregion" by Akihiko Odaki, of October 2025.
-- `0045` to `0050` are patches 3 to 8 of "[PATCH v2 0/8] vfio-user: live migration support" by Hugo Komatsu,
+- `0036` is "vfio-user: Do not delete the subregion" by Akihiko Odaki, of October 2025.
+- `0037` to `0042` are patches 3 to 8 of "[PATCH v2 0/8] vfio-user: live migration support" by Hugo Komatsu,
   of September 2026. Patches 1 and 2 change QEMU's documentation only, which is not built here, and are left
   out; they describe the messages that a server has to answer. The messages may still change before QEMU
   takes them, so a server written for this build may need a change later.
 
-11.2.0 refuses to migrate a vfio-user device at all, in any mode. `0050` takes that out, and `0056` keeps it for the
-CPR modes, which the series does not support. Drop these patches when a release has them. `0051` to `0054` and `0056` are not
-from the list; `0054` changes what `0048` and `0049` add, so it goes when they do, unless the release still needs it.
+11.2.0 refuses to migrate a vfio-user device at all, in any mode. `0042` takes that out, and `0048` keeps it for the
+CPR modes, which the series does not support. Drop these patches when a release has them. `0043` to `0046` and `0048` are not
+from the list; `0046` changes what `0040` and `0041` add, so it goes when they do, unless the release still needs it.
 
 ## Moving from 11.1
 
 - The build needs Python 3.12 or newer, as QEMU 11.2 and its meson do. A release needs no Python to run.
-- `pcie-root-port` takes `speed` and `width` in 11.2.0, and no longer `x-speed` and `x-width`. `0057` keeps the old names
-  working here, but not in other builds of 11.2.0. The switch ports of `0009` (`x3130-upstream`, `xio3130-downstream`) keep the `x-` names.
+- `pcie-root-port` takes `speed` and `width` in 11.2.0, and no longer `x-speed` and `x-width`. `0049` keeps the old names
+  working here, but not in other builds of 11.2.0. The switch ports of `0007` (`x3130-upstream`, `xio3130-downstream`) keep the `x-` names.
 - 11.2.0 has no 32-bit edk2 firmware: `edk2-arm-code.fd`, `edk2-i386-code.fd` and `edk2-i386-secure-code.fd` are gone, and
-  `edk2-arm-vars.fd` is now `edk2-aarch64-vars.fd`. `edk2-i386-vars.fd` stays, by `0055`.
-- `0004` and `0011` to `0014` were backports from 11.2.0. `0031` (SDMA over a buffer boundary) is gone because 11.2.0 has a
-  fix of its own. 11.2.0 also wakes a core from `WFE` at once, as `0041` did; what is left of `0041` corrects that fix.
+  `edk2-arm-vars.fd` is now `edk2-aarch64-vars.fd`. `edk2-i386-vars.fd` stays, by `0047`.
+- The backports from 11.2.0 are gone: the SR-IOV reset overflow and the ASPEED UDC. So is the patch for SDMA over a buffer
+  boundary, as 11.2.0 has a fix of its own. 11.2.0 also wakes a core from `WFE` at once, as the `SEV` patch did; what is
+  left of that, `0033`, corrects 11.2.0's fix.
