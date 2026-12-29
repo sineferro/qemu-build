@@ -19,6 +19,11 @@ alike: end all that waits for a reply or to be sent, with EIO, and
 refuse what comes after. The trace event in vfio_user_send_qio() moves
 up, as the message may be gone after that.
 
+Do the same after a reply to no request, one that is larger than its
+request allows or that has FDs nobody asked for, and a request that is too
+large. The body of such a message was left unread and the connection open,
+so QEMU took the middle of the message for the next header.
+
 Shut the socket down for writing too. A server that ends in order shuts
 its own writing half and reads on until QEMU's end of file, which came
 only when the device was taken out.
@@ -27,13 +32,14 @@ A new case in the qtest sets a timeout of 20 seconds, and checks that
 the guest's reads have failed and the server has left before that. The
 server ends with an end of file or a reset, and the messages are sent
 at once, through the queue, or are held up in it by a full socket.
+Another case has the server send each of the wrong messages.
 ---
- hw/vfio-user/proxy.c         | 50 +++++++++++++++++++++++----
- tests/qtest/vfio-user-test.c | 65 ++++++++++++++++++++++++++++++++++--
- 2 files changed, 106 insertions(+), 9 deletions(-)
+ hw/vfio-user/proxy.c         |  84 +++++++++++++++-------
+ tests/qtest/vfio-user-test.c | 130 ++++++++++++++++++++++++++++++++++-
+ 2 files changed, 188 insertions(+), 26 deletions(-)
 
 diff --git a/hw/vfio-user/proxy.c b/hw/vfio-user/proxy.c
-index 80c3f95..a6a0ce0 100644
+index 80c3f95..1ab3bf8 100644
 --- a/hw/vfio-user/proxy.c
 +++ b/hw/vfio-user/proxy.c
 @@ -25,7 +25,7 @@
@@ -69,26 +75,39 @@ index 80c3f95..a6a0ce0 100644
  
      return ret;
  }
-@@ -131,6 +132,39 @@ static void vfio_user_recycle(VFIOUserProxy *proxy, VFIOUserMsg *msg)
+@@ -131,6 +132,52 @@ static void vfio_user_recycle(VFIOUserProxy *proxy, VFIOUserMsg *msg)
      QTAILQ_INSERT_HEAD(&proxy->free, msg, next);
  }
  
++/*
++ * End a message that is in no list and that nothing more comes for. Whoever
++ * waits for it recycles it.
++ */
++static void vfio_user_end(VFIOUserProxy *proxy, VFIOUserMsg *msg)
++{
++    if (msg->type == VFIO_MSG_WAIT) {
++        vfio_user_set_error(msg->hdr, EIO);
++        msg->complete = true;
++        qemu_cond_signal(&msg->cv);
++        return;
++    }
++    if (proxy->last_nowait == msg) {
++        proxy->last_nowait = NULL;
++    }
++    if (msg->type == VFIO_MSG_REQ) {
++        /* Its buffer is freed as that of a NOWAIT message */
++        msg->type = VFIO_MSG_NOWAIT;
++    }
++    vfio_user_recycle(proxy, msg);
++}
++
 +static void vfio_user_fail_list(VFIOUserProxy *proxy, VFIOUserMsgQ *list)
 +{
 +    VFIOUserMsg *msg, *m1;
 +
 +    QTAILQ_FOREACH_SAFE(msg, list, next, m1) {
 +        QTAILQ_REMOVE(list, msg, next);
-+        if (msg->type == VFIO_MSG_WAIT) {
-+            vfio_user_set_error(msg->hdr, EIO);
-+            msg->complete = true;
-+            qemu_cond_signal(&msg->cv);
-+        } else {
-+            if (proxy->last_nowait == msg) {
-+                proxy->last_nowait = NULL;
-+            }
-+            vfio_user_recycle(proxy, msg);
-+        }
++        vfio_user_end(proxy, msg);
 +    }
 +}
 +
@@ -109,16 +128,49 @@ index 80c3f95..a6a0ce0 100644
  VFIOUserFDs *vfio_user_getfds(int numfds)
  {
      VFIOUserFDs *fds = g_malloc0(sizeof(*fds) + (numfds * sizeof(int)));
-@@ -407,8 +441,7 @@ static int vfio_user_recv_one(VFIOUserProxy *proxy, Error **errp)
-      * err means this message is corrupt
+@@ -404,37 +451,23 @@ static int vfio_user_recv_one(VFIOUserProxy *proxy, Error **errp)
+ 
+     /*
+      * fatal means the other side closed or we don't trust the stream
+-     * err means this message is corrupt
++     * err means this message is corrupt, and has set errp
++     * After either, nothing tells where the next message begins.
       */
  fatal:
 -    vfio_user_shutdown(proxy);
 -    proxy->state = VFIO_PROXY_ERROR;
-+    vfio_user_fail(proxy);
- 
+-
      /* set error if server side closed */
      if (ret == 0) {
+         error_setg(errp, "server closed socket");
+     }
+ 
+ err:
++    vfio_user_fail(proxy);
++
+     for (i = 0; i < numfds; i++) {
+         close(fdp[i]);
+     }
+     if (msg != NULL) {
+-        if (msg->type == VFIO_MSG_REQ) {
+-            /*
+-             * Clean up the request message on failure. Change type back to
+-             * NOWAIT to free.
+-             */
+-            msg->type = VFIO_MSG_NOWAIT;
+-            vfio_user_recycle(proxy, msg);
+-        } else {
+-            /*
+-             * Report an error back to the sender. Sender will recycle msg.
+-             */
+-            vfio_user_set_error(msg->hdr, EINVAL);
+-            msg->complete = true;
+-            qemu_cond_signal(&msg->cv);
+-        }
++        vfio_user_end(proxy, msg);
+     }
+     return -1;
+ }
 @@ -621,6 +654,11 @@ static bool vfio_user_send_queued(VFIOUserProxy *proxy, VFIOUserMsg *msg,
          vfio_user_flush_multi(proxy);
      }
@@ -132,10 +184,18 @@ index 80c3f95..a6a0ce0 100644
       * Unsent outgoing msgs - add to tail
       */
 diff --git a/tests/qtest/vfio-user-test.c b/tests/qtest/vfio-user-test.c
-index 3e1d89c..eaf82f8 100644
+index 3e1d89c..257d7c6 100644
 --- a/tests/qtest/vfio-user-test.c
 +++ b/tests/qtest/vfio-user-test.c
-@@ -27,6 +27,8 @@
+@@ -6,6 +6,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include <linux/vfio.h>
++#include <sys/ioctl.h>
+ #include <sys/un.h>
+ #include "qemu/bswap.h"
+ #include "qemu/units.h"
+@@ -27,6 +28,8 @@
  #define EXP_CAP         0x40
  #define MSIX_CAP        0x80
  #define BAR0_SIZE       0x2000
@@ -144,24 +204,71 @@ index 3e1d89c..eaf82f8 100644
  #define PBA_OFFSET      0x1000
  #define SRIOV_CAP       0x140
  
-@@ -38,6 +40,8 @@
+@@ -34,10 +37,20 @@
+ #define STATE_SIZE      40000
+ #define MAX_XFER        "16384"
+ 
++/* More than a socket takes. */
++#define POSTED_WRITES   2000
++
+ /* How a server ends at a request. */
  typedef enum End {
      END_NOT,
      END_UNREAD,     /* closed with a part of the request unread: a reset */
 +    END_READ,       /* no reply and an end of file, until QEMU closes too */
 +    END_FULL,       /* closed with so much unread that QEMU cannot send */
++    /* What cannot be a message, and no more until QEMU closes: */
++    END_STRAY,      /* a reply to no request */
++    END_LARGE,      /* a reply larger than its request allows */
++    END_FDS,        /* a reply with an FD that was not asked for */
++    END_REQUEST,    /* a request that is too large */
  } End;
  
  /* A device that answers the client, in a thread, until the client leaves. */
-@@ -48,6 +52,7 @@ typedef struct Server {
+@@ -48,6 +61,8 @@ typedef struct Server {
      uint32_t id;
      int resets;
      End end;
++    bool held;              /* QEMU has more to send than it can */
 +    bool left;
      uint8_t config[PCIE_CONFIG_SPACE_SIZE];
  
      uint64_t mig_flags;     /* 0: the server has no migration */
-@@ -235,8 +240,13 @@ static void *serve(void *opaque)
+@@ -226,6 +241,33 @@ static size_t answer(Server *s, VFIOUserHdr *hdr)
+     }
+ }
+ 
++/* Only the header, as what follows it could end the connection by itself. */
++static void send_wrong(int fd, VFIOUserHdr *hdr, End end)
++{
++    union {
++        struct cmsghdr hdr;
++        char space[CMSG_SPACE(sizeof(int))];
++    } control = {
++        .hdr.cmsg_level = SOL_SOCKET,
++        .hdr.cmsg_type = SCM_RIGHTS,
++        .hdr.cmsg_len = CMSG_LEN(sizeof(int)),
++    };
++    struct iovec iov = { .iov_base = hdr, .iov_len = sizeof(*hdr) };
++    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
++
++    hdr->flags = end == END_REQUEST ? VFIO_USER_REQUEST : VFIO_USER_REPLY;
++    if (end == END_STRAY) {
++        hdr->id++;
++    } else if (end == END_FDS) {
++        memcpy(CMSG_DATA(&control.hdr), &fd, sizeof(int));
++        msg.msg_control = &control;
++        msg.msg_controllen = sizeof(control);
++    } else {
++        hdr->size = 32 * KiB;
++    }
++    g_assert_cmpint(sendmsg(fd, &msg, MSG_NOSIGNAL), ==, sizeof(*hdr));
++}
++
+ static void *serve(void *opaque)
+ {
+     Server *s = opaque;
+@@ -235,8 +277,24 @@ static void *serve(void *opaque)
      g_assert_cmpint(fd, >=, 0);
      while (read_all(fd, hdr, sizeof(*hdr))) {
          bool quiet = hdr->flags & VFIO_USER_NO_REPLY;
@@ -169,14 +276,25 @@ index 3e1d89c..eaf82f8 100644
  
 -        if (qatomic_read(&s->end) == END_UNREAD) {
 +        if (end == END_FULL) {
-+            /* Nothing tells when QEMU has sent all that it can. */
-+            g_usleep(300 * 1000);
++            int unread;
++
++            while (!qatomic_read(&s->held)) {
++                g_usleep(1000);
++            }
++            g_assert_cmpint(ioctl(fd, FIONREAD, &unread), ==, 0);
++            g_assert_cmpint(unread, <,
++                            POSTED_WRITES * sizeof(VFIOUserRegionRW));
++            /*
++             * Time for the guest's read to wait behind the writes, which
++             * nothing tells. If it comes later, it is refused at once.
++             */
++            g_usleep(100 * 1000);
 +        }
 +        if (end == END_UNREAD || end == END_FULL) {
              break;
          }
          /* A region read's reply is larger than its request. */
-@@ -244,6 +254,11 @@ static void *serve(void *opaque)
+@@ -244,6 +302,16 @@ static void *serve(void *opaque)
          if (!read_all(fd, hdr + 1, hdr->size - sizeof(*hdr))) {
              break;
          }
@@ -185,10 +303,15 @@ index 3e1d89c..eaf82f8 100644
 +            read_all(fd, hdr, 1);
 +            break;
 +        }
++        if (end >= END_STRAY && end <= END_REQUEST) {
++            send_wrong(fd, hdr, end);
++            read_all(fd, hdr, 64 * KiB);
++            break;
++        }
          hdr->flags = 0;
          hdr->size = answer(s, hdr);
          hdr->flags |= VFIO_USER_REPLY;
-@@ -252,6 +267,7 @@ static void *serve(void *opaque)
+@@ -252,6 +320,7 @@ static void *serve(void *opaque)
          }
      }
      close(fd);
@@ -196,7 +319,7 @@ index 3e1d89c..eaf82f8 100644
      return NULL;
  }
  
-@@ -742,18 +758,49 @@ static void stop_ending(QTestState *qts, Server *s, const char *dir)
+@@ -742,18 +811,50 @@ static void stop_ending(QTestState *qts, Server *s, const char *dir)
      rmdir(dir);
  }
  
@@ -232,9 +355,10 @@ index 3e1d89c..eaf82f8 100644
      qatomic_set(&s.end, end);
 +    if (end == END_FULL) {
 +        /* No reply comes to these, so QEMU sends them until it cannot. */
-+        for (int i = 0; i < 2000; i++) {
++        for (int i = 0; i < POSTED_WRITES; i++) {
 +            qtest_writel(qts, BAR0_ADDR + UNUSED_OFFSET, i);
 +        }
++        qatomic_set(&s.held, true);
 +    }
      for (int i = 0; i < 3; i++) {
          g_assert_cmphex(qtest_readl(qts, ecam(PF, PCI_VENDOR_ID)), ==, ABSENT);
@@ -248,7 +372,7 @@ index 3e1d89c..eaf82f8 100644
  }
  
  static void test_reset_by_server(void)
-@@ -762,6 +809,17 @@ static void test_reset_by_server(void)
+@@ -762,6 +863,27 @@ static void test_reset_by_server(void)
      end_at_read(END_UNREAD, 1000, true);
  }
  
@@ -263,13 +387,24 @@ index 3e1d89c..eaf82f8 100644
 +    g_assert_cmpint(end_at_read(END_FULL, timeout, false), <, timeout);
 +}
 +
++/* After what cannot be a message, nothing tells where the next one begins. */
++static void test_wrong_message(void)
++{
++    const int timeout = 20000;
++
++    for (End end = END_STRAY; end <= END_REQUEST; end++) {
++        g_assert_cmpint(end_at_read(end, timeout, false), <, timeout);
++    }
++}
++
  int main(int argc, char **argv)
  {
      g_test_init(&argc, &argv, NULL);
-@@ -777,5 +835,6 @@ int main(int argc, char **argv)
+@@ -777,5 +899,7 @@ int main(int argc, char **argv)
      qtest_add_func("/vfio-user/cpr", test_cpr);
      qtest_add_func("/vfio-user/no-migration", test_no_migration);
      qtest_add_func("/vfio-user/reset-by-server", test_reset_by_server);
 +    qtest_add_func("/vfio-user/end-of-server", test_end_of_server);
++    qtest_add_func("/vfio-user/wrong-message", test_wrong_message);
      return g_test_run();
  }

@@ -45,10 +45,10 @@ index dc23b06..adf5d7b 100644
  }
  
 diff --git a/hw/vfio-user/proxy.c b/hw/vfio-user/proxy.c
-index 569dcaa..7716c91 100644
+index 4964d99..f6b4a1d 100644
 --- a/hw/vfio-user/proxy.c
 +++ b/hw/vfio-user/proxy.c
-@@ -847,6 +847,14 @@ bool vfio_user_send_async(VFIOUserProxy *proxy, VFIOUserHdr *hdr,
+@@ -850,6 +850,14 @@ bool vfio_user_send_async(VFIOUserProxy *proxy, VFIOUserHdr *hdr,
      return true;
  }
  
@@ -76,11 +76,11 @@ index 4b9834a..a2d44a7 100644
  bool vfio_user_send_wait(VFIOUserProxy *proxy, VFIOUserHdr *hdr,
                           VFIOUserFDs *fds, int rsize, Error **errp);
 diff --git a/tests/qtest/vfio-user-test.c b/tests/qtest/vfio-user-test.c
-index 169d317..351d348 100644
+index e3da5f7..e52aade 100644
 --- a/tests/qtest/vfio-user-test.c
 +++ b/tests/qtest/vfio-user-test.c
-@@ -853,6 +853,35 @@ static void test_half_reply(void)
-     end_at_read(END_STUCK, 1000, false);
+@@ -959,6 +959,35 @@ static void test_half_request(void)
+     g_assert_cmpint(end_at_read(END_DEAF, timeout, false), <, timeout);
  }
  
 +/* Lets the CPU see RAM at 0xc0000 to 0xeffff, or no longer. */
@@ -115,10 +115,10 @@ index 169d317..351d348 100644
  int main(int argc, char **argv)
  {
      g_test_init(&argc, &argv, NULL);
-@@ -870,5 +899,6 @@ int main(int argc, char **argv)
-     qtest_add_func("/vfio-user/reset-by-server", test_reset_by_server);
-     qtest_add_func("/vfio-user/end-of-server", test_end_of_server);
+@@ -978,5 +1007,6 @@ int main(int argc, char **argv)
+     qtest_add_func("/vfio-user/wrong-message", test_wrong_message);
      qtest_add_func("/vfio-user/half-reply", test_half_reply);
+     qtest_add_func("/vfio-user/half-request", test_half_request);
 +    qtest_add_func("/vfio-user/memory-change", test_memory_change);
      return g_test_run();
  }

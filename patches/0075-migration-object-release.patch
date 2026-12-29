@@ -74,10 +74,10 @@ index 56bfc5b..c9fd5db 100644
  
      /*
 diff --git a/tests/qtest/vfio-user-test.c b/tests/qtest/vfio-user-test.c
-index 351d348..0db7ed3 100644
+index e52aade..f6032a6 100644
 --- a/tests/qtest/vfio-user-test.c
 +++ b/tests/qtest/vfio-user-test.c
-@@ -882,6 +882,22 @@ static void test_memory_change(void)
+@@ -988,6 +988,22 @@ static void test_memory_change(void)
      }
  }
  
@@ -100,9 +100,9 @@ index 351d348..0db7ed3 100644
  int main(int argc, char **argv)
  {
      g_test_init(&argc, &argv, NULL);
-@@ -900,5 +916,6 @@ int main(int argc, char **argv)
-     qtest_add_func("/vfio-user/end-of-server", test_end_of_server);
+@@ -1008,5 +1024,6 @@ int main(int argc, char **argv)
      qtest_add_func("/vfio-user/half-reply", test_half_reply);
+     qtest_add_func("/vfio-user/half-request", test_half_request);
      qtest_add_func("/vfio-user/memory-change", test_memory_change);
 +    qtest_add_func("/vfio-user/quit-after-server", test_quit_after_server);
      return g_test_run();
