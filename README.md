@@ -71,6 +71,7 @@ message says what it changes and why.
 | `0066` | A fix to `at24c-eeprom`: an EEPROM with one address byte and more than 256 bytes no longer reads from another block of 256 bytes, depending on where the last read ended. So a BMC's EEPROM can be given its content: `-device at24c-eeprom,bus=aspeed.i2c.bus.3,address=0x50,rom-size=512,address-size=1,drive=ID`, with an image of 512 bytes. On an address that the board has a device at already, as here on `ast2500-evb`, the one from the command line answers |
 | `0067` | The BT channel of the Aspeed LPC block, over which a host and its BMC exchange IPMI messages as blocks: a program outside QEMU plays the host over QMP, with the properties `bt-ctrl`, `bt-data` and `bt-intmask` of the block (`/machine/soc/lpc`), which are the host's three ports |
 | `0068` | More of the eSPI controller's own rules in its qtest; the controller does not change |
+| `0069` | The TmFifo of BlueField-3, over which the card's Arm SoC has a console and a network link to its host: `-device mlxbf-tmfifo,chardev=ID,netdev=ID` on the aarch64 `virt` machine. Linux's `mlxbf-tmfifo` finds it by ACPI and gives it an `hvc` console and a network interface |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 | `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
@@ -483,8 +484,9 @@ details go to `logs/smoke-<tag>.log`. It checks:
   `aspeed-boot-flash-test` (arm, added by the patches for writes to a write-protected flash chip and for code that runs
   from a device),
   `aspeed-secondary-start-test` (arm, added by the AST2600 start, `SEV` and TLB flush patches),
-  `aspeed-espi-extern-test` (arm, added by the eSPI patches) and
-  `at24c-eeprom-test` (arm, added by the EEPROM address patch);
+  `aspeed-espi-extern-test` (arm, added by the eSPI patches),
+  `at24c-eeprom-test` (arm, added by the EEPROM address patch) and `mlxbf-tmfifo-test` (aarch64, added by the TmFifo
+  patch);
 - `guestfwd-connect-test` (x86_64, added by the patch for `connect:`);
 - libslirp's `restrictedudptest`, `hostfwdeoftest` and `guestfwdoutsidetest`, added by the libslirp
   patches `slirp/0001`, `slirp/0002` and `slirp/0004`; `slirp/0003` adds two cases to the second. They
