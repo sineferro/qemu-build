@@ -783,6 +783,7 @@ do_smoke() {
 		check "qtest arm aspeed_gpio-test" qtest arm arm aspeed_gpio-test
 		check "qtest arm aspeed_smc-test" qtest arm arm aspeed_smc-test
 		check "qtest arm aspeed_lpc-test" qtest arm arm aspeed_lpc-test
+		check "qtest arm at24c-eeprom-test" qtest arm arm at24c-eeprom-test
 		check "qtest arm usb-net-test" qtest arm arm usb-net-test
 		check "qtest arm aspeed-udc-test" qtest arm arm aspeed-udc-test
 		check "qtest arm aspeed-udc-mmio-test" qtest arm arm aspeed-udc-mmio-test

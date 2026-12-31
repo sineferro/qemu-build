@@ -1,0 +1,768 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Thu, 31 Dec 2026 08:31:05 -0500
+Subject: [PATCH] hw/misc/aspeed_lpc: Model the BT channel
+
+The LPC block of the Aspeed SoCs has an IPMI Block Transfer interface
+(IPMI v2.0, section 11), which Linux drives as ipmi-bt-host. The host sees
+three ports, usually 0xe4 to 0xe6: BT_CTRL, the data and BT_INTMASK. The
+BMC sees the same three as registers, and four more: BTCR0 turns the
+channel on, BTCR1 enables the BMC's interrupts and BTCR2 has their status,
+which is written with 1 to clear. On the AST2600 the channel has an
+interrupt of its own, 143; on the AST2400 and AST2500 it shares the one of
+the LPC block.
+
+QEMU stores these registers and does nothing with them. BT_CTRL reads
+back what the firmware wrote, no message can arrive or leave, and the
+AST2600's interrupt leads nowhere.
+
+Model the channel, and let something outside the guest play the host over
+QMP, as with the KCS and snoop channels. Three more QOM properties of the
+block are the host's ports, a byte each:
+
+- bt-ctrl: BT_CTRL. Its bits are set, cleared and toggled by a 1, each by
+  the end that the specification says. A host clears the write pointer,
+  writes the message, sets H2B_ATN, waits for B2H_ATN, sets H_BUSY, clears
+  B2H_ATN and the read pointer, reads the answer and clears H_BUSY.
+- bt-data: the message, its length first. A read takes the byte, so a
+  program that reads all properties of the block, to show them, disturbs an
+  exchange.
+- bt-intmask: BT_INTMASK. While the host has set bit 0, bit 1 is set when
+  the BMC sets B2H_ATN or SMS_ATN anew. It is also set when the host sets
+  bit 0 and one of the two is there already, and cleared when the host
+  clears bit 0, as in QEMU's own isa-ipmi-bt. The host writes bit 1 with 1
+  to clear it. The host's interrupt itself is not modelled, so bit 1 is
+  only there to be polled.
+
+A BMC that has an event for the host sets SMS_ATN. The host sees it as bit
+4 of bt-ctrl, whatever bt-intmask holds, and writes that bit with 1 to
+clear it. What the event is it asks with a message.
+
+The BMC is interrupted when the host sets H2B_ATN, and when it clears
+H_BUSY, after which the BMC may write the next message. That is how
+Linux's driver describes the two.
+
+No public source says the following, so these are choices:
+
+- While the channel is off, what the host writes is lost, and it reads
+  0xff, as from a port at which nothing answers.
+- Each direction holds 256 bytes, the longest message. What is written
+  beyond that is lost, and 0 is read there.
+- The status bits of BTCR2 are set with the interrupts disabled too.
+- The enables of the pointers' clear bits in BTCR0, which Linux sets, are
+  not looked at, nor are the port and the host's interrupt number there.
+- BT_INTMASK is read-only to the BMC.
+
+OEM0 and the reset of the BMC by the host, BMC_HWRST, do nothing.
+
+A reset clears all of it. The messages and pointers are migrated in a
+subsection, so a machine that did not use the channel migrates to and from
+a QEMU without this patch.
+
+The AST1030 has the registers through the same block. Its interrupt is
+not connected.
+
+The qtest plays both sides, on the AST2600 and, for the shared interrupt,
+on the AST2400 and AST2500.
+---
+ hw/arm/aspeed_ast2400.c       |   3 +
+ hw/arm/aspeed_ast2600.c       |   4 +
+ hw/misc/aspeed_lpc.c          | 215 ++++++++++++++++++++++++
+ include/hw/misc/aspeed_lpc.h  |  12 ++
+ tests/qtest/aspeed_lpc-test.c | 296 +++++++++++++++++++++++++++++++++-
+ 5 files changed, 529 insertions(+), 1 deletion(-)
+
+diff --git a/hw/arm/aspeed_ast2400.c b/hw/arm/aspeed_ast2400.c
+index f9fd20d..6833735 100644
+--- a/hw/arm/aspeed_ast2400.c
++++ b/hw/arm/aspeed_ast2400.c
+@@ -530,6 +530,9 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->lpc), 1 + aspeed_lpc_kcs_4,
+                        qdev_get_gpio_in(DEVICE(&s->lpc), aspeed_lpc_kcs_4));
+ 
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->lpc), 1 + aspeed_lpc_ibt,
++                       qdev_get_gpio_in(DEVICE(&s->lpc), aspeed_lpc_ibt));
++
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->lpc), 1 + aspeed_lpc_snoop,
+                        qdev_get_gpio_in(DEVICE(&s->lpc), aspeed_lpc_snoop));
+ 
+diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
+index a9fe3a0..1c630e3 100644
+--- a/hw/arm/aspeed_ast2600.c
++++ b/hw/arm/aspeed_ast2600.c
+@@ -847,6 +847,10 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+                        qdev_get_gpio_in(DEVICE(&a->a7mpcore),
+                                 sc->irqmap[ASPEED_DEV_KCS] + aspeed_lpc_kcs_4));
+ 
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->lpc), 1 + aspeed_lpc_ibt,
++                       qdev_get_gpio_in(DEVICE(&a->a7mpcore),
++                                        sc->irqmap[ASPEED_DEV_IBT]));
++
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->lpc), 1 + aspeed_lpc_snoop,
+                        qdev_get_gpio_in(DEVICE(&a->a7mpcore),
+                                         sc->irqmap[ASPEED_DEV_LPC_SNOOP]));
+diff --git a/hw/misc/aspeed_lpc.c b/hw/misc/aspeed_lpc.c
+index 84ab39f..3177033 100644
+--- a/hw/misc/aspeed_lpc.c
++++ b/hw/misc/aspeed_lpc.c
+@@ -60,6 +60,26 @@
+ #define IDR4                 TO_REG(0x114)
+ #define ODR4                 TO_REG(0x118)
+ #define STR4                 TO_REG(0x11C)
++#define BTCR0                TO_REG(0x140)
++#define   BTCR0_ENABLE       BIT(0)
++#define BTCR1                TO_REG(0x144)
++#define BTCR2                TO_REG(0x148)
++/* The enables of BTCR1 and the status bits of BTCR2 */
++#define   BT_INT_H2B_ATN     BIT(0)
++#define   BT_INT_H_BUSY      BIT(6)
++#define   BT_INT_MASK        (BT_INT_H2B_ATN | BT_INT_H_BUSY)
++#define BTCTRL               TO_REG(0x150)
++#define   BT_CLR_WR_PTR      BIT(0)
++#define   BT_CLR_RD_PTR      BIT(1)
++#define   BT_H2B_ATN         BIT(2)
++#define   BT_B2H_ATN         BIT(3)
++#define   BT_SMS_ATN         BIT(4)
++#define   BT_H_BUSY          BIT(6)
++#define   BT_B_BUSY          BIT(7)
++#define BTDTR                TO_REG(0x154)
++#define BTIMSR               TO_REG(0x158)
++#define   BT_B2H_IRQ_EN      BIT(0)
++#define   BT_B2H_IRQ         BIT(1)
+ 
+ enum aspeed_kcs_channel_id {
+     kcs_channel_1 = 0,
+@@ -363,6 +383,123 @@ static void aspeed_snoop_set_property(Object *obj, Visitor *v,
+     aspeed_snoop_update_irq(s);
+ }
+ 
++static void aspeed_bt_update_irq(AspeedLPCState *s)
++{
++    qemu_set_irq(s->subdevice_irqs[aspeed_lpc_ibt],
++                 !!(s->regs[BTCR1] & s->regs[BTCR2] & BT_INT_MASK));
++}
++
++static void aspeed_bt_put(AspeedBTBuffer *b, uint8_t val)
++{
++    if (b->wr < sizeof(b->data)) {
++        b->data[b->wr++] = val;
++    }
++}
++
++static uint8_t aspeed_bt_take(AspeedBTBuffer *b)
++{
++    return b->rd < sizeof(b->data) ? b->data[b->rd++] : 0;
++}
++
++static void aspeed_bt_bmc_ctrl(AspeedLPCState *s, uint8_t val)
++{
++    uint32_t *ctrl = &s->regs[BTCTRL];
++
++    if (val & BT_CLR_WR_PTR) {
++        s->bt_to_host.wr = 0;
++    }
++    if (val & BT_CLR_RD_PTR) {
++        s->bt_to_bmc.rd = 0;
++    }
++    if (val & (BT_B2H_ATN | BT_SMS_ATN) & ~*ctrl) {
++        if (s->regs[BTIMSR] & BT_B2H_IRQ_EN) {
++            s->regs[BTIMSR] |= BT_B2H_IRQ;
++        }
++    }
++    *ctrl &= ~(val & BT_H2B_ATN);
++    *ctrl |= val & (BT_B2H_ATN | BT_SMS_ATN);
++    *ctrl ^= val & BT_B_BUSY;
++}
++
++static void aspeed_bt_host_ctrl(AspeedLPCState *s, uint8_t val)
++{
++    uint32_t *ctrl = &s->regs[BTCTRL];
++
++    if (val & BT_CLR_WR_PTR) {
++        s->bt_to_bmc.wr = 0;
++    }
++    if (val & BT_CLR_RD_PTR) {
++        s->bt_to_host.rd = 0;
++    }
++    if (val & BT_H2B_ATN) {
++        s->regs[BTCR2] |= BT_INT_H2B_ATN;
++    }
++    if (val & BT_H_BUSY & *ctrl) {
++        s->regs[BTCR2] |= BT_INT_H_BUSY;
++    }
++    *ctrl |= val & BT_H2B_ATN;
++    *ctrl &= ~(val & (BT_B2H_ATN | BT_SMS_ATN));
++    *ctrl ^= val & BT_H_BUSY;
++    aspeed_bt_update_irq(s);
++}
++
++static void aspeed_bt_host_intmask(AspeedLPCState *s, uint8_t val)
++{
++    uint32_t irq = s->regs[BTIMSR] & BT_B2H_IRQ;
++
++    if (!(val & BT_B2H_IRQ_EN)) {
++        s->regs[BTIMSR] = 0;
++        return;
++    }
++    if (!(s->regs[BTIMSR] & BT_B2H_IRQ_EN) &&
++        (s->regs[BTCTRL] & (BT_B2H_ATN | BT_SMS_ATN))) {
++        irq = BT_B2H_IRQ;
++    }
++    s->regs[BTIMSR] = BT_B2H_IRQ_EN | (irq & ~val);
++}
++
++/* The host's three ports, which nobody answers while the channel is off */
++static void aspeed_bt_get_property(Object *obj, Visitor *v, const char *name,
++                                   void *opaque, Error **errp)
++{
++    AspeedLPCState *s = ASPEED_LPC(obj);
++    int reg = GPOINTER_TO_INT(opaque);
++    uint8_t val = 0xff;
++
++    if (s->regs[BTCR0] & BTCR0_ENABLE) {
++        val = reg == BTDTR ? aspeed_bt_take(&s->bt_to_host) : s->regs[reg];
++    }
++
++    visit_type_uint8(v, name, &val, errp);
++}
++
++static void aspeed_bt_set_property(Object *obj, Visitor *v, const char *name,
++                                   void *opaque, Error **errp)
++{
++    AspeedLPCState *s = ASPEED_LPC(obj);
++    uint8_t val;
++
++    if (!visit_type_uint8(v, name, &val, errp)) {
++        return;
++    }
++
++    if (!(s->regs[BTCR0] & BTCR0_ENABLE)) {
++        return;
++    }
++
++    switch (GPOINTER_TO_INT(opaque)) {
++    case BTCTRL:
++        aspeed_bt_host_ctrl(s, val);
++        break;
++    case BTDTR:
++        aspeed_bt_put(&s->bt_to_bmc, val);
++        break;
++    case BTIMSR:
++        aspeed_bt_host_intmask(s, val);
++        break;
++    }
++}
++
+ static void aspeed_lpc_set_irq(void *opaque, int irq, int level)
+ {
+     AspeedLPCState *s = (AspeedLPCState *)opaque;
+@@ -410,6 +547,8 @@ static uint64_t aspeed_lpc_read(void *opaque, hwaddr offset, unsigned size)
+     case SNPWDR:
+         s->snoop_unread = 0;
+         break;
++    case BTDTR:
++        return aspeed_bt_take(&s->bt_to_bmc);
+     default:
+         break;
+     }
+@@ -452,6 +591,24 @@ static void aspeed_lpc_write(void *opaque, hwaddr offset, uint64_t data,
+         qemu_log_mask(LOG_GUEST_ERROR,
+                       "%s: Write to read-only register SNPWDR\n", __func__);
+         return;
++    case BTCR1:
++        s->regs[BTCR1] = data;
++        aspeed_bt_update_irq(s);
++        return;
++    case BTCR2:
++        s->regs[BTCR2] &= ~data;
++        aspeed_bt_update_irq(s);
++        return;
++    case BTCTRL:
++        aspeed_bt_bmc_ctrl(s, data);
++        return;
++    case BTDTR:
++        aspeed_bt_put(&s->bt_to_host, data);
++        return;
++    case BTIMSR:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "%s: Write to the host's register BTIMSR\n", __func__);
++        return;
+     default:
+         break;
+     }
+@@ -475,12 +632,15 @@ static void aspeed_lpc_reset_hold(Object *obj, ResetType type)
+ 
+     s->subdevice_irqs_pending = 0;
+     s->snoop_unread = 0;
++    memset(&s->bt_to_bmc, 0, sizeof(s->bt_to_bmc));
++    memset(&s->bt_to_host, 0, sizeof(s->bt_to_host));
+ 
+     memset(s->regs, 0, sizeof(s->regs));
+ 
+     s->regs[HICR7] = s->hicr7;
+ 
+     aspeed_snoop_update_irq(s);
++    aspeed_bt_update_irq(s);
+ }
+ 
+ static void aspeed_lpc_realize(DeviceState *dev, Error **errp)
+@@ -548,6 +708,15 @@ static void aspeed_lpc_init(Object *obj)
+     object_property_add(obj, "snoop1", "uint8", &uint8_type_info,
+                         aspeed_snoop_get_property,
+                         aspeed_snoop_set_property, NULL, GUINT_TO_POINTER(1));
++    object_property_add(obj, "bt-ctrl", "uint8", &uint8_type_info,
++                        aspeed_bt_get_property,
++                        aspeed_bt_set_property, NULL, GINT_TO_POINTER(BTCTRL));
++    object_property_add(obj, "bt-data", "uint8", &uint8_type_info,
++                        aspeed_bt_get_property,
++                        aspeed_bt_set_property, NULL, GINT_TO_POINTER(BTDTR));
++    object_property_add(obj, "bt-intmask", "uint8", &uint8_type_info,
++                        aspeed_bt_get_property,
++                        aspeed_bt_set_property, NULL, GINT_TO_POINTER(BTIMSR));
+ }
+ 
+ static bool aspeed_snoop_unread_needed(void *opaque)
+@@ -568,6 +737,51 @@ static const VMStateDescription vmstate_aspeed_snoop_unread = {
+     }
+ };
+ 
++static bool aspeed_bt_needed(void *opaque)
++{
++    AspeedLPCState *s = opaque;
++
++    return s->bt_to_bmc.wr || s->bt_to_bmc.rd ||
++           s->bt_to_host.wr || s->bt_to_host.rd;
++}
++
++static int aspeed_bt_post_load(void *opaque, int version_id)
++{
++    AspeedLPCState *s = opaque;
++
++    return s->bt_to_bmc.wr <= ASPEED_LPC_BT_SIZE &&
++           s->bt_to_bmc.rd <= ASPEED_LPC_BT_SIZE &&
++           s->bt_to_host.wr <= ASPEED_LPC_BT_SIZE &&
++           s->bt_to_host.rd <= ASPEED_LPC_BT_SIZE ? 0 : -EINVAL;
++}
++
++static const VMStateDescription vmstate_aspeed_bt_buffer = {
++    .name = TYPE_ASPEED_LPC "/bt-buffer",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8_ARRAY(data, AspeedBTBuffer, ASPEED_LPC_BT_SIZE),
++        VMSTATE_UINT16(wr, AspeedBTBuffer),
++        VMSTATE_UINT16(rd, AspeedBTBuffer),
++        VMSTATE_END_OF_LIST(),
++    }
++};
++
++static const VMStateDescription vmstate_aspeed_bt = {
++    .name = TYPE_ASPEED_LPC "/bt",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = aspeed_bt_needed,
++    .post_load = aspeed_bt_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_STRUCT(bt_to_bmc, AspeedLPCState, 1, vmstate_aspeed_bt_buffer,
++                       AspeedBTBuffer),
++        VMSTATE_STRUCT(bt_to_host, AspeedLPCState, 1, vmstate_aspeed_bt_buffer,
++                       AspeedBTBuffer),
++        VMSTATE_END_OF_LIST(),
++    }
++};
++
+ static const VMStateDescription vmstate_aspeed_lpc = {
+     .name = TYPE_ASPEED_LPC,
+     .version_id = 2,
+@@ -579,6 +793,7 @@ static const VMStateDescription vmstate_aspeed_lpc = {
+     },
+     .subsections = (const VMStateDescription * const []) {
+         &vmstate_aspeed_snoop_unread,
++        &vmstate_aspeed_bt,
+         NULL
+     }
+ };
+diff --git a/include/hw/misc/aspeed_lpc.h b/include/hw/misc/aspeed_lpc.h
+index 68cb5cb..78b8c3c 100644
+--- a/include/hw/misc/aspeed_lpc.h
++++ b/include/hw/misc/aspeed_lpc.h
+@@ -28,6 +28,15 @@ enum aspeed_lpc_subdevice {
+ 
+ #define ASPEED_LPC_NR_SUBDEVS   6
+ #define ASPEED_LPC_NR_SNOOP     2
++/* A BT message is a length byte and what that can count */
++#define ASPEED_LPC_BT_SIZE      256
++
++/* One direction of the BT channel; the writer and the reader each clear one */
++typedef struct AspeedBTBuffer {
++    uint8_t data[ASPEED_LPC_BT_SIZE];
++    uint16_t wr;
++    uint16_t rd;
++} AspeedBTBuffer;
+ 
+ typedef struct AspeedLPCState {
+     /* <private> */
+@@ -45,6 +54,9 @@ typedef struct AspeedLPCState {
+ 
+     /* Snoop channels, one bit each, whose byte the BMC has not read */
+     uint8_t snoop_unread;
++
++    AspeedBTBuffer bt_to_bmc;
++    AspeedBTBuffer bt_to_host;
+ } AspeedLPCState;
+ 
+ #endif /* ASPEED_LPC_H */
+diff --git a/tests/qtest/aspeed_lpc-test.c b/tests/qtest/aspeed_lpc-test.c
+index 33e91cf..3881e71 100644
+--- a/tests/qtest/aspeed_lpc-test.c
++++ b/tests/qtest/aspeed_lpc-test.c
+@@ -1,5 +1,6 @@
+ /*
+- * QTest testcase for the host side of the ASPEED LPC KCS and snoop channels
++ * QTest testcase for the host side of the ASPEED LPC KCS, snoop and BT
++ * channels
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+@@ -40,6 +41,27 @@
+ #define   HICRB_ENSNP0D     BIT(14)
+ #define   HICRB_ENSNP1D     BIT(15)
+ 
++#define LPC_BTCR0           (LPC_BASE + 0x140)
++/* As Linux's bt-bmc sets it: port 0xe4, interrupt 10, on */
++#define   BTCR0_LINUX       0x00e4a00d
++#define LPC_BTCR1           (LPC_BASE + 0x144)
++#define LPC_BTCR2           (LPC_BASE + 0x148)
++#define   BT_INT_H2B_ATN    BIT(0)
++#define   BT_INT_H_BUSY     BIT(6)
++#define LPC_BTCTRL          (LPC_BASE + 0x150)
++#define   BT_CLR_WR_PTR     BIT(0)
++#define   BT_CLR_RD_PTR     BIT(1)
++#define   BT_H2B_ATN        BIT(2)
++#define   BT_B2H_ATN        BIT(3)
++#define   BT_SMS_ATN        BIT(4)
++#define   BT_H_BUSY         BIT(6)
++#define   BT_B_BUSY         BIT(7)
++#define LPC_BTDTR           (LPC_BASE + 0x154)
++#define LPC_BTIMSR          (LPC_BASE + 0x158)
++#define   BT_B2H_IRQ_EN     BIT(0)
++#define   BT_B2H_IRQ        BIT(1)
++#define BT_SIZE             256
++
+ #define LPC_PATH            "/machine/soc/lpc"
+ 
+ /* IPMI v2.0, section 9.10 */
+@@ -51,6 +73,7 @@ typedef struct LpcSoC {
+     const char *intc;
+     int kcs3_irq;
+     int snoop_irq;
++    int bt_irq;
+     bool has_hicrb;
+ } LpcSoC;
+ 
+@@ -60,6 +83,7 @@ static const LpcSoC ast2400 = {
+     .intc = "/machine/soc/vic",
+     .kcs3_irq = 8,
+     .snoop_irq = 8,
++    .bt_irq = 8,
+ };
+ 
+ static const LpcSoC ast2500 = {
+@@ -67,6 +91,7 @@ static const LpcSoC ast2500 = {
+     .intc = "/machine/soc/vic",
+     .kcs3_irq = 8,
+     .snoop_irq = 8,
++    .bt_irq = 8,
+     .has_hicrb = true,
+ };
+ 
+@@ -75,6 +100,7 @@ static const LpcSoC ast2600 = {
+     .intc = "/machine/soc/a7mpcore",
+     .kcs3_irq = 140,
+     .snoop_irq = 144,
++    .bt_irq = 143,
+     .has_hicrb = true,
+ };
+ 
+@@ -444,6 +470,264 @@ static void test_snoop_migrate(void)
+     rmdir(dir);
+ }
+ 
++static uint8_t bt_get(QTestState *s, const char *prop)
++{
++    QDict *r;
++    uint8_t val;
++
++    r = qtest_qmp(s, "{ 'execute': 'qom-get', 'arguments': "
++                  "{ 'path': %s, 'property': %s } }", LPC_PATH, prop);
++    g_assert(qdict_haskey(r, "return"));
++    val = qdict_get_int(r, "return");
++    qobject_unref(r);
++    return val;
++}
++
++static bool bt_irq(QTestState *s, const LpcSoC *soc)
++{
++    return qtest_get_irq(s, soc->bt_irq);
++}
++
++static void bt_enable(QTestState *s)
++{
++    qtest_writel(s, LPC_BTCR1, BT_INT_H2B_ATN | BT_INT_H_BUSY);
++    qtest_writel(s, LPC_BTCR0, BTCR0_LINUX);
++}
++
++/* IPMI v2.0, section 11.6.1: the host's side of a request */
++static void bt_host_request(QTestState *s, const uint8_t *msg, int len)
++{
++    int i;
++
++    g_assert_cmphex(bt_get(s, "bt-ctrl") & (BT_B_BUSY | BT_H2B_ATN), ==, 0);
++    lpc_qom_set(s, "bt-ctrl", BT_CLR_WR_PTR);
++    for (i = 0; i < len; i++) {
++        lpc_qom_set(s, "bt-data", msg[i]);
++    }
++    lpc_qom_set(s, "bt-ctrl", BT_H2B_ATN);
++}
++
++/* The rest as Linux's bt-bmc does it */
++static void bt_bmc_read(QTestState *s, const LpcSoC *soc, const uint8_t *msg,
++                        int len)
++{
++    int i;
++
++    g_assert_true(bt_irq(s, soc));
++    g_assert_cmphex(qtest_readl(s, LPC_BTCR2), ==, BT_INT_H2B_ATN);
++    qtest_writel(s, LPC_BTCR2, BT_INT_H2B_ATN);
++    g_assert_cmphex(qtest_readl(s, LPC_BTCR2), ==, 0);
++    g_assert_false(bt_irq(s, soc));
++
++    g_assert_cmphex(qtest_readb(s, LPC_BTCTRL), ==, BT_H2B_ATN);
++    qtest_writeb(s, LPC_BTCTRL, BT_B_BUSY);
++    g_assert_cmphex(bt_get(s, "bt-ctrl"), ==, BT_B_BUSY | BT_H2B_ATN);
++    qtest_writeb(s, LPC_BTCTRL, BT_H2B_ATN);
++    qtest_writeb(s, LPC_BTCTRL, BT_CLR_RD_PTR);
++    for (i = 0; i < len; i++) {
++        g_assert_cmphex(qtest_readb(s, LPC_BTDTR), ==, msg[i]);
++    }
++    qtest_writeb(s, LPC_BTCTRL, BT_B_BUSY);
++    g_assert_cmphex(bt_get(s, "bt-ctrl"), ==, 0);
++}
++
++static void bt_bmc_write(QTestState *s, const uint8_t *msg, int len)
++{
++    int i;
++
++    qtest_writeb(s, LPC_BTCTRL, BT_CLR_WR_PTR);
++    for (i = 0; i < len; i++) {
++        qtest_writeb(s, LPC_BTDTR, msg[i]);
++    }
++    qtest_writeb(s, LPC_BTCTRL, BT_B2H_ATN);
++}
++
++static void bt_host_response(QTestState *s, const LpcSoC *soc,
++                             const uint8_t *msg, int len)
++{
++    int i;
++
++    g_assert_cmphex(bt_get(s, "bt-ctrl"), ==, BT_B2H_ATN);
++    lpc_qom_set(s, "bt-ctrl", BT_H_BUSY);
++    g_assert_cmphex(qtest_readb(s, LPC_BTCTRL), ==, BT_H_BUSY | BT_B2H_ATN);
++    lpc_qom_set(s, "bt-ctrl", BT_B2H_ATN);
++    lpc_qom_set(s, "bt-ctrl", BT_CLR_RD_PTR);
++    for (i = 0; i < len; i++) {
++        g_assert_cmphex(bt_get(s, "bt-data"), ==, msg[i]);
++    }
++
++    /* The BMC is told that it may write the next one */
++    g_assert_false(bt_irq(s, soc));
++    lpc_qom_set(s, "bt-ctrl", BT_H_BUSY);
++    g_assert_cmphex(qtest_readb(s, LPC_BTCTRL), ==, 0);
++    g_assert_cmphex(qtest_readl(s, LPC_BTCR2), ==, BT_INT_H_BUSY);
++    g_assert_true(bt_irq(s, soc));
++    qtest_writel(s, LPC_BTCR2, BT_INT_H_BUSY);
++    g_assert_false(bt_irq(s, soc));
++}
++
++static void test_bt_messages(const void *opaque)
++{
++    /* Get Device ID, and a short answer */
++    static const uint8_t req[] = { 3, 0x18, 0x55, 0x01 };
++    static const uint8_t rsp[] = { 6, 0x1c, 0x55, 0x01, 0x00, 0x20, 0x81 };
++    const LpcSoC *soc = opaque;
++    QTestState *s = lpc_start(soc, "");
++    uint8_t longest[BT_SIZE];
++    int i;
++
++    longest[0] = BT_SIZE - 1;
++    for (i = 1; i < BT_SIZE; i++) {
++        longest[i] = i;
++    }
++    bt_enable(s);
++    g_assert_false(bt_irq(s, soc));
++
++    bt_host_request(s, req, sizeof(req));
++    bt_bmc_read(s, soc, req, sizeof(req));
++    bt_bmc_write(s, rsp, sizeof(rsp));
++    bt_host_response(s, soc, rsp, sizeof(rsp));
++
++    /* One byte more than fits goes nowhere */
++    bt_host_request(s, longest, sizeof(longest));
++    lpc_qom_set(s, "bt-data", 0x77);
++    bt_bmc_read(s, soc, longest, sizeof(longest));
++    g_assert_cmphex(qtest_readb(s, LPC_BTDTR), ==, 0);
++    bt_bmc_write(s, longest, sizeof(longest));
++    qtest_writeb(s, LPC_BTDTR, 0x77);
++    bt_host_response(s, soc, longest, sizeof(longest));
++    g_assert_cmphex(bt_get(s, "bt-data"), ==, 0);
++
++    qtest_quit(s);
++}
++
++/* The host's interrupt: a program outside polls it */
++static void test_bt_host_interrupt(void)
++{
++    static const uint8_t atn[] = { BT_B2H_ATN, BT_SMS_ATN };
++    QTestState *s = lpc_start(&ast2600, "");
++    int i;
++
++    bt_enable(s);
++    for (i = 0; i < ARRAY_SIZE(atn); i++) {
++        qtest_writeb(s, LPC_BTCTRL, atn[i]);
++        g_assert_cmphex(bt_get(s, "bt-intmask"), ==, 0);
++        lpc_qom_set(s, "bt-ctrl", atn[i]);
++        g_assert_cmphex(bt_get(s, "bt-ctrl"), ==, 0);
++
++        lpc_qom_set(s, "bt-intmask", BT_B2H_IRQ_EN);
++        qtest_writeb(s, LPC_BTCTRL, atn[i]);
++        g_assert_cmphex(bt_get(s, "bt-intmask"), ==,
++                        BT_B2H_IRQ_EN | BT_B2H_IRQ);
++        lpc_qom_set(s, "bt-intmask", BT_B2H_IRQ_EN | BT_B2H_IRQ);
++        g_assert_cmphex(bt_get(s, "bt-intmask"), ==, BT_B2H_IRQ_EN);
++        /* It is set already, so nothing is new */
++        qtest_writeb(s, LPC_BTCTRL, atn[i]);
++        g_assert_cmphex(qtest_readl(s, LPC_BTIMSR), ==, BT_B2H_IRQ_EN);
++
++        /* Off takes the status along, and on finds what is still there */
++        lpc_qom_set(s, "bt-intmask", 0);
++        lpc_qom_set(s, "bt-intmask", BT_B2H_IRQ_EN);
++        g_assert_cmphex(bt_get(s, "bt-intmask"), ==,
++                        BT_B2H_IRQ_EN | BT_B2H_IRQ);
++        lpc_qom_set(s, "bt-intmask", 0);
++        g_assert_cmphex(bt_get(s, "bt-intmask"), ==, 0);
++        lpc_qom_set(s, "bt-ctrl", atn[i]);
++    }
++
++    qtest_quit(s);
++}
++
++/* An end sets and clears what is its own, and sees the rest */
++static void test_bt_owners(void)
++{
++    QTestState *s = lpc_start(&ast2600, "");
++
++    bt_enable(s);
++    qtest_writeb(s, LPC_BTCTRL, BT_H2B_ATN | BT_H_BUSY);
++    g_assert_cmphex(bt_get(s, "bt-ctrl"), ==, 0);
++    lpc_qom_set(s, "bt-ctrl", BT_B2H_ATN | BT_SMS_ATN | BT_B_BUSY);
++    g_assert_cmphex(qtest_readb(s, LPC_BTCTRL), ==, 0);
++    qtest_writel(s, LPC_BTIMSR, BT_B2H_IRQ_EN);
++    g_assert_cmphex(bt_get(s, "bt-intmask"), ==, 0);
++
++    /* An interrupt that is off comes once it is on */
++    qtest_writel(s, LPC_BTCR1, 0);
++    lpc_qom_set(s, "bt-ctrl", BT_H2B_ATN);
++    g_assert_false(bt_irq(s, &ast2600));
++    qtest_writel(s, LPC_BTCR1, BT_INT_H_BUSY);
++    g_assert_false(bt_irq(s, &ast2600));
++    qtest_writel(s, LPC_BTCR1, BT_INT_H2B_ATN);
++    g_assert_true(bt_irq(s, &ast2600));
++
++    qtest_quit(s);
++}
++
++static void test_bt_off(void)
++{
++    QTestState *s = lpc_start(&ast2600, "");
++
++    qtest_writel(s, LPC_BTCR1, BT_INT_H2B_ATN);
++    lpc_qom_set(s, "bt-data", 0x11);
++    lpc_qom_set(s, "bt-ctrl", BT_H2B_ATN);
++    g_assert_cmphex(bt_get(s, "bt-ctrl"), ==, 0xff);
++    g_assert_cmphex(bt_get(s, "bt-data"), ==, 0xff);
++    g_assert_cmphex(bt_get(s, "bt-intmask"), ==, 0xff);
++    g_assert_cmphex(qtest_readl(s, LPC_BTCTRL), ==, 0);
++    g_assert_cmphex(qtest_readl(s, LPC_BTDTR), ==, 0);
++    g_assert_false(bt_irq(s, &ast2600));
++
++    /* A reset turns it off, and leaves nothing of a message */
++    bt_enable(s);
++    lpc_qom_set(s, "bt-data", 0x22);
++    lpc_qom_set(s, "bt-ctrl", BT_H2B_ATN);
++    g_assert_true(bt_irq(s, &ast2600));
++    qtest_system_reset(s);
++    g_assert_false(bt_irq(s, &ast2600));
++    g_assert_cmphex(bt_get(s, "bt-ctrl"), ==, 0xff);
++    bt_enable(s);
++    g_assert_cmphex(bt_get(s, "bt-ctrl"), ==, 0);
++    g_assert_cmphex(qtest_readl(s, LPC_BTDTR), ==, 0);
++
++    qtest_quit(s);
++}
++
++/* A message that is half read on each side */
++static void test_bt_migrate(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("aspeed-lpc-XXXXXX", NULL);
++    g_autofree char *file = g_strdup_printf("%s/state", dir);
++    g_autofree char *uri = g_strdup_printf("file:%s", file);
++    static const uint8_t msg[] = { 0x11, 0x22 };
++    QTestState *s = lpc_start(&ast2600, "");
++
++    bt_enable(s);
++    bt_host_request(s, msg, sizeof(msg));
++    g_assert_cmphex(qtest_readb(s, LPC_BTDTR), ==, 0x11);
++    bt_bmc_write(s, msg, sizeof(msg));
++    g_assert_cmphex(bt_get(s, "bt-data"), ==, 0x11);
++    qtest_qmp_assert_success(s, "{ 'execute': 'migrate', "
++                             "'arguments': { 'uri': %s } }", uri);
++    wait_migration(s);
++    qtest_quit(s);
++
++    s = qtest_initf("%s -incoming defer", ast2600.machine);
++    qtest_qmp_assert_success(s, "{ 'execute': 'migrate-incoming', "
++                             "'arguments': { 'uri': %s } }", uri);
++    wait_migration(s);
++    g_assert_cmphex(bt_get(s, "bt-ctrl"), ==, BT_H2B_ATN | BT_B2H_ATN);
++    g_assert_cmphex(qtest_readb(s, LPC_BTDTR), ==, 0x22);
++    g_assert_cmphex(bt_get(s, "bt-data"), ==, 0x22);
++    lpc_qom_set(s, "bt-data", 0x33);
++    qtest_writeb(s, LPC_BTDTR, 0x44);
++    g_assert_cmphex(qtest_readb(s, LPC_BTDTR), ==, 0x33);
++    g_assert_cmphex(bt_get(s, "bt-data"), ==, 0x44);
++    qtest_quit(s);
++
++    unlink(file);
++    rmdir(dir);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -482,6 +766,16 @@ int main(int argc, char **argv)
+     qtest_add_func("/ast2600/lpc/snoop/polled", test_snoop_polled);
+     qtest_add_func("/ast2600/lpc/snoop/registers", test_snoop_registers);
+     qtest_add_func("/ast2600/lpc/snoop/migrate", test_snoop_migrate);
++    qtest_add_data_func("/ast2400/lpc/bt/messages", &ast2400,
++                        test_bt_messages);
++    qtest_add_data_func("/ast2500/lpc/bt/messages", &ast2500,
++                        test_bt_messages);
++    qtest_add_data_func("/ast2600/lpc/bt/messages", &ast2600,
++                        test_bt_messages);
++    qtest_add_func("/ast2600/lpc/bt/host-interrupt", test_bt_host_interrupt);
++    qtest_add_func("/ast2600/lpc/bt/owners", test_bt_owners);
++    qtest_add_func("/ast2600/lpc/bt/off", test_bt_off);
++    qtest_add_func("/ast2600/lpc/bt/migrate", test_bt_migrate);
+ 
+     return g_test_run();
+ }

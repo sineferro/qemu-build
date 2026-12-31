@@ -65,3 +65,5 @@
 0063-vfio-user-memory-change.patch
 0064-migration-object-release.patch
 0065-aspeed-adc-inputs.patch
+0066-at24c-address.patch
+0067-aspeed-lpc-bt.patch

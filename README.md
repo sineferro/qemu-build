@@ -68,6 +68,8 @@ message says what it changes and why.
 | `0063` | A fix to the `vfio-user-pci` client: a change of the machine's memory, such as the firmware makes at a reboot, no longer ends QEMU ("DMA mapping failed, unable to continue") if the device's server is gone |
 | `0064` | QEMU no longer aborts as it ends if the server of a `vfio-user-pci` device with `enable-migration=on` is gone: the migration object, to which the device reports that it cannot be stopped, was freed before the devices were stopped |
 | `0065` | The inputs of the Aspeed ADC: the voltage at a channel is a property of its engine, `adci[N]` of `/machine/soc/adc/engine[0]` or `engine[1]`, in microvolts, that a program outside QEMU sets over QMP. The channel then holds still and reads as that voltage against the engine's reference, whose external one is the property `vref`; one that nobody set gives another value at each read, as in 11.2.0 |
+| `0066` | A fix to `at24c-eeprom`: an EEPROM with one address byte and more than 256 bytes no longer reads from another block of 256 bytes, depending on where the last read ended. So a BMC's EEPROM can be given its content: `-device at24c-eeprom,bus=aspeed.i2c.bus.3,address=0x50,rom-size=512,address-size=1,drive=ID`, with an image of 512 bytes. On an address that the board has a device at already, as here on `ast2500-evb`, the one from the command line answers |
+| `0067` | The BT channel of the Aspeed LPC block, over which a host and its BMC exchange IPMI messages as blocks: a program outside QEMU plays the host over QMP, with the properties `bt-ctrl`, `bt-data` and `bt-intmask` of the block (`/machine/soc/lpc`), which are the host's three ports |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 | `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
@@ -463,7 +465,7 @@ details go to `logs/smoke-<tag>.log`. It checks:
 - x86_64 OVMF on q35 with a virtio-net NIC, a virtio-rng device, and IPv4 and IPv6
   PXE turned off reaches HTTP boot (`>>Start HTTP Boot over IPv4` on serial);
 - QEMU's own qtests `aspeed_gpio-test`, `aspeed_smc-test` and `aspeed_lpc-test` (arm; the last is added
-  by the KCS patch and extended by the snoop patch), `ipmi-kcs-test` (x86_64), `pcie-placeholder-test` (x86_64, added by the
+  by the KCS patch and extended by the snoop and BT patches), `ipmi-kcs-test` (x86_64), `pcie-placeholder-test` (x86_64, added by the
   PCIe placeholder patch), `xio3130-test` (x86_64, added by the switch-port link patch),
   `pcie-sriov-test` (x86_64, added by the SR-IOV load patch), `vfio-user-test` (x86_64 on Linux,
   added by the vfio-user patches, with a small server of its own),
@@ -479,8 +481,9 @@ details go to `logs/smoke-<tag>.log`. It checks:
   controller patch), `aspeed-flash-drive-test` (arm, added by the flash drive unit patch),
   `aspeed-boot-flash-test` (arm, added by the patches for writes to a write-protected flash chip and for code that runs
   from a device),
-  `aspeed-secondary-start-test` (arm, added by the AST2600 start, `SEV` and TLB flush patches) and
-  `aspeed-espi-extern-test` (arm, added by the eSPI patches);
+  `aspeed-secondary-start-test` (arm, added by the AST2600 start, `SEV` and TLB flush patches),
+  `aspeed-espi-extern-test` (arm, added by the eSPI patches) and
+  `at24c-eeprom-test` (arm, added by the EEPROM address patch);
 - `guestfwd-connect-test` (x86_64, added by the patch for `connect:`);
 - libslirp's `restrictedudptest`, `hostfwdeoftest` and `guestfwdoutsidetest`, added by the libslirp
   patches `slirp/0001`, `slirp/0002` and `slirp/0004`; `slirp/0003` adds two cases to the second. They
