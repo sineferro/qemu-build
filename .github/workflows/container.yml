@@ -45,8 +45,9 @@ jobs:
           (cd dist && sha256sum --ignore-missing -c SHA256SUMS)
           a=$(basename dist/qemu-build-*-linux-x86_64.tar.xz -linux-x86_64.tar.xz)
           echo "TAG=${a#qemu-build-}" >>"$GITHUB_ENV"
+      # ci ran this image of these archives on the release's commit. A dispatch has the Dockerfile of the branch it runs on.
       - name: build and run the image
-        if: steps.there.outputs.digest == ''
+        if: ${{ steps.there.outputs.digest == '' && github.event_name == 'workflow_dispatch' }}
         run: |
           make container IMAGE=local TAG="$TAG"
           docker run --rm --network none -v "$PWD/scripts:/scripts:ro" "local:$TAG" sh /scripts/release-check.sh /opt/qemu

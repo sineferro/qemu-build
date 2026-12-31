@@ -2,7 +2,7 @@
 
 A pinned, verified build of QEMU for emulating servers and their management controllers
 (BMCs), with a patch queue on top. It builds the x86_64, aarch64 and arm system emulators on
-Linux and macOS. This is not a QEMU project, and QEMU's maintainers do not support it.
+Linux. This is not a QEMU project, and QEMU's maintainers do not support it.
 
 It is made for [tyto](https://github.com/sineferro/tyto), a BMC simulator, which will run its
 virtual hosts and emulated controllers on it. It needs nothing from tyto and works on its own.
@@ -17,8 +17,7 @@ library: a release runs on any x86_64 or aarch64 Linux with glibc 2.34 or newer.
 | Linux x86_64 | `-linux-x86_64` | glibc 2.34 or newer |
 | Linux aarch64 | `-linux-aarch64` | glibc 2.34 or newer |
 
-There is no macOS release. `build.sh` has support for building one on Apple silicon, not yet tested in CI:
-see "macOS".
+There is no macOS release, and CI builds none. `build.sh` has steps for Apple silicon that nobody has run yet: see "macOS".
 
 ## What the patches add
 
@@ -146,10 +145,12 @@ make smoke            # rerun one step
 make functional       # optional end-to-end tests, after a build
 make package          # archives of the build and its source, in dist/
 make container        # a container image of the archive in dist/
+make check            # what CI runs, on this machine
 make pin VERSION=11.2.1
 ```
 
-The Makefile is a thin wrapper: each target but `container` runs the build.sh step of the same name.
+The Makefile is a thin wrapper: each target but `container`, `lint`,
+`test-scripts` and `check` runs the build.sh step of the same name.
 `./build.sh` takes the same steps directly, several in order
 (`./build.sh prepare configure build`). With no argument it prints usage and exits 2;
 it never starts a build by default.
@@ -198,11 +199,10 @@ directory, so a stale tree cannot be mistaken for a verified one.
 
 ### macOS
 
-No macOS archive is published, and CI has not yet built one: its macOS jobs are run by hand, and no
-runner has been free for them.
+No macOS archive is published, CI does not build one, and as far as is known nobody has: expect to have to fix something.
 
-The same steps are meant to build a macOS release, on Apple silicon (`uname -m` names the archive, so an Intel
-Mac builds `-macos-x86_64`, which CI does not build or test). The host needs Xcode's command line
+The same steps are meant to build one on Apple silicon (`uname -m` names the archive, so an Intel
+Mac builds `-macos-x86_64`). The host needs Xcode's command line
 tools, Python 3.12 or newer, which the command line tools' own is not, and from Homebrew:
 
 ```
@@ -230,7 +230,7 @@ What differs on macOS:
 - `MACOS_MIN` (13.0) is the deployment target of everything built. QEMU guards the newer macOS
   interfaces it uses, all of them in HVF, which is off, and glib needs 10.13, so nothing in the
   build asks for more. The floor is not proven yet: `smoke` checks that the binaries ask for no
-  more than 13.0, and the CI job would run a release only on its runner's macOS, not on 13.0 itself.
+  more than 13.0, and nothing runs them on 13.0 itself.
 - `smoke` swaps the ELF checks for `otool`: each binary may link only `libSystem` and the
   system's `libresolv`, `libiconv`, `libobjc` and `libutil` from `/usr/lib`, and Apple's
   frameworks under `/System/Library/Frameworks`; no binary may need a macOS newer than
@@ -239,7 +239,7 @@ What differs on macOS:
   that an object or library was built for a newer macOS, which ld links with no more than that.
 - Even headless, the binaries link Apple's AppKit and Foundation, among other frameworks: the
   static glib needs them. The list of allowed `/usr/lib` libraries is a first guess, and a system
-  library it leaves out, such as `/usr/lib/libc++.1.dylib`, fails `smoke`; the first CI run may
+  library it leaves out, such as `/usr/lib/libc++.1.dylib`, fails `smoke`; the first build may
   show one to add.
 
 The binaries are signed ad hoc by the linker, which Apple silicon requires, and nothing else:
@@ -606,41 +606,40 @@ The source of each image is the `-source` archive of the
 
 ## Continuous integration
 
-- `check`: shellcheck, the test of `scripts/image-names.sh`, the Python script's syntax, and that both patch queues
-  are complete and replay with `git am`.
-- `build`: on every pull request and push to `main`, the whole build in a Rocky Linux 9
-  container (glibc 2.34), then `smoke`, `functional` and `package`. A push to `main` keeps the
-  archives for 7 days.
-- `build-aarch64`: the same build on a GitHub arm64 runner, in the same container image.
-- `build-macos`, in the `macos` workflow: the same build on a GitHub macOS arm64 runner, with the
-  Homebrew packages above, then `smoke` and `package`. The workflow is run by hand only, and no pull
-  request or release waits for it, because GitHub often has no such runner free. It has not run yet:
-  the first run will show what macOS still needs.
-- `release-smoke-macos`, in the same workflow: the packed macOS release on a fresh runner, quarantined as a download is,
-  unpacked, the attribute removed as above, and run by `scripts/release-check.sh` against the macOS
-  list of binaries (no Linux helpers, an empty `libexec`); it skips the sandboxed run and checks
-  each binary's signature. The runner has Homebrew packages of its own, so it is `smoke`'s `otool`
-  check that shows a release needs none of them.
-- `release-smoke`: each packed Linux release, on a runner of its architecture, unpacked and run by
-  `scripts/release-check.sh` on
+The workflow `ci` runs on every pull request, at each push to it, and once for each commit that `main` gets. Its last job,
+also `ci`, judges the others and is the one check that branch protection requires. `make check` runs on your machine what
+`ci` runs on one of its own.
+
+- `lint`: shellcheck, the tests of `scripts/`, the Python script's syntax, and that both patch queues are complete and
+  replay with `git am`. It also says whether the change needs a build. A pull request needs none if it changes only
+  documentation or what publishes a release; `scripts/needs-build.sh` has the list, and any other file needs one. Then the
+  jobs below are skipped, and `ci` says that QEMU was not built. A commit on `main` is always built.
+- `functional / build`, on x86_64 and on aarch64: the whole build in a Rocky Linux 9 container (glibc 2.34), then `smoke`,
+  `functional` and `package`. Only downloads are cached, and `fetch` verifies those again. The archives of a commit on
+  `main` are kept for 90 days, for a release.
+- `functional / release`, on both: the packed release, unpacked and run by `scripts/release-check.sh` on
   Ubuntu 22.04 and Debian 13, with nothing added to their images: the release holds the binaries
   the build installs, each starts, `ast2600-evb` and `virt` run (one sandboxed, with user
   networking and `usb-redir`), and `qemu-img` writes a compressed image. Those images carry their
   own base libraries (zlib, libseccomp, libgcc_s, libstdc++), so it is `smoke`'s check that no
   binary needs a shared library but the C library's that shows a release needs nothing else.
   The script needs a POSIX shell and `diff`, which those images have; the bare Rocky Linux 9
-  image has no `diff` until `diffutils` is installed.
-- `tyto` and `parliament`, in `build` but never for a release: the projects that run on this QEMU, each in its latest
-  release, on the QEMU that this run built. `scripts/check-tyto.sh` runs a journey of tyto's: a host in a virtual
-  machine, or a management controller from its public firmware. `scripts/check-parliament.sh` builds parliament's images
-  on this one and runs their check, which boots machines in a lab. A change may break one on purpose, so branch
-  protection need not require them. Where one is red, say in the pull request what the next release of that project
-  must change.
-- `release`: on a pushed tag `<qemu version>-sineferro-<n>`, the same builds, then a draft release with
-  the Linux and source archives, their checksums and a build provenance attestation.
-- `container`, in `build`: the container image of each architecture's archive, checked by
-  `scripts/release-check.sh` and not pushed.
-- `container`, a workflow of its own: when a release is published, the image of its archives, pushed to
+  image has no `diff` until `diffutils` is installed. The container image of the archive is built and checked by the
+  same script, and not pushed.
+- `integration`, on a pull request: the projects that run on this QEMU, each in its latest release, on the QEMU that this run
+  built. `scripts/check-tyto.sh` runs journeys of tyto's: a host in a virtual machine, and management controllers from their
+  public firmware. `scripts/check-parliament.sh` builds parliament's images on this one and runs their check, which boots
+  machines in a lab. A change may break one on purpose, so `ci` does not judge it. Where one is red, say in the pull request
+  what the next release of that project must change.
+
+Two workflows publish:
+
+- `release`: on a pushed tag `<qemu version>-sineferro-<n>`, a draft release with the Linux and source archives that `ci`
+  built and tested on that commit, their checksums and a build provenance attestation. It builds nothing, and refuses a tag
+  that is not on `main` or whose commit has not passed `ci` there. So wait for `ci` on `main` before you push the tag; if
+  you did not, run the workflow again once `ci` has passed. The attestation names the run of `release`, whose summary names
+  the run of `ci` that built the archives.
+- `container`: when a release is published, the image of its archives, pushed to
   ghcr.io under the release's tag, with a build provenance attestation, which GitHub keeps. Then it puts `latest`
   on the same digest, if GitHub calls that release the latest: so not for a repair of an older line, which is
   published with "Set as the latest release" cleared. A release's image is pushed once. Run the workflow by hand, on

@@ -10,8 +10,9 @@ Open an issue before a large change. `README.md` describes how to add a patch an
   Backports keep the upstream author, trailers and commit hash.
 - Tests use generic QEMU machines and publicly released firmware only, such as OpenBMC images, fetched by hash. Firmware
   images are not committed, except the empty variable store in `firmware/`, which QEMU 11.2.0 lacks (see `README.md`).
-- `make all` and `make functional` pass before you open a pull request, on glibc 2.34, such as in the Rocky Linux 9
-  container (see `README.md`, "Build").
+- `make check` passes before you open a pull request. Beside what the build needs it takes shellcheck and jq. The build is
+  tried on glibc 2.34: in the Rocky Linux 9 container (see `README.md`, "Build") `make all functional package` will do, and
+  `make lint test-scripts fetch worktree` runs outside of it.
 
 Contributions are under the licence of the files they change: GPL-2.0-only for this repository's own files, and QEMU's
 licensing for the patches.

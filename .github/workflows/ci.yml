@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: ci
+# All that shows a change to be sound: on a pull request, at each push to it, and once for each commit that main gets. Its last
+# job, ci, is the one check that branch protection requires. A release publishes what the run on main built, and builds nothing.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+# Named, bash also fails a step for a command that fails before a pipe.
+defaults:
+  run:
+    shell: bash
+concurrency:
+  # A newer push to a pull request ends the run before it. A run on main has a group of its own, as a release needs it.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+# The name of a job begins with its group: lint builds no QEMU, and functional runs the one that is built. QEMU's own unit tests
+# are no group of their own, as the queue's are qtests, which run the emulators.
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    outputs:
+      build: ${{ steps.change.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: does the change need a build
+        id: change
+        run: scripts/needs-build.sh | tee -a "$GITHUB_OUTPUT"
+      - run: make lint
+      - run: make test-scripts
+        if: ${{ !cancelled() }}
+      # Not the build's key: its container has no zstd, so what it saves cannot be found from here.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !cancelled() }}
+        with:
+          path: dl
+          key: dl-lint-${{ hashFiles('manifest', 'keys/**') }}
+      - run: make fetch
+        if: ${{ !cancelled() }}
+        id: fetch
+      # Every patch replays with git am.
+      - run: make worktree
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+  # The whole build, tested and packed. It does not wait for lint to pass, only for its word on whether a build is needed.
+  build:
+    name: functional / build (${{ matrix.arch }})
+    needs: lint
+    if: ${{ !cancelled() && needs.lint.outputs.build == 'yes' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    # glibc 2.34, the oldest C library a release runs on: the binaries carry every other library.
+    container: docker.io/rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4
+    timeout-minutes: 90
+    steps:
+      # Before checkout, which needs git to clone; package archives the commit with git.
+      - name: build dependencies
+        run: |
+          dnf install -qy --enablerepo=crb gcc gcc-c++ make python3.12 python3.12-pip python3.12-setuptools \
+            python3.12-wheel git gnupg2 xz bzip2 patch pkgconf-pkg-config diffutils findutils binutils tar gperf
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: the checkout belongs to another user
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      # Downloads alone, which fetch verifies again. Nothing that was compiled is kept, as a release publishes what this builds.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dl
+          key: dl-build-${{ hashFiles('manifest', 'keys/**', 'patches/*-functional.patch') }}
+      # With the smoke test.
+      - run: make all JOBS="$(nproc)"
+      - run: make functional
+      - run: make package JOBS="$(nproc)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs-linux-${{ matrix.arch }}
+          path: logs
+          retention-days: 7
+      # For the jobs after this one and, from main, for a release, which needs them for as long as GitHub keeps any.
+      - name: a checksum beside each archive
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          cd dist
+          for part in "linux-$ARCH" source; do grep -e "-$part\.tar\.xz\$" SHA256SUMS >"SHA256SUMS-$part"; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: dist/*-linux-${{ matrix.arch }}*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
+      # It is the same from either machine.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ github.event_name != 'pull_request' && matrix.arch == 'x86_64' }}
+        with:
+          name: dist-source
+          path: dist/*-source*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+  # The archives on other systems than the one that built them, with nothing added to their images, and the container image as
+  # the container workflow publishes it, not pushed.
+  release:
+    name: functional / release (${{ matrix.arch }})
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: dist
+      - name: unpack
+        id: unpack
+        run: |
+          mkdir unpacked
+          tar -xJf dist/*.tar.xz -C unpacked
+          echo "release=$(echo "$PWD"/unpacked/*)" >>"$GITHUB_OUTPUT"
+      - name: on Ubuntu 22.04
+        env:
+          IMAGE: docker.io/library/ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+          RELEASE: ${{ steps.unpack.outputs.release }}
+        run: docker run --rm --network none -v "$PWD:$PWD:ro" "$IMAGE" sh "$PWD/scripts/release-check.sh" "$RELEASE"
+      - name: on Debian 13
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        env:
+          IMAGE: docker.io/library/debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
+          RELEASE: ${{ steps.unpack.outputs.release }}
+        run: docker run --rm --network none -v "$PWD:$PWD:ro" "$IMAGE" sh "$PWD/scripts/release-check.sh" "$RELEASE"
+      - name: the container image
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: |
+          make container IMAGE=local
+          docker run --rm --network none -v "$PWD/scripts:/scripts:ro" "local:$(./build.sh tag)" \
+            sh /scripts/release-check.sh /opt/qemu
+  # tyto and parliament on this QEMU. It is not among what ci needs, so it may be red. On main it would keep a release waiting.
+  integration:
+    needs: build
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.build.result == 'success' }}
+    uses: ./.github/workflows/integration.yml
+  # A job that was skipped would count as passed, so this one runs whatever became of the others, and judges each.
+  ci:
+    needs: [lint, build, release]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/verdict.sh
+        env:
+          NEEDS: ${{ toJSON(needs) }}
