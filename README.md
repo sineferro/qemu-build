@@ -73,6 +73,7 @@ message says what it changes and why.
 | `0068` | More of the eSPI controller's own rules in its qtest; the controller does not change |
 | `0069` | The TmFifo of BlueField-3, over which the card's Arm SoC has a console and a network link to its host: `-device mlxbf-tmfifo,chardev=ID,netdev=ID` on the aarch64 `virt` machine. Linux's `mlxbf-tmfifo` finds it by ACPI and gives it an `hvc` console and a network interface |
 | `0070` | The PHY of the FTGMAC100 says in its extended status register that it does 1000BASE-T, and keeps what a driver advertises of it. Without it a guest can take the link for one of 100 Mbit/s |
+| `0071` | The fans of the AST2600: `/machine/soc/pwm` has the duty cycle that a BMC gives each output, `duty[N]`, of 1000000, and whether it drives it at all, `enabled[N]`, and takes the speed at each tachometer, `rpm[N]`, over QMP. A program outside QEMU plays the fan between them |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 | `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
@@ -486,8 +487,8 @@ details go to `logs/smoke-<tag>.log`. It checks:
   from a device),
   `aspeed-secondary-start-test` (arm, added by the AST2600 start, `SEV` and TLB flush patches),
   `aspeed-espi-extern-test` (arm, added by the eSPI patches),
-  `at24c-eeprom-test` (arm, added by the EEPROM address patch) and `mlxbf-tmfifo-test` (aarch64, added by the TmFifo
-  patch);
+  `at24c-eeprom-test` (arm, added by the EEPROM address patch), `aspeed_pwm-test` (arm, added by the
+  fan patch) and `mlxbf-tmfifo-test` (aarch64, added by the TmFifo patch);
 - `guestfwd-connect-test` (x86_64, added by the patch for `connect:`);
 - libslirp's `restrictedudptest`, `hostfwdeoftest` and `guestfwdoutsidetest`, added by the libslirp
   patches `slirp/0001`, `slirp/0002` and `slirp/0004`; `slirp/0003` adds two cases to the second. They

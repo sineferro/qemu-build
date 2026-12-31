@@ -1,0 +1,646 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Thu, 31 Dec 2026 10:10:12 -0500
+Subject: [PATCH] hw/misc/aspeed_pwm: Give the AST2600 its fans
+
+The AST2600 has 16 outputs that set the speed of fans, and 16 tachometers
+that measure it. QEMU has nothing at their address, so a BMC cannot find
+out about a fan, nor anybody what the BMC wants of one: Linux reads 0 RPM
+for each fan, and firmware can take them all for broken.
+
+There is a model of the block that only stores what is written, for the
+AST1700. Let the AST2600 have it, and make it do its work. Each channel has
+three properties, by which a program outside QEMU plays the fan:
+
+- duty[0] to duty[15], read only: the part of the time that the output is
+  active, of 1000000, as QEMU's model of the Nuvoton PWM has it.
+- enabled[0] to enabled[15], read only: whether the output drives its pin.
+  Linux turns a duty of 0 into an output without a clock, which still does.
+  After a reset none does, and many a board has its fans run at full speed
+  then.
+- rpm[0] to rpm[15]: how fast the fan at the tachometer turns. It is 0
+  until it is set, which is a fan that stands still, or none.
+
+    { "execute": "qom-set", "arguments": {
+        "path": "/machine/soc/pwm", "property": "rpm[1]", "value": 6000 } }
+
+QEMU does not derive the one from the other: which fan is at which output
+and at which tachometer, and how fast it turns, is of the board. The speed
+is of the board as well, so a reset of the SoC leaves it.
+
+A tachometer counts the clocks of the AHB from one pulse to the next, over
+its divider, or from one edge to the next if it is set to both edges. A fan
+gives two pulses for each revolution, as Linux's driver has it. The clock is
+what Linux makes of the PLL and the strap of the SoC, so that a guest finds
+the speed that was set. A fan so slow that the counter would overflow is
+never measured, and reads as one that stands still.
+
+Not modelled are the interrupt at a threshold, the loopback, and the
+debouncer. The output's polarity is not in duty: it is the active part of
+the time, whichever level that is.
+
+The AST1700's block has duty and enabled as well. It has no rpm, as its clock is not
+known here. Its tachometer status reads 0 now and no longer what was
+written there.
+
+Linux's aspeed-g6-pwm-tach and clk-ast2600 drivers are the source of the
+registers and of the clock.
+---
+ hw/arm/aspeed_ast2600.c       |  13 ++
+ hw/misc/aspeed_pwm.c          | 149 ++++++++++++++++++++
+ hw/misc/aspeed_scu.c          |  20 +++
+ include/hw/misc/aspeed_pwm.h  |   7 +
+ include/hw/misc/aspeed_scu.h  |   1 +
+ tests/qtest/aspeed_pwm-test.c | 256 ++++++++++++++++++++++++++++++++++
+ tests/qtest/meson.build       |   1 +
+ 7 files changed, 447 insertions(+)
+ create mode 100644 tests/qtest/aspeed_pwm-test.c
+
+diff --git a/hw/arm/aspeed_ast2600.c b/hw/arm/aspeed_ast2600.c
+index 1c630e3..0d5421e 100644
+--- a/hw/arm/aspeed_ast2600.c
++++ b/hw/arm/aspeed_ast2600.c
+@@ -222,6 +222,8 @@ static void aspeed_soc_ast2600_init(Object *obj)
+ 
+     object_initialize_child(obj, "peci", &s->peci, TYPE_ASPEED_PECI);
+ 
++    object_initialize_child(obj, "pwm", &s->pwm, TYPE_ASPEED_PWM);
++
+     snprintf(typename, sizeof(typename), "aspeed.fmc-%s", socname);
+     object_initialize_child(obj, "fmc", &s->fmc, typename);
+ 
+@@ -626,6 +628,17 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->peci), 0,
+                        aspeed_soc_ast2600_get_irq(s, ASPEED_DEV_PECI));
+ 
++    /* PWM and fan tachometers */
++    object_property_set_link(OBJECT(&s->pwm), "scu", OBJECT(&s->scu),
++                             &error_abort);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->pwm), errp)) {
++        return;
++    }
++    aspeed_mmio_map(s->memory, SYS_BUS_DEVICE(&s->pwm), 0,
++                    sc->memmap[ASPEED_DEV_PWM]);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->pwm), 0,
++                       aspeed_soc_ast2600_get_irq(s, ASPEED_DEV_PWM));
++
+     /* PCIe Root Complex (RC) */
+     if (!aspeed_soc_ast2600_pcie_realize(dev, errp)) {
+         return;
+diff --git a/hw/misc/aspeed_pwm.c b/hw/misc/aspeed_pwm.c
+index dfb93ae..93c3a46 100644
+--- a/hw/misc/aspeed_pwm.c
++++ b/hw/misc/aspeed_pwm.c
+@@ -7,14 +7,75 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/cutils.h"
+ #include "qemu/log.h"
+ #include "qemu/error-report.h"
+ #include "hw/misc/aspeed_pwm.h"
+ #include "qapi/error.h"
++#include "qapi/qapi-builtin-type-infos.h"
++#include "qapi/visitor.h"
++#include "hw/core/qdev-properties.h"
+ #include "migration/vmstate.h"
+ 
+ #include "trace.h"
+ 
++/* The registers of a channel */
++#define PWM_CTRL                0
++#define   PWM_CTRL_CLK_ENABLE   BIT(16)
++#define   PWM_CTRL_PIN_ENABLE   BIT(12)
++#define PWM_DUTY                1
++#define TACH_CTRL               2
++#define   TACH_CTRL_ENABLE      BIT(28)
++#define   TACH_EDGE_BOTH        2
++#define TACH_STS                3
++#define   TACH_STS_UPDATED      BIT(21)
++#define   TACH_STS_MEASURED     BIT(20)
++#define   TACH_STS_VALUE_MAX    0xfffff
++#define NR_CHANNEL_REGS         4
++
++#define DUTY_MAX                1000000
++#define PULSES_PER_REVOLUTION   2
++
++/* The part of the time that the output is active, of DUTY_MAX */
++static uint32_t aspeed_pwm_duty(AspeedPWMState *s, int channel)
++{
++    const uint32_t *regs = &s->regs[channel * NR_CHANNEL_REGS];
++    uint32_t period = extract32(regs[PWM_DUTY], 24, 8) + 1;
++    uint32_t fall = MIN(extract32(regs[PWM_DUTY], 8, 8), period);
++    uint32_t rise = MIN(extract32(regs[PWM_DUTY], 0, 8), period);
++    uint32_t enabled = PWM_CTRL_CLK_ENABLE | PWM_CTRL_PIN_ENABLE;
++
++    if ((regs[PWM_CTRL] & enabled) != enabled) {
++        return 0;
++    }
++    /* It never falls if both are at the same point */
++    return (fall > rise ? fall - rise : period - rise + fall) *
++           (uint64_t)DUTY_MAX / period;
++}
++
++/* The clocks from one edge of the fan's signal to the next, divided */
++static uint32_t aspeed_pwm_tach_status(AspeedPWMState *s, int channel)
++{
++    uint32_t ctrl = s->regs[channel * NR_CHANNEL_REGS + TACH_CTRL];
++    uint32_t edges = PULSES_PER_REVOLUTION;
++    uint64_t count;
++
++    if (!(ctrl & TACH_CTRL_ENABLE) || !s->rpm[channel]) {
++        return 0;
++    }
++    if (extract32(ctrl, 24, 2) == TACH_EDGE_BOTH) {
++        edges *= 2;
++    }
++    count = 60ULL * aspeed_2600_scu_get_ahb_freq(s->scu) /
++            ((uint64_t)s->rpm[channel] * edges);
++    count >>= 2 * extract32(ctrl, 20, 4);
++    if (count > TACH_STS_VALUE_MAX) {
++        return 0;
++    }
++    return TACH_STS_MEASURED | TACH_STS_UPDATED | count;
++}
++
+ static uint64_t aspeed_pwm_read(void *opaque, hwaddr addr,
+                                      unsigned int size)
+ {
+@@ -27,6 +88,9 @@ static uint64_t aspeed_pwm_read(void *opaque, hwaddr addr,
+         qemu_log_mask(LOG_GUEST_ERROR,
+                       "%s: Out-of-bounds read at offset 0x%" HWADDR_PRIx "\n",
+                       __func__, addr << 2);
++    } else if (addr < ASPEED_PWM_NR_CHANNELS * NR_CHANNEL_REGS &&
++               addr % NR_CHANNEL_REGS == TACH_STS) {
++        val = aspeed_pwm_tach_status(s, addr / NR_CHANNEL_REGS);
+     } else {
+         val = s->regs[addr];
+     }
+@@ -72,10 +136,57 @@ static void aspeed_pwm_reset_hold(Object *obj, ResetType type)
+     memset(s->regs, 0, sizeof(s->regs));
+ }
+ 
++static void aspeed_pwm_get_duty(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    uint32_t duty = aspeed_pwm_duty(ASPEED_PWM(obj), (uintptr_t)opaque);
++
++    visit_type_uint32(v, name, &duty, errp);
++}
++
++static void aspeed_pwm_get_enabled(Object *obj, Visitor *v, const char *name,
++                                   void *opaque, Error **errp)
++{
++    uintptr_t reg = (uintptr_t)opaque * NR_CHANNEL_REGS + PWM_CTRL;
++    bool enabled = ASPEED_PWM(obj)->regs[reg] & PWM_CTRL_PIN_ENABLE;
++
++    visit_type_bool(v, name, &enabled, errp);
++}
++
++static void aspeed_pwm_get_rpm(Object *obj, Visitor *v, const char *name,
++                               void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &ASPEED_PWM(obj)->rpm[(uintptr_t)opaque], errp);
++}
++
++static void aspeed_pwm_set_rpm(Object *obj, Visitor *v, const char *name,
++                               void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &ASPEED_PWM(obj)->rpm[(uintptr_t)opaque], errp);
++}
++
+ static void aspeed_pwm_realize(DeviceState *dev, Error **errp)
+ {
+     AspeedPWMState *s = ASPEED_PWM(dev);
+     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++    uintptr_t i;
++
++    for (i = 0; i < ASPEED_PWM_NR_CHANNELS; i++) {
++        g_autofree char *duty = g_strdup_printf("duty[%d]", (int)i);
++        g_autofree char *enabled = g_strdup_printf("enabled[%d]", (int)i);
++        g_autofree char *rpm = g_strdup_printf("rpm[%d]", (int)i);
++
++        object_property_add(OBJECT(s), duty, "uint32", &uint32_type_info,
++                            aspeed_pwm_get_duty, NULL, NULL, (void *)i);
++        object_property_add(OBJECT(s), enabled, "bool", &bool_type_info,
++                            aspeed_pwm_get_enabled, NULL, NULL, (void *)i);
++        /* Without a clock there is no telling what a tachometer counts */
++        if (s->scu) {
++            object_property_add(OBJECT(s), rpm, "uint32", &uint32_type_info,
++                                aspeed_pwm_get_rpm, aspeed_pwm_set_rpm, NULL,
++                                (void *)i);
++        }
++    }
+ 
+     sysbus_init_irq(sbd, &s->irq);
+ 
+@@ -85,16 +196,53 @@ static void aspeed_pwm_realize(DeviceState *dev, Error **errp)
+     sysbus_init_mmio(sbd, &s->iomem);
+ }
+ 
++static bool aspeed_pwm_rpm_needed(void *opaque)
++{
++    AspeedPWMState *s = opaque;
++
++    return !buffer_is_zero(s->rpm, sizeof(s->rpm));
++}
++
++static const VMStateDescription vmstate_aspeed_pwm_rpm = {
++    .name = TYPE_ASPEED_PWM "/rpm",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = aspeed_pwm_rpm_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(rpm, AspeedPWMState, ASPEED_PWM_NR_CHANNELS),
++        VMSTATE_END_OF_LIST(),
++    }
++};
++
++static int aspeed_pwm_pre_load(void *opaque)
++{
++    AspeedPWMState *s = opaque;
++
++    /* No subsection comes if all of them stand still */
++    memset(s->rpm, 0, sizeof(s->rpm));
++    return 0;
++}
++
+ static const VMStateDescription vmstate_aspeed_pwm = {
+     .name = TYPE_ASPEED_PWM,
+     .version_id = 1,
+     .minimum_version_id = 1,
++    .pre_load = aspeed_pwm_pre_load,
+     .fields = (VMStateField[]) {
+         VMSTATE_UINT32_ARRAY(regs, AspeedPWMState, ASPEED_PWM_NR_REGS),
+         VMSTATE_END_OF_LIST(),
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_aspeed_pwm_rpm,
++        NULL
+     }
+ };
+ 
++static const Property aspeed_pwm_properties[] = {
++    DEFINE_PROP_LINK("scu", AspeedPWMState, scu, TYPE_ASPEED_SCU,
++                     AspeedSCUState *),
++};
++
+ static void aspeed_pwm_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+@@ -104,6 +252,7 @@ static void aspeed_pwm_class_init(ObjectClass *klass, const void *data)
+     rc->phases.hold = aspeed_pwm_reset_hold;
+     dc->desc = "Aspeed PWM Controller";
+     dc->vmsd = &vmstate_aspeed_pwm;
++    device_class_set_props(dc, aspeed_pwm_properties);
+ }
+ 
+ static const TypeInfo aspeed_pwm_types[] = {
+diff --git a/hw/misc/aspeed_scu.c b/hw/misc/aspeed_scu.c
+index c0dde28..bfe061a 100644
+--- a/hw/misc/aspeed_scu.c
++++ b/hw/misc/aspeed_scu.c
+@@ -293,6 +293,26 @@ static uint32_t aspeed_2600_scu_get_apb_freq(AspeedSCUState *s)
+         / asc->apb_divider;
+ }
+ 
++/* Of revision A1 and later */
++uint32_t aspeed_2600_scu_get_ahb_freq(AspeedSCUState *s)
++{
++    static const uint8_t ahb200_div[] = { 3, 4, 3, 4 };
++    static const uint8_t ahb_div[2][4] = { { 0, 2, 3, 4 }, { 0, 4, 6, 8 } };
++    AspeedSCUClass *asc = ASPEED_SCU_GET_CLASS(s);
++    uint32_t hpll = asc->calc_hpll(s, s->regs[AST2600_HPLL_PARAM]);
++    uint32_t strap = s->regs[AST2600_HW_STRAP1];
++    bool axi_is_hpll = extract32(strap, 16, 1);
++    uint32_t ratio = extract32(strap, 11, 2);
++    uint32_t div;
++
++    if (ratio) {
++        div = ahb_div[axi_is_hpll][ratio];
++    } else {
++        div = ahb200_div[extract32(strap, 8, 2)] * (axi_is_hpll ? 2 : 1);
++    }
++    return hpll / (div * (axi_is_hpll ? 1 : 2));
++}
++
+ static uint32_t aspeed_1030_scu_get_apb_freq(AspeedSCUState *s)
+ {
+     AspeedSCUClass *asc = ASPEED_SCU_GET_CLASS(s);
+diff --git a/include/hw/misc/aspeed_pwm.h b/include/hw/misc/aspeed_pwm.h
+index f4104ad..7782f3d 100644
+--- a/include/hw/misc/aspeed_pwm.h
++++ b/include/hw/misc/aspeed_pwm.h
+@@ -10,11 +10,13 @@
+ #define ASPEED_PWM_H
+ 
+ #include "hw/core/sysbus.h"
++#include "hw/misc/aspeed_scu.h"
+ 
+ #define TYPE_ASPEED_PWM "aspeed.pwm"
+ #define ASPEED_PWM(obj) OBJECT_CHECK(AspeedPWMState, (obj), TYPE_ASPEED_PWM)
+ 
+ #define ASPEED_PWM_NR_REGS (0x10C >> 2)
++#define ASPEED_PWM_NR_CHANNELS 16
+ 
+ typedef struct AspeedPWMState {
+     /* <private> */
+@@ -25,6 +27,11 @@ typedef struct AspeedPWMState {
+     qemu_irq irq;
+ 
+     uint32_t regs[ASPEED_PWM_NR_REGS];
++
++    /* Its clock is what the tachometers count */
++    AspeedSCUState *scu;
++    /* How fast the fan at each tachometer turns */
++    uint32_t rpm[ASPEED_PWM_NR_CHANNELS];
+ } AspeedPWMState;
+ 
+ #endif /* _ASPEED_PWM_H_ */
+diff --git a/include/hw/misc/aspeed_scu.h b/include/hw/misc/aspeed_scu.h
+index d46295c..d9ac80f 100644
+--- a/include/hw/misc/aspeed_scu.h
++++ b/include/hw/misc/aspeed_scu.h
+@@ -79,6 +79,7 @@ struct AspeedSCUClass {
+ #define ASPEED_SCU_PROT_KEY      0x1688A8A8
+ 
+ uint32_t aspeed_scu_get_apb_freq(AspeedSCUState *s);
++uint32_t aspeed_2600_scu_get_ahb_freq(AspeedSCUState *s);
+ 
+ /*
+  * Extracted from Aspeed SDK v00.03.21. Fixes and extra definitions
+diff --git a/tests/qtest/aspeed_pwm-test.c b/tests/qtest/aspeed_pwm-test.c
+new file mode 100644
+index 0000000..c60c420
+--- /dev/null
++++ b/tests/qtest/aspeed_pwm-test.c
+@@ -0,0 +1,256 @@
++/*
++ * QTest testcase for the fan outputs and tachometers of the Aspeed AST2600
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "qobject/qdict.h"
++
++#define PWM_PATH            "/machine/soc/pwm"
++#define PWM_BASE            0x1e610000
++#define PWM_CTRL(n)         (PWM_BASE + (n) * 0x10)
++#define   CLK_ENABLE        (1u << 16)
++#define   PIN_ENABLE        (1u << 12)
++#define PWM_DUTY(n)         (PWM_BASE + (n) * 0x10 + 0x4)
++#define TACH_CTRL(n)        (PWM_BASE + (n) * 0x10 + 0x8)
++#define   TACH_ENABLE       (1u << 28)
++#define   TACH_BOTH         (2u << 24)
++#define   TACH_DIV(n)       ((uint32_t)(n) << 20)
++#define TACH_STS(n)         (PWM_BASE + (n) * 0x10 + 0xc)
++#define   MEASURED          (1u << 21 | 1u << 20)
++#define CHANNELS            16
++
++#define SCU_BASE            0x1e6e2000
++#define SCU_KEY             0x1688a8a8
++#define SCU_HPLL            (SCU_BASE + 0x200)
++#define SCU_STRAP1          (SCU_BASE + 0x500)
++#define SCU_STRAP1_CLEAR    (SCU_BASE + 0x504)
++
++/* The divider that Linux has: 4^5 */
++#define TACH_LINUX          (TACH_ENABLE | TACH_DIV(5))
++
++static void set_rpm(QTestState *s, int channel, uint32_t rpm)
++{
++    g_autofree char *name = g_strdup_printf("rpm[%d]", channel);
++
++    qtest_qmp_assert_success(s, "{ 'execute': 'qom-set', 'arguments': "
++                             "{ 'path': %s, 'property': %s, 'value': %u } }",
++                             PWM_PATH, name, rpm);
++}
++
++static uint32_t get(QTestState *s, const char *what, int channel)
++{
++    g_autofree char *name = g_strdup_printf("%s[%d]", what, channel);
++    QDict *r = qtest_qmp(s, "{ 'execute': 'qom-get', 'arguments': "
++                         "{ 'path': %s, 'property': %s } }", PWM_PATH, name);
++    uint32_t value;
++
++    g_assert_true(qdict_haskey(r, "return"));
++    value = qdict_get_int(r, "return");
++    qobject_unref(r);
++    return value;
++}
++
++static bool enabled(QTestState *s, int channel)
++{
++    g_autofree char *name = g_strdup_printf("enabled[%d]", channel);
++    QDict *r = qtest_qmp(s, "{ 'execute': 'qom-get', 'arguments': "
++                         "{ 'path': %s, 'property': %s } }", PWM_PATH, name);
++    bool value = qdict_get_bool(r, "return");
++
++    qobject_unref(r);
++    return value;
++}
++
++static void test_duty(void)
++{
++    static const struct {
++        uint32_t ctrl;
++        uint32_t duty;
++        uint32_t want;
++    } cases[] = {
++        /* Half of 256 steps, and one of them */
++        { CLK_ENABLE | PIN_ENABLE, 0xff008000, 500000 },
++        { CLK_ENABLE | PIN_ENABLE, 0xff000100, 3906 },
++        /* The other fields of the control register do not matter */
++        { CLK_ENABLE | PIN_ENABLE | 0x500, 0xff008000, 500000 },
++        /* Falls where it rises, so it does not */
++        { CLK_ENABLE | PIN_ENABLE, 0xff000000, 1000000 },
++        { CLK_ENABLE | PIN_ENABLE, 0xff004040, 1000000 },
++        /* Rises later, also than it falls */
++        { CLK_ENABLE | PIN_ENABLE, 0xff00c040, 500000 },
++        { CLK_ENABLE | PIN_ENABLE, 0xff0040c0, 500000 },
++        /* A shorter period, and points after its end */
++        { CLK_ENABLE | PIN_ENABLE, 0x63001900, 250000 },
++        { CLK_ENABLE | PIN_ENABLE, 0x6300ff00, 1000000 },
++        { CLK_ENABLE | PIN_ENABLE, 0x6300ff32, 500000 },
++        /* Off */
++        { CLK_ENABLE, 0xff008000, 0 },
++        { PIN_ENABLE, 0xff008000, 0 },
++    };
++    QTestState *s = qtest_init("-machine ast2600-evb");
++    int i;
++
++    for (i = 0; i < CHANNELS; i++) {
++        g_assert_cmpuint(get(s, "duty", i), ==, 0);
++        g_assert_false(enabled(s, i));
++    }
++    for (i = 0; i < ARRAY_SIZE(cases); i++) {
++        qtest_writel(s, PWM_CTRL(i), cases[i].ctrl);
++        qtest_writel(s, PWM_DUTY(i), cases[i].duty);
++        g_assert_cmphex(qtest_readl(s, PWM_DUTY(i)), ==, cases[i].duty);
++    }
++    for (i = 0; i < ARRAY_SIZE(cases); i++) {
++        g_assert_cmpuint(get(s, "duty", i), ==, cases[i].want);
++        /* Also without a clock, which is how Linux drives it at 0 */
++        g_assert_cmpint(enabled(s, i), ==, !!(cases[i].ctrl & PIN_ENABLE));
++    }
++    qtest_system_reset(s);
++    g_assert_false(enabled(s, 0));
++    qtest_quit(s);
++}
++
++/* The clock is 200 MHz: 1200 MHz of the PLL, by 2 and by 3 */
++static void test_tach(void)
++{
++    QTestState *s = qtest_init("-machine ast2600-evb");
++    int i;
++
++    for (i = 0; i < CHANNELS; i++) {
++        qtest_writel(s, TACH_CTRL(i), TACH_LINUX);
++        g_assert_cmphex(qtest_readl(s, TACH_STS(i)), ==, 0);
++        set_rpm(s, i, 6000 + i * 1000);
++    }
++    for (i = 0; i < CHANNELS; i++) {
++        g_assert_cmphex(qtest_readl(s, TACH_STS(i)), ==,
++                        MEASURED | 6000000 / (6 + i) / 1024);
++        g_assert_cmpuint(get(s, "rpm", i), ==, 6000 + i * 1000);
++    }
++
++    /* It is the fan's, and not for the SoC to write */
++    qtest_writel(s, TACH_STS(0), 0);
++    g_assert_cmphex(qtest_readl(s, TACH_STS(0)), ==, MEASURED | 976);
++    /* From one edge to the next is half as long as from one pulse */
++    qtest_writel(s, TACH_CTRL(0), TACH_LINUX | TACH_BOTH);
++    g_assert_cmphex(qtest_readl(s, TACH_STS(0)), ==, MEASURED | 488);
++    qtest_writel(s, TACH_CTRL(0), TACH_ENABLE | TACH_DIV(1));
++    g_assert_cmphex(qtest_readl(s, TACH_STS(0)), ==, MEASURED | 250000);
++    /* More than the counter holds, so the measurement never ends */
++    qtest_writel(s, TACH_CTRL(0), TACH_ENABLE);
++    set_rpm(s, 0, 5722);
++    g_assert_cmphex(qtest_readl(s, TACH_STS(0)), ==, 0);
++    set_rpm(s, 0, 5723);
++    g_assert_cmphex(qtest_readl(s, TACH_STS(0)), ==, MEASURED | 1048401);
++    qtest_writel(s, TACH_CTRL(0), TACH_DIV(5));
++    g_assert_cmphex(qtest_readl(s, TACH_STS(0)), ==, 0);
++
++    /* A fan that stops, and one that a reset of the SoC does not stop */
++    set_rpm(s, 1, 0);
++    g_assert_cmphex(qtest_readl(s, TACH_STS(1)), ==, 0);
++    qtest_system_reset(s);
++    g_assert_cmphex(qtest_readl(s, TACH_CTRL(2)), ==, 0);
++    qtest_writel(s, TACH_CTRL(2), TACH_LINUX);
++    g_assert_cmphex(qtest_readl(s, TACH_STS(2)), ==, MEASURED | 732);
++    qtest_quit(s);
++}
++
++/* The clock is what Linux makes of the strap and of the PLL */
++static void test_clock(void)
++{
++    static const struct {
++        uint32_t strap;
++        uint32_t mhz;
++    } clocks[] = {
++        { 0, 200 }, { 1u << 8, 150 }, { 2u << 8, 200 }, { 3u << 8, 150 },
++        { 1u << 11, 300 }, { 2u << 11, 200 }, { 3u << 11, 150 },
++        { 1u << 16, 200 }, { 1u << 16 | 1u << 8, 150 },
++        { 1u << 16 | 1u << 11, 300 }, { 1u << 16 | 2u << 11, 200 },
++        { 1u << 16 | 3u << 11, 150 },
++    };
++    QTestState *s = qtest_init("-machine ast2600-evb");
++    int i;
++
++    qtest_writel(s, SCU_BASE, SCU_KEY);
++    qtest_writel(s, TACH_CTRL(0), TACH_ENABLE | TACH_DIV(2));
++    set_rpm(s, 0, 3000);
++    for (i = 0; i < ARRAY_SIZE(clocks); i++) {
++        qtest_writel(s, SCU_STRAP1_CLEAR, 1u << 16 | 3u << 11 | 3u << 8);
++        qtest_writel(s, SCU_STRAP1, clocks[i].strap);
++        g_assert_cmphex(qtest_readl(s, TACH_STS(0)), ==,
++                        MEASURED | clocks[i].mhz * 10000 / 16);
++    }
++    /* 25 MHz by (0x77 + 1) / (2 + 1) */
++    qtest_writel(s, SCU_STRAP1_CLEAR, 1u << 16 | 3u << 11 | 3u << 8);
++    qtest_writel(s, SCU_HPLL, 0x10004077);
++    g_assert_cmphex(qtest_readl(s, TACH_STS(0)), ==,
++                    MEASURED | 1666666 / 16);
++    qtest_quit(s);
++}
++
++static void migrate(QTestState *s, const char *uri)
++{
++    bool done;
++
++    qtest_qmp_assert_success(s, "{ 'execute': 'migrate', "
++                             "'arguments': { 'uri': %s } }", uri);
++    do {
++        QDict *r = qtest_qmp(s, "{ 'execute': 'query-migrate' }");
++        const char *status = qdict_get_try_str(qdict_get_qdict(r, "return"),
++                                               "status");
++
++        g_assert_cmpstr(status, !=, "failed");
++        done = !g_strcmp0(status, "completed");
++        qobject_unref(r);
++        g_usleep(1000);
++    } while (!done);
++}
++
++static void test_migration(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("aspeed-pwm-XXXXXX", NULL);
++    g_autofree char *file = g_strdup_printf("%s/state", dir);
++    g_autofree char *uri = g_strdup_printf("file:%s", file);
++    QTestState *s = qtest_init("-machine ast2600-evb");
++
++    qtest_writel(s, TACH_CTRL(15), TACH_LINUX);
++    set_rpm(s, 15, 6000);
++    migrate(s, uri);
++    qtest_quit(s);
++
++    s = qtest_init("-machine ast2600-evb -incoming defer");
++    qtest_qmp_assert_success(s, "{ 'execute': 'migrate-incoming', "
++                             "'arguments': { 'uri': %s } }", uri);
++    qtest_qmp_eventwait(s, "RESUME");
++    g_assert_cmpuint(get(s, "rpm", 15), ==, 6000);
++    g_assert_cmphex(qtest_readl(s, TACH_STS(15)), ==, MEASURED | 976);
++    qtest_quit(s);
++
++    /* Fans that stand still do so there too, whatever they did before */
++    s = qtest_init("-machine ast2600-evb");
++    migrate(s, uri);
++    qtest_quit(s);
++    s = qtest_init("-machine ast2600-evb -incoming defer");
++    set_rpm(s, 1, 6000);
++    qtest_qmp_assert_success(s, "{ 'execute': 'migrate-incoming', "
++                             "'arguments': { 'uri': %s } }", uri);
++    qtest_qmp_eventwait(s, "RESUME");
++    g_assert_cmpuint(get(s, "rpm", 1), ==, 0);
++    qtest_quit(s);
++
++    unlink(file);
++    rmdir(dir);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    qtest_add_func("/ast2600/pwm/duty", test_duty);
++    qtest_add_func("/ast2600/pwm/tach", test_tach);
++    qtest_add_func("/ast2600/pwm/clock", test_clock);
++    qtest_add_func("/ast2600/pwm/migration", test_migration);
++
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 8894d09..c075cac 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -250,6 +250,7 @@ qtests_npcm8xx = \
+ qtests_aspeed = \
+   ['aspeed-acry-test',
+    'aspeed_adc-test',
++   'aspeed_pwm-test',
+    'aspeed-boot-flash-test',
+    'aspeed-emmc-test',
+    'aspeed-espi-extern-test',
