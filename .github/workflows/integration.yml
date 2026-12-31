@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0-only
 name: integration
-# The projects that run on this QEMU, each in its latest release, on the QEMU that the run of ci built, which calls this for a
-# pull request. A build is too long to have a second one here. A change may break one of them on purpose, so ci does not judge
-# it, branch protection does not require it, and no release waits for it. Red says what the next release of that project must
-# change.
+# The projects that run on this QEMU, each in its latest release, on the QEMU that a run of ci built, as a build is too long to
+# have a second one here. For a pull request ci calls this. For a commit on main it runs by itself, once ci has passed there, so
+# that ci is not red for it and no release waits for it. A change may break one of them on purpose, so ci does not judge it, and
+# branch protection does not require it. Red says what the next release of that project must change.
 on:
   workflow_call:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
 permissions:
+  actions: read # the archives of another run
   contents: read
 # Named, bash also fails a step for a command that fails before a pipe.
 defaults:
@@ -17,6 +22,9 @@ jobs:
   # longest, so the short ones go beside it, one after another, and nothing beside cpld, whose controller asks for the most.
   tyto:
     name: "tyto: ${{ matrix.machine }}"
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     strategy:
@@ -31,6 +39,8 @@ jobs:
             journeys: cpld host
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - name: the latest release of tyto
         id: latest
         env:
@@ -52,6 +62,8 @@ jobs:
         with:
           name: dist-linux-x86_64
           path: dist
+          run-id: ${{ github.event.workflow_run.id || github.run_id }}
+          github-token: ${{ github.token }}
       - name: unpack
         run: mkdir qemu && tar -xJf dist/*-linux-x86_64.tar.xz -C qemu --strip-components=1
       # Where the runner offers the host's virtualisation, the guest runs on it; without, it runs emulated.
@@ -65,10 +77,15 @@ jobs:
           scripts/check-tyto.sh tyto qemu $JOURNEYS
   # parliament's images built on this one, and its own check of them, which boots machines in a lab.
   parliament:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - name: the latest release of parliament
         id: latest
         env:
@@ -90,6 +107,8 @@ jobs:
         with:
           name: dist-linux-x86_64
           path: dist
+          run-id: ${{ github.event.workflow_run.id || github.run_id }}
+          github-token: ${{ github.token }}
       - name: its images, and labs of them
         run: |
           make container IMAGE=local
