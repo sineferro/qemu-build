@@ -669,7 +669,7 @@ vvfat_shows_a_directory() {
 		grep -aq 'CIDATA' "$ST/seed.raw" && grep -aq 'instance-id: smoke' "$ST/seed.raw"
 }
 
-version_is() { "$1" --version | head -n 1 | grep -q "version $QEMU_VERSION"; }
+version_is() { "$1" --version | head -n 1 | grep "version $QEMU_VERSION" >/dev/null; }
 
 arm_runs() {
 	qmp_script | timeout 60 "$OUT/bin/qemu-system-arm" -M ast2600-evb -display none -serial null \
@@ -774,14 +774,17 @@ do_smoke() {
 		check "aarch64 machines" has_lines "$ST/a64-mach" '^virt ' '^ast2600-evb '
 		check "arm devices" has_lines "$ST/arm-dev" '"tmp105"' '"at24c-eeprom"' '"emc1413"' '"usb-net"' \
 			'"usb-redir"' '"aspeed.udc-gadget"' '"i2c-extern"' \
-			'"i2c-extern-controller"' '"espi-extern"'
+			'"i2c-extern-controller"' '"espi-extern"' '"ssi-extern"'
 		check "arm machines" has_lines "$ST/arm-mach" '^ast2600-evb '
 		check "arm ast2600-evb runs with no image (QMP status, registers)" arm_runs
 		check "x86_64 OVMF reaches HTTP boot on user networking" ovmf_http_boot
 		check "arm ast2600-evb realizes usb-redir on EHCI1 and the UDC gadget on EHCI2" arm_usb_redir
+		check "qtest arm aspeed_adc-test" qtest arm arm aspeed_adc-test
+		check "qtest arm aspeed_pwm-test" qtest arm arm aspeed_pwm-test
 		check "qtest arm aspeed_gpio-test" qtest arm arm aspeed_gpio-test
 		check "qtest arm aspeed_smc-test" qtest arm arm aspeed_smc-test
 		check "qtest arm aspeed_lpc-test" qtest arm arm aspeed_lpc-test
+		check "qtest arm at24c-eeprom-test" qtest arm arm at24c-eeprom-test
 		check "qtest arm usb-net-test" qtest arm arm usb-net-test
 		check "qtest arm aspeed-udc-test" qtest arm arm aspeed-udc-test
 		check "qtest arm aspeed-udc-mmio-test" qtest arm arm aspeed-udc-mmio-test
@@ -793,6 +796,7 @@ do_smoke() {
 		check "qtest arm aspeed-ftgmac100-test" qtest arm arm aspeed-ftgmac100-test
 		check "qtest arm aspeed-i2c-extern-test" qtest arm arm aspeed-i2c-extern-test
 		check "qtest arm aspeed-i2c-extern-controller-test" qtest arm arm aspeed-i2c-extern-controller-test
+		check "qtest arm aspeed-ssi-extern-test" qtest arm arm aspeed-ssi-extern-test
 		check "qtest arm aspeed-flash-drive-test" qtest arm arm aspeed-flash-drive-test
 		check "qtest arm aspeed-boot-flash-test" qtest arm arm aspeed-boot-flash-test
 		check "qtest arm aspeed-secondary-start-test" qtest arm arm aspeed-secondary-start-test
@@ -806,6 +810,7 @@ do_smoke() {
 		check "qtest x86_64 xio3130-test" qtest x86_64 x86_64 xio3130-test
 		check "qtest aarch64 smbios-ep-test" qtest aarch64 aarch64 smbios-ep-test
 		check "qtest aarch64 smbios-ipmi-test" qtest aarch64 aarch64 smbios-ipmi-test
+		check "qtest aarch64 mlxbf-tmfifo-test" qtest aarch64 aarch64 mlxbf-tmfifo-test
 		check "qtest x86_64 guestfwd-connect-test" qtest x86_64 x86_64 guestfwd-connect-test
 		check "libslirp restrictedudptest" slirp_test restrictedudptest
 		check "libslirp hostfwdeoftest" slirp_test hostfwdeoftest
@@ -962,7 +967,7 @@ do_package() {
 	for b in x86_64 aarch64 arm; do
 		dirs=$("$PT/moved/$name-$PLATFORM/bin/qemu-system-$b" -L help)
 		case $dirs in *"$OUT"*) die "the moved qemu-system-$b looks for firmware in $OUT" ;; esac
-		echo "$dirs" | grep -q "^$PT/moved/.*/share/qemu\$" || die "the moved qemu-system-$b does not find its firmware"
+		echo "$dirs" | grep "^$PT/moved/.*/share/qemu\$" >/dev/null || die "the moved qemu-system-$b does not find its firmware"
 	done
 	rm -rf "$PT"
 	cat dist/SHA256SUMS

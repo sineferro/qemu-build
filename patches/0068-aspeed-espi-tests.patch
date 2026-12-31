@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Thu, 31 Dec 2026 09:42:24 -0500
+Subject: [PATCH] tests/qtest: Test more of what the eSPI controller keeps to
+ itself
+
+The test of the AST2600's eSPI controller passes with a controller that
+does any of the following, so a later change could bring it in unseen:
+
+- The firmware drives its wires, or starts its boot wires, while the bus
+  is in reset; the GPIO wires of the host outlive a reset of the bus.
+- The firmware writes the host's configuration registers.
+- The host selects a size of 0 for a request or an OOB message, or sets
+  bits of the general register that are not its own.
+- A group changes GPIO wires that it does not call valid, or a wire of an
+  index that has none in that place.
+- The firmware reads the host's level of a GPIO wire that it drives
+  itself, changes wires that it does not drive, or goes on telling the
+  host a level that it drives no more.
+- A wire event that is not enabled raises the interrupt.
+- The end of PLTRST# resets the peripheral channel, as its start does.
+
+Check each of them. The controller itself does not change.
+---
+ tests/qtest/aspeed-espi-extern-test.c | 60 +++++++++++++++++++++++++++
+ 1 file changed, 60 insertions(+)
+
+diff --git a/tests/qtest/aspeed-espi-extern-test.c b/tests/qtest/aspeed-espi-extern-test.c
+index f3b942f..461977c 100644
+--- a/tests/qtest/aspeed-espi-extern-test.c
++++ b/tests/qtest/aspeed-espi-extern-test.c
+@@ -387,6 +387,14 @@ static void test_alone(void)
+     g_assert_cmphex(reg_read(&l, CH1_CONF), ==, 0x3f00);
+     reg_write(&l, CTRL, WIRES_RDY);
+     g_assert_cmphex(reg_read(&l, CH1_CONF), ==, 0x3f00);
++
++    /* The wires keep their idle levels, whatever the firmware writes */
++    g_assert_cmphex(reg_read(&l, SYSEVT), ==, SYSEVT_IDLE);
++    reg_write(&l, SYSEVT, 0);
++    g_assert_cmphex(reg_read(&l, SYSEVT), ==, SYSEVT_IDLE);
++    reg_write(&l, GPIO_DIR, 0xf);
++    reg_write(&l, GPIO_VAL, 0xf);
++    g_assert_cmphex(reg_read(&l, GPIO_VAL), ==, 0);
+     link_close(&l);
+ }
+ 
+@@ -439,6 +447,9 @@ static void test_config(void)
+     peer_config(&l, 0x20, ~0u);
+     g_assert_cmphex(peer_state(&l, WIRES), ==, 0x3f3f01);
+     g_assert_cmphex(reg_read(&l, CH1_CONF), ==, 0x3f3f01);
++    /* It is the host's to write */
++    reg_write(&l, CH1_CONF, 0);
++    g_assert_cmphex(reg_read(&l, CH1_CONF), ==, 0x3f3f01);
+ 
+     /* The firmware is ready later, and QEMU says so */
+     reg_write(&l, CTRL, WIRES_RDY);
+@@ -456,6 +467,14 @@ static void test_config(void)
+     /* Nor is a payload of 512 bytes */
+     peer_config(&l, 0x10, 0x1401);
+     g_assert_cmphex(peer_state(&l, PERIPHERAL), ==, 0x1131);
++    /* nor a size of 0, for reads and for messages */
++    peer_config(&l, 0x10, 0x0101);
++    g_assert_cmphex(peer_state(&l, PERIPHERAL), ==, 0x1131);
++    peer_config(&l, 0x30, 0x0001);
++    g_assert_cmphex(peer_state(&l, OOB), ==, 0x0130);
++    /* A bit that is not the host's stays as it is */
++    peer_config(&l, 0x08, 0x08400100);
++    g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x0b4c000f);
+ 
+     peer_reset(&l, false);
+     g_assert_cmphex(peer_state(&l, GENERAL), ==, 0x030c000f);
+@@ -489,6 +508,15 @@ static void test_wires_in(void)
+     g_assert_cmphex(reg_read(&l, SYSEVT) & 7, ==, 0);
+     g_assert_false(irq(&l));
+ 
++    /* An event that is not enabled, and a wire that is not there */
++    peer_wires(&l, 0x02, 0x44);
++    peer_wires(&l, 0x02, 0xc8);
++    g_assert_cmphex(reg_read(&l, SYSEVT) & 0xf, ==, 0);
++    g_assert_cmphex(reg_read(&l, SYSEVT_STS), ==, 4);
++    g_assert_false(irq(&l));
++    g_assert_cmphex(reg_read(&l, INT_STS), ==, 0);
++    reg_write(&l, SYSEVT_STS, 4);
++
+     /* Both edges */
+     peer_wires(&l, 0x03, 0x22);
+     g_assert_true(irq(&l));
+@@ -567,6 +595,35 @@ static void test_gpio(void)
+     peer_wires(&l, 135, 0x88);
+     g_assert_true(irq(&l));
+     g_assert_cmphex(reg_read(&l, GPIO_VAL), ==, 0x800000f0);
++
++    /* Wires that a group does not call valid stay as they are */
++    peer_wires(&l, 135, 0x10);
++    g_assert_cmphex(reg_read(&l, GPIO_VAL), ==, 0x800000f0);
++
++    /* What the host put on a wire shows once the firmware lets go of it */
++    reg_write(&l, GPIO_DIR, 0x3f);
++    peer_expect(&l, 'V');
++    /* and what the firmware drove is not told any more */
++    g_assert_cmphex(peer_group(&l, 128), ==, 0xf0);
++    g_assert_cmphex(peer_group(&l, 129), ==, 0x33);
++    g_assert_cmphex(reg_read(&l, GPIO_VAL), ==, 0x800000f0);
++    /* A group without valid wires is not sent, so nothing tells of this */
++    reg_write(&l, GPIO_DIR, 0x0f);
++    g_assert_cmphex(reg_read(&l, GPIO_VAL), ==, 0x800000f0);
++    reg_write(&l, GPIO_VAL, 0x05);
++    peer_expect(&l, 'V');
++    g_assert_cmphex(peer_group(&l, 128), ==, 0xf5);
++    g_assert_cmphex(reg_read(&l, GPIO_VAL), ==, 0x800000f5);
++    peer_wires(&l, 128, 0xff);
++    g_assert_cmphex(reg_read(&l, GPIO_VAL), ==, 0x800000f5);
++    reg_write(&l, GPIO_DIR, 0xff);
++    peer_expect(&l, 'V');
++    g_assert_cmphex(peer_group(&l, 129), ==, 0xff);
++
++    /* A reset of the bus takes the host's wires along */
++    reg_write(&l, GPIO_DIR, 0);
++    peer_reset(&l, false);
++    g_assert_cmphex(reg_read(&l, GPIO_VAL), ==, 0);
+     link_close(&l);
+ }
+ 
+@@ -596,7 +653,10 @@ static void test_platform_reset(void)
+     /* The host's warning belongs to that reset as well */
+     peer_wires(&l, 0x07, 0x11);
+     g_assert_cmphex(reg_read(&l, SYSEVT), ==, SYSEVT_IDLE | BOOT | 0x10);
++    /* It is the start of the reset that resets, and not its end */
++    peer_config(&l, 0x10, 0x3205);
+     peer_wires(&l, 0x03, 0x22);
++    g_assert_cmphex(peer_state(&l, PERIPHERAL), ==, 0x3235);
+     peer_wires(&l, 0x07, 0x11);
+     g_assert_cmphex(reg_read(&l, SYSEVT) & HOST_WARN, ==, HOST_WARN);
+     link_close(&l);

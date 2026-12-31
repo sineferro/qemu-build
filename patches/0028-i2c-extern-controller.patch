@@ -24,13 +24,13 @@ transfers, a target that is turned off, the new register mode, and a reset.
  hw/i2c/meson.build                            |   3 +-
  hw/i2c/trace-events                           |   3 +
  .../qtest/aspeed-i2c-extern-controller-test.c | 736 ++++++++++++++++++
- tests/qtest/meson.build                       |   1 +
- 6 files changed, 1093 insertions(+), 7 deletions(-)
+ tests/qtest/meson.build                       |   3 +-
+ 6 files changed, 1094 insertions(+), 8 deletions(-)
  create mode 100644 hw/i2c/i2c-extern-controller.c
  create mode 100644 tests/qtest/aspeed-i2c-extern-controller-test.c
 
 diff --git a/docs/system/devices/i2c-extern.rst b/docs/system/devices/i2c-extern.rst
-index 46ed6ef..0e22159 100644
+index 9196de5..868bd60 100644
 --- a/docs/system/devices/i2c-extern.rst
 +++ b/docs/system/devices/i2c-extern.rst
 @@ -1,10 +1,16 @@
@@ -54,7 +54,7 @@ index 46ed6ef..0e22159 100644
  
  .. code-block:: console
  
-@@ -19,8 +25,8 @@ during transfers to the address, so that the first of them finds no peer.
+@@ -20,8 +26,8 @@ TCP, give the chardev ``nodelay=on``, or a transfer can take some 40 ms.
      How long to wait for each answer, in milliseconds of host time. The default
      is 1000.
  
@@ -65,8 +65,8 @@ index 46ed6ef..0e22159 100644
  
  QEMU sends requests of two bytes. The first says what happened on the bus, and
  the second is the data of a ``w`` and otherwise 0. The peer answers some of
-@@ -58,3 +64,59 @@ for the next one. It may connect again. A connection is only noticed at the next
- transfer to the address.
+@@ -63,3 +69,59 @@ after that request, it is taken for the answer. A peer that was disconnected may
+ connect again.
  
  A machine with such a device cannot be migrated or saved.
 +
@@ -1181,14 +1181,16 @@ index 0000000..b833b0a
 +    return g_test_run();
 +}
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 105384c..3716f76 100644
+index 0345ce5..7a9dfeb 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -243,6 +243,7 @@ qtests_aspeed = \
-    'aspeed_gpio-test',
-    'aspeed-ftgmac100-test',
-    'aspeed-i2c-extern-test',
-+   'aspeed-i2c-extern-controller-test',
-    'aspeed-vhub-test',
-    'aspeed_hace-test',
-    'aspeed_lpc-test',
+@@ -251,7 +251,8 @@ qtests_aspeed = \
+    'aspeed-udc-mmio-test',
+    'aspeed-udc-dma-test'] + \
+   (config_all_devices.has_key('CONFIG_I2C_EXTERN') ?
+-   ['aspeed-i2c-extern-test'] : [])
++   ['aspeed-i2c-extern-test',
++    'aspeed-i2c-extern-controller-test'] : [])
+ qtests_aspeed64 = \
+   ['ast2700-gpio-test',
+    'ast2700-hace-test',

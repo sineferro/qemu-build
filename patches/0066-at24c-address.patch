@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Thu, 31 Dec 2026 08:31:05 -0500
+Subject: [PATCH] hw/nvram/eeprom_at24c: Do not mix the last address into a new
+ one
+
+An I2C EEPROM of 512 bytes to 2 KiB, such as the 24C08, takes one address
+byte after its device address. The bits that this byte cannot hold are in
+the device address, and the pointer that an earlier access left has no
+part in the new one.
+
+The model shifts each address byte into that pointer and then takes the
+result modulo the size. With as many address bytes as the size needs,
+nothing of the old pointer is left. With one address byte and more than
+256 bytes, its low bits stay and choose the block of 256 bytes: after a
+read that ended at address 1, a read of address 0 gives the byte at 256.
+The guest gets other bytes, and no error, depending on what it read before.
+
+An EEPROM with one address byte cannot be given its content without
+this. A block device is a multiple of 512 bytes long and has to be as
+large as the EEPROM, so even a 24C02 of 256 bytes needs rom-size=512 with
+address-size=1, and then half of the reads miss.
+
+Begin each address at 0. The model answers at one device address, so the
+bits that the others would add are 0. A read without an address goes on
+from the pointer, as before, into the next block too.
+
+The qtest gives each block of a 1 KiB EEPROM a value of its own and
+reads the same address after reads that ended elsewhere.
+---
+ hw/nvram/eeprom_at24c.c         |   4 ++
+ tests/qtest/at24c-eeprom-test.c | 116 ++++++++++++++++++++++++++++++++
+ tests/qtest/meson.build         |   3 +-
+ 3 files changed, 122 insertions(+), 1 deletion(-)
+ create mode 100644 tests/qtest/at24c-eeprom-test.c
+
+diff --git a/hw/nvram/eeprom_at24c.c b/hw/nvram/eeprom_at24c.c
+index 8b7f2dc..35d70ac 100644
+--- a/hw/nvram/eeprom_at24c.c
++++ b/hw/nvram/eeprom_at24c.c
+@@ -115,6 +115,10 @@ int at24c_eeprom_send(I2CSlave *s, uint8_t data)
+     EEPROMState *ee = AT24C_EE(s);
+ 
+     if (ee->haveaddr < ee->asize) {
++        if (!ee->haveaddr) {
++            /* What the last access left is no part of the new address */
++            ee->cur = 0;
++        }
+         ee->cur <<= 8;
+         ee->cur |= data;
+         ee->haveaddr++;
+diff --git a/tests/qtest/at24c-eeprom-test.c b/tests/qtest/at24c-eeprom-test.c
+new file mode 100644
+index 0000000..2df7c33
+--- /dev/null
++++ b/tests/qtest/at24c-eeprom-test.c
+@@ -0,0 +1,116 @@
++/*
++ * QTest testcase for the word address of the AT24C EEPROMs
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * The EEPROM is larger than its one address byte can say, as a 24C08 is, and
++ * each block of 256 bytes has a value of its own. It is read in the byte mode of an
++ * ASPEED I2C controller.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/units.h"
++#include "libqtest.h"
++
++/* Bus 4 of the AST2500, which has nothing on it on this machine */
++#define BUS_BASE            0x1e78a140
++#define I2CD_FUN_CTRL       (BUS_BASE + 0x00)
++#define   MASTER_EN         BIT(0)
++#define I2CD_INTR_CTRL      (BUS_BASE + 0x0c)
++#define I2CD_INTR_STS       (BUS_BASE + 0x10)
++#define   TX_ACK            BIT(0)
++#define   RX_DONE           BIT(2)
++#define   STOP_DONE         BIT(4)
++#define I2CD_CMD            (BUS_BASE + 0x14)
++#define   M_START           BIT(0)
++#define   M_TX              BIT(1)
++#define   M_RX              BIT(3)
++#define   M_RX_LAST         BIT(4)
++#define   M_STOP            BIT(5)
++#define I2CD_BYTE_BUF       (BUS_BASE + 0x20)
++
++#define ADDRESS             0x50
++
++#define SIZE                (1 * KiB)
++
++static void command(QTestState *s, uint32_t cmd, uint32_t want)
++{
++    qtest_writel(s, I2CD_INTR_STS, ~0u);
++    qtest_writel(s, I2CD_CMD, cmd);
++    g_assert_cmphex(qtest_readl(s, I2CD_INTR_STS) & want, ==, want);
++}
++
++static void put_byte(QTestState *s, uint32_t cmd, uint8_t byte)
++{
++    qtest_writel(s, I2CD_BYTE_BUF, byte);
++    command(s, cmd | M_TX, TX_ACK);
++}
++
++/* A read of one byte goes on from where the last one ended */
++static uint8_t read_next(QTestState *s)
++{
++    uint8_t val;
++
++    put_byte(s, M_START, ADDRESS << 1 | 1);
++    command(s, M_RX | M_RX_LAST, RX_DONE);
++    val = qtest_readl(s, I2CD_BYTE_BUF) >> 8;
++    command(s, M_STOP, STOP_DONE);
++    return val;
++}
++
++static uint8_t read_at(QTestState *s, uint8_t addr)
++{
++    put_byte(s, M_START, ADDRESS << 1);
++    put_byte(s, 0, addr);
++    return read_next(s);
++}
++
++static void test_address(void)
++{
++    uint8_t image[SIZE];
++    g_autofree char *file = NULL;
++    QTestState *s;
++    unsigned i;
++    int fd;
++
++    for (i = 0; i < SIZE; i++) {
++        image[i] = (i / 256 + 1) << 4 | (i & 0xf);
++    }
++    fd = g_file_open_tmp("at24c-eeprom-XXXXXX", &file, NULL);
++    g_assert_cmpint(fd, >=, 0);
++    g_assert_cmpint(qemu_write_full(fd, image, SIZE), ==, SIZE);
++    close(fd);
++
++    s = qtest_initf("-machine ast2500-evb "
++                    "-blockdev driver=file,node-name=rom,filename=%s "
++                    "-device at24c-eeprom,bus=aspeed.i2c.bus.4,address=0x%x,"
++                    "rom-size=%u,address-size=1,drive=rom",
++                    file, ADDRESS, (unsigned)SIZE);
++    qtest_writel(s, I2CD_FUN_CTRL, MASTER_EN);
++    qtest_writel(s, I2CD_INTR_CTRL, TX_ACK | RX_DONE | STOP_DONE);
++
++    /* The same address is the same byte, wherever the last read ended */
++    g_assert_cmphex(read_at(s, 0), ==, 0x10);
++    g_assert_cmphex(read_at(s, 0), ==, 0x10);
++    g_assert_cmphex(read_at(s, 2), ==, 0x12);
++    g_assert_cmphex(read_at(s, 0), ==, 0x10);
++
++    /* A read without an address goes on, into the next block too */
++    g_assert_cmphex(read_next(s), ==, 0x11);
++    g_assert_cmphex(read_at(s, 0xff), ==, 0x1f);
++    g_assert_cmphex(read_next(s), ==, 0x20);
++    g_assert_cmphex(read_at(s, 3), ==, 0x13);
++
++    qtest_quit(s);
++    unlink(file);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    qtest_add_func("/at24c/address", test_address);
++
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 8b796df..507a02b 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -264,7 +264,8 @@ qtests_aspeed = \
+    'aspeed_scu-test',
+    'aspeed_smc-test',
+    'aspeed-udc-mmio-test',
+-   'aspeed-udc-dma-test'] + \
++   'aspeed-udc-dma-test',
++   'at24c-eeprom-test'] + \
+   (config_all_devices.has_key('CONFIG_I2C_EXTERN') ?
+    ['aspeed-i2c-extern-test',
+     'aspeed-i2c-extern-controller-test'] : [])

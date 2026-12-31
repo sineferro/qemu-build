@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Thu, 31 Dec 2026 11:04:54 -0500
+Subject: [PATCH] hw/ssi/aspeed_smc: keep a chip unselected in user mode
+
+In user mode, the software moves the bytes itself, and bit 2 of the
+control register, CE_STOP_ACTIVE, says whether the chip select is
+inactive. Linux's spi-aspeed-smc sets it to end each transfer.
+
+QEMU looked for a change of the bit from 0 to 1 only. Any other write of
+the register in user mode with the bit set selected the chip, or selected
+it again: a driver that enters user mode with the bit set, as Linux's
+does, or that ends a transfer twice. The bytes that followed went to a
+chip that should not hear them. A flash chip mostly gets over that, as the
+next transfer starts with an edge of the chip select. A device that counts
+its transfers does not.
+
+QEMU also compared the new state with that of the chip whose register was
+written last. If the register of another chip was written in the middle of
+a transfer, the end of the transfer was no change, and the chip stayed
+selected.
+
+Follow the bit, for the chip whose register it is in. In the other modes the
+register still leaves the chip unselected, and each access selects it for
+itself.
+
+The test of the JEDEC ID now ends its transfer twice, and once after a write
+of the next chip's register. Each time it then sends the command again, to
+the unselected chip.
+---
+ hw/ssi/aspeed_smc.c            | 30 +++++-------------------------
+ tests/qtest/aspeed-smc-utils.c | 12 ++++++++++++
+ 2 files changed, 17 insertions(+), 25 deletions(-)
+
+diff --git a/hw/ssi/aspeed_smc.c b/hw/ssi/aspeed_smc.c
+index 115ec43..60cc62a 100644
+--- a/hw/ssi/aspeed_smc.c
++++ b/hw/ssi/aspeed_smc.c
+@@ -606,34 +606,14 @@ static void aspeed_smc_update_user_mode(AspeedSMCState *s)
+ static void aspeed_smc_flash_update_ctrl(AspeedSMCFlash *fl, uint32_t value)
+ {
+     AspeedSMCState *s = fl->controller;
+-    bool unselect = false;
+-    uint32_t old_mode;
+-    uint32_t new_mode;
+-
+-    old_mode = s->regs[s->r_ctrl0 + fl->cs] & CTRL_CMD_MODE_MASK;
+-    new_mode = value & CTRL_CMD_MODE_MASK;
+-
+-    if (old_mode == CTRL_USERMODE) {
+-        if (new_mode != CTRL_USERMODE) {
+-            unselect = true;
+-        }
+-
+-        /* A change of CTRL_CE_STOP_ACTIVE from 0 to 1, unselects the CS */
+-        if (!(s->regs[s->r_ctrl0 + fl->cs] & CTRL_CE_STOP_ACTIVE) &&
+-            value & CTRL_CE_STOP_ACTIVE) {
+-            unselect = true;
+-        }
+-    } else {
+-        if (new_mode != CTRL_USERMODE) {
+-            unselect = true;
+-        }
+-    }
++    /* In the other modes, each access selects the chip for itself */
++    bool unselect = (value & CTRL_CMD_MODE_MASK) != CTRL_USERMODE ||
++                    (value & CTRL_CE_STOP_ACTIVE);
+ 
+     s->regs[s->r_ctrl0 + fl->cs] = value;
+ 
+-    if (unselect != s->unselect) {
+-        aspeed_smc_flash_do_select(fl, unselect);
+-    }
++    /* s->unselect may be of another chip */
++    aspeed_smc_flash_do_select(fl, unselect);
+     aspeed_smc_update_user_mode(s);
+ }
+ 
+diff --git a/tests/qtest/aspeed-smc-utils.c b/tests/qtest/aspeed-smc-utils.c
+index 1463322..ee39b90 100644
+--- a/tests/qtest/aspeed-smc-utils.c
++++ b/tests/qtest/aspeed-smc-utils.c
+@@ -252,6 +252,18 @@ void aspeed_smc_test_read_jedec(const void *data)
+     jedec |= flash_readb(test_data, 0);
+     spi_ctrl_stop_user(test_data);
+ 
++    /* A chip that is unselected once more does not hear a command */
++    spi_ctrl_stop_user(test_data);
++    flash_writeb(test_data, 0, JEDEC_READ);
++    g_assert_cmphex(flash_readb(test_data, 0), ==, 0);
++
++    /* Nor if another chip's register was written before it was unselected */
++    spi_ctrl_start_user(test_data);
++    spi_writel(test_data, R_CTRL0 + (test_data->cs + 1) * 4, 0);
++    spi_ctrl_stop_user(test_data);
++    flash_writeb(test_data, 0, JEDEC_READ);
++    g_assert_cmphex(flash_readb(test_data, 0), ==, 0);
++
+     flash_reset(test_data);
+ 
+     g_assert_cmphex(jedec, ==, test_data->jedec_id);
