@@ -1,0 +1,953 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Thu, 31 Dec 2026 11:04:55 -0500
+Subject: [PATCH] hw/ssi: add a device that a program outside QEMU plays
+
+A board can have more on SPI than flash chips: a TPM, a converter, a
+display. QEMU has models of few such parts, and no way to supply another
+without writing a device for it and building QEMU.
+
+Add ssi-extern, a device that passes what happens on the bus over a socket:
+the chip select's edges, and each byte, which the program at the other end
+answers with the byte that the part sends meanwhile. It is to SPI what
+i2c-extern is to I2C, and treats its peer in much the same way: each wait is
+bounded, for an answer and for room to send, a peer that is late or sends
+what was not asked for is disconnected, and the socket's events are handled
+in a context of their own. Without a peer the controller reads 0, as it
+does in QEMU from a bus without a device, or what the property idle-value
+says, such as 0xff for a board that pulls the line up.
+
+The Aspeed controllers connected their chip selects to models of flash
+chips only, and warned about any other device, which then never saw a
+transfer begin or end. Connect every device whose chip select is active
+low, as theirs are.
+
+The new test plays the peer behind an SPI controller of the AST2600: a
+register written and read, bytes and edges that are not for the part, no
+peer, one that leaves, one that comes in the middle of a transfer or
+between two, a reset, one that hangs, one that does not read, one that
+answers twice, one that never stops sending, and a chip select that no
+controller drives.
+---
+ docs/system/device-emulation.rst     |   1 +
+ docs/system/devices/ssi-extern.rst   |  79 +++++
+ hw/ssi/Kconfig                       |   5 +
+ hw/ssi/aspeed_smc.c                  |  10 +-
+ hw/ssi/meson.build                   |   1 +
+ hw/ssi/ssi-extern.c                  | 278 +++++++++++++++++
+ hw/ssi/trace-events                  |   3 +
+ tests/qtest/aspeed-ssi-extern-test.c | 447 +++++++++++++++++++++++++++
+ tests/qtest/meson.build              |   3 +-
+ 9 files changed, 821 insertions(+), 6 deletions(-)
+ create mode 100644 docs/system/devices/ssi-extern.rst
+ create mode 100644 hw/ssi/ssi-extern.c
+ create mode 100644 tests/qtest/aspeed-ssi-extern-test.c
+
+diff --git a/docs/system/device-emulation.rst b/docs/system/device-emulation.rst
+index 11f8943..f93aefc 100644
+--- a/docs/system/device-emulation.rst
++++ b/docs/system/device-emulation.rst
+@@ -91,6 +91,7 @@ Emulated Devices
+    devices/emmc.rst
+    devices/espi-extern.rst
+    devices/i2c-extern.rst
++   devices/ssi-extern.rst
+    devices/igb.rst
+    devices/ivshmem-flat.rst
+    devices/ivshmem.rst
+diff --git a/docs/system/devices/ssi-extern.rst b/docs/system/devices/ssi-extern.rst
+new file mode 100644
+index 0000000..3f2d260
+--- /dev/null
++++ b/docs/system/devices/ssi-extern.rst
+@@ -0,0 +1,79 @@
++SPI device outside QEMU
++=======================
++
++``ssi-extern`` is an SPI device whose behaviour a program outside QEMU
++supplies, over a socket. It is to SPI what ``i2c-extern`` is to I2C.
++
++.. code-block:: console
++
++    -chardev socket,id=part0,path=part0.sock,server=on,wait=off
++    -device ssi-extern,chardev=part0,bus=ssi.1,cs=0
++
++The controller has to drive the chip select of a device given with ``-device``.
++Those of the Aspeed SoCs do, for the chip selects that they have. Most others
++connect only the chips that their machine creates, and then the peer hears
++nothing, and the device leaves the bus alone.
++
++A machine may have put a flash chip at that chip select already. Most Aspeed
++ones leave all of them out with ``-nodefaults``, but not ``ast2700fc``. The
++flash chips which are wanted have to be given then too, see
++:doc:`/system/arm/aspeed`.
++
++Each device has a socket chardev of its own. QEMU should be the server. As a
++client it connects again only with ``reconnect-ms``, and only gets on with it
++as the device is selected, so that the first time finds no peer. Over TCP, give
++the chardev ``nodelay=on``, or a transfer can take some 40 ms.
++
++``timeout-ms``
++    How long to wait for each answer, and for the peer to make room for a
++    request, in milliseconds of host time. The default is 1000.
++
++``idle-value``
++    What the controller reads from the device, while it is selected and no peer
++    plays it. The default is 0,
++    as on a bus without the device. On a board whose data line is pulled up it
++    is 0xff.
++
++Protocol
++--------
++
++QEMU sends requests of two bytes. The first says what happened on the bus, and
++the second is the data of a ``t`` and otherwise 0. The peer answers a ``t``
++with one byte, and nothing else:
++
++======  ===========================================  =======================
++Byte    Meaning                                      Answer
++======  ===========================================  =======================
++``s``   The chip select became active                None
++``t``   The controller sent the second byte          The byte that the device
++                                                     sent meanwhile
++``d``   The chip select became inactive              None
++======  ===========================================  =======================
++
++SPI sends in both directions at once, so the answer to a byte cannot depend on
++that byte, but only on those before it. A read of register 5 that yields 0x2a,
++by a device that takes the register's number first, is ``s``, ``t`` 5, ``t`` 0,
++``d``, answered by anything, such as 0, and 0x2a.
++
++There is a ``d`` between any two ``s`` on a connection: a reset of the machine
++while the device is selected sends one too. Selecting a device that is selected
++already sends nothing, and neither do bytes on the bus while it is not.
++
++The peer has to answer at once, because **the machine is held up meanwhile**:
++the processor that started the transfer, every device, all timers and the
++monitor. The guest's time goes on, so timers are late by the length of the wait.
++In particular the peer must not wait for a QMP command before it answers.
++
++While the device is selected and no peer is connected, the controller reads
++``idle-value``. If the peer disconnects while the device is selected, it reads
++that until it selects the device again, also if another peer has connected by
++then. That one gets no request before the next ``s``. A connection is only
++noticed when the device is selected.
++
++A peer that does not answer in time, that does not read, or that sends a byte
++nobody asked for, is disconnected, so that a late answer is never taken for the
++next one. A byte that nobody asked for is noticed at the next request at the
++earliest. If it comes just after that request, it is taken for the answer.
++A peer that was disconnected may connect again.
++
++A machine with such a device cannot be migrated or saved.
+diff --git a/hw/ssi/Kconfig b/hw/ssi/Kconfig
+index d477d20..4b3f72f 100644
+--- a/hw/ssi/Kconfig
++++ b/hw/ssi/Kconfig
+@@ -9,6 +9,11 @@ config SIFIVE_SPI
+ config SSI
+     bool
+ 
++config SSI_EXTERN
++    bool
++    depends on SSI
++    default y
++
+ config XILINX_SPI
+     bool
+     select SSI
+diff --git a/hw/ssi/aspeed_smc.c b/hw/ssi/aspeed_smc.c
+index 60cc62a..f79a91f 100644
+--- a/hw/ssi/aspeed_smc.c
++++ b/hw/ssi/aspeed_smc.c
+@@ -632,11 +632,11 @@ static void aspeed_smc_reset_hold(Object *obj, ResetType type)
+     for (i = 0; i < asc->cs_num_max; i++) {
+         DeviceState *dev = ssi_get_cs(s->spi, i);
+         if (dev) {
+-            Object *o = OBJECT(dev);
+-
+-            if (!object_dynamic_cast(o, TYPE_M25P80)) {
+-                warn_report("Aspeed SMC %s.%d : Invalid %s device type",
+-                            BUS(s->spi)->name, i, object_get_typename(o));
++            if (SSI_PERIPHERAL_GET_CLASS(dev)->cs_polarity != SSI_CS_LOW) {
++                warn_report("Aspeed SMC %s.%d : "
++                            "%s has no active-low chip select",
++                            BUS(s->spi)->name, i,
++                            object_get_typename(OBJECT(dev)));
+                 continue;
+             }
+ 
+diff --git a/hw/ssi/meson.build b/hw/ssi/meson.build
+index f334e48..aa14e32 100644
+--- a/hw/ssi/meson.build
++++ b/hw/ssi/meson.build
+@@ -5,6 +5,7 @@ system_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_fiu.c', 'npcm_pspi
+ system_ss.add(when: 'CONFIG_PL022', if_true: files('pl022.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_SPI', if_true: files('sifive_spi.c'))
+ system_ss.add(when: 'CONFIG_SSI', if_true: files('ssi.c'))
++system_ss.add(when: 'CONFIG_SSI_EXTERN', if_true: files('ssi-extern.c'))
+ system_ss.add(when: 'CONFIG_STM32F2XX_SPI', if_true: files('stm32f2xx_spi.c'))
+ system_ss.add(when: 'CONFIG_XILINX_SPI', if_true: files('xilinx_spi.c'))
+ system_ss.add(when: 'CONFIG_XILINX_SPIPS', if_true: files('xilinx_spips.c'))
+diff --git a/hw/ssi/ssi-extern.c b/hw/ssi/ssi-extern.c
+new file mode 100644
+index 0000000..1f8e9c5
+--- /dev/null
++++ b/hw/ssi/ssi-extern.c
+@@ -0,0 +1,278 @@
++/*
++ * An SPI device that a program outside QEMU plays, over a socket
++ *
++ * docs/system/devices/ssi-extern.rst describes the protocol.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "qemu/module.h"
++#include "chardev/char-fe.h"
++#include "chardev/char-socket.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/ssi/ssi.h"
++#include "migration/vmstate.h"
++#include "trace.h"
++
++#define TYPE_SSI_EXTERN "ssi-extern"
++OBJECT_DECLARE_SIMPLE_TYPE(SSIExternState, SSI_EXTERN)
++
++/* A request is one of these and a data byte, which is 0 except in a transfer */
++enum {
++    REQ_SELECT = 's',       /* not answered */
++    REQ_TRANSFER = 't',     /* answered by the byte that comes back */
++    REQ_DESELECT = 'd',     /* not answered */
++};
++
++struct SSIExternState {
++    SSIPeripheral parent_obj;
++
++    CharFrontend chr;
++    uint32_t timeout_ms;
++    uint8_t idle_value;
++
++    /*
++     * The socket's events are handled here and nowhere else, so that waiting
++     * for an answer runs no other part of QEMU.
++     */
++    GMainContext *context;
++    bool connected;
++    bool waiting;
++    bool expired;
++    /* The peer sent something that no request asked for */
++    bool unasked;
++    uint8_t answer;
++    /* A controller drives the chip select */
++    bool wired;
++    /* The peer has been there since the device was last selected */
++    bool transfer;
++};
++
++static int ssi_extern_can_receive(void *opaque)
++{
++    SSIExternState *s = opaque;
++
++    /* Reading on from a peer that never stops sending would not end */
++    return !s->unasked;
++}
++
++static void ssi_extern_receive(void *opaque, const uint8_t *buf, int size)
++{
++    SSIExternState *s = opaque;
++
++    if (!s->waiting) {
++        s->unasked = true;
++        return;
++    }
++    s->answer = buf[0];
++    s->waiting = false;
++}
++
++static void ssi_extern_chr_event(void *opaque, QEMUChrEvent event)
++{
++    SSIExternState *s = opaque;
++
++    switch (event) {
++    case CHR_EVENT_OPENED:
++        s->connected = true;
++        s->unasked = false;
++        break;
++    case CHR_EVENT_CLOSED:
++        s->connected = false;
++        s->transfer = false;
++        break;
++    default:
++        break;
++    }
++}
++
++static gboolean ssi_extern_expire(gpointer opaque)
++{
++    SSIExternState *s = opaque;
++
++    s->expired = true;
++    return G_SOURCE_REMOVE;
++}
++
++/* A later answer would be taken for that of the next request */
++static void ssi_extern_drop(SSIExternState *s, const char *why)
++{
++    warn_report("%s at chip select %d: %s, disconnecting",
++                object_get_canonical_path_component(OBJECT(s)),
++                SSI_PERIPHERAL(s)->cs_index, why);
++    qemu_chr_fe_disconnect(&s->chr);
++    s->connected = false;
++}
++
++static void ssi_extern_poll(SSIExternState *s)
++{
++    while (g_main_context_iteration(s->context, false)) {
++        /* also accepts a peer that has connected */
++    }
++    if (s->connected && s->unasked) {
++        ssi_extern_drop(s, "the peer sent a byte that was not asked for");
++    }
++}
++
++/* What is not answered has no other limit if the peer does not read either */
++static bool ssi_extern_write(SSIExternState *s, const uint8_t *buf, int len)
++{
++    int64_t end = g_get_monotonic_time() + (int64_t)s->timeout_ms * 1000;
++
++    while (len) {
++        int n = qemu_chr_fe_write(&s->chr, buf, len);
++
++        if (n > 0) {
++            buf += n;
++            len -= n;
++        } else if (n == 0 || errno != EAGAIN) {
++            return false;
++        } else if (g_get_monotonic_time() >= end) {
++            ssi_extern_drop(s, "the peer does not read");
++            return false;
++        } else {
++            g_usleep(100);
++        }
++    }
++    return true;
++}
++
++static bool ssi_extern_request(SSIExternState *s, uint8_t op, uint8_t data)
++{
++    uint8_t req[] = { op, data };
++
++    ssi_extern_poll(s);
++    s->transfer = s->transfer && s->connected &&
++        ssi_extern_write(s, req, sizeof(req));
++    return s->transfer;
++}
++
++static bool ssi_extern_ask(SSIExternState *s, uint8_t data)
++{
++    GSource *timer;
++
++    if (!ssi_extern_request(s, REQ_TRANSFER, data)) {
++        return false;
++    }
++
++    s->waiting = true;
++    s->expired = false;
++    timer = g_timeout_source_new(s->timeout_ms);
++    g_source_set_callback(timer, ssi_extern_expire, s, NULL);
++    g_source_attach(timer, s->context);
++    while (s->waiting && s->connected && !s->expired) {
++        g_main_context_iteration(s->context, true);
++    }
++    g_source_destroy(timer);
++    g_source_unref(timer);
++
++    if (s->waiting) {
++        s->waiting = false;
++        s->transfer = false;
++        if (s->connected) {
++            ssi_extern_drop(s, "no answer from the peer");
++        }
++        return false;
++    }
++    trace_ssi_extern(SSI_PERIPHERAL(s)->cs_index, data, s->answer);
++    return true;
++}
++
++static int ssi_extern_set_cs(SSIPeripheral *ssi, bool high)
++{
++    SSIExternState *s = SSI_EXTERN(ssi);
++
++    s->wired = true;
++    if (high) {
++        ssi_extern_request(s, REQ_DESELECT, 0);
++    } else {
++        ssi_extern_poll(s);
++        s->transfer = true;
++        ssi_extern_request(s, REQ_SELECT, 0);
++    }
++    return 0;
++}
++
++static uint32_t ssi_extern_transfer(SSIPeripheral *ssi, uint32_t data)
++{
++    SSIExternState *s = SSI_EXTERN(ssi);
++
++    if (!s->wired) {
++        /* The bus takes it for selected, and it would spoil others' answers */
++        return 0;
++    }
++    return ssi_extern_ask(s, data) ? s->answer : s->idle_value;
++}
++
++static void ssi_extern_realize(SSIPeripheral *ssi, Error **errp)
++{
++    SSIExternState *s = SSI_EXTERN(ssi);
++    Chardev *chr = qemu_chr_fe_get_driver(&s->chr);
++
++    if (!chr || !object_dynamic_cast(OBJECT(chr), TYPE_CHARDEV_SOCKET)) {
++        error_setg(errp, TYPE_SSI_EXTERN " requires a socket chardev");
++        return;
++    }
++    if (!s->timeout_ms) {
++        error_setg(errp, "timeout-ms must not be 0");
++        return;
++    }
++
++    s->context = g_main_context_new();
++    qemu_chr_fe_set_handlers(&s->chr, ssi_extern_can_receive,
++                             ssi_extern_receive, ssi_extern_chr_event, NULL,
++                             s, s->context, true);
++}
++
++static void ssi_extern_unrealize(DeviceState *dev)
++{
++    SSIExternState *s = SSI_EXTERN(dev);
++
++    qemu_chr_fe_set_handlers(&s->chr, NULL, NULL, NULL, NULL, NULL, NULL,
++                             false);
++    g_main_context_unref(s->context);
++}
++
++/* The state of the part is the peer's, and QEMU cannot save it */
++static const VMStateDescription vmstate_ssi_extern = {
++    .name = TYPE_SSI_EXTERN,
++    .unmigratable = 1,
++};
++
++static const Property ssi_extern_properties[] = {
++    DEFINE_PROP_CHR("chardev", SSIExternState, chr),
++    DEFINE_PROP_UINT32("timeout-ms", SSIExternState, timeout_ms, 1000),
++    /* 0 is what a bus without the device reads as */
++    DEFINE_PROP_UINT8("idle-value", SSIExternState, idle_value, 0),
++};
++
++static void ssi_extern_class_init(ObjectClass *oc, const void *data)
++{
++    SSIPeripheralClass *sc = SSI_PERIPHERAL_CLASS(oc);
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    dc->desc = "SPI device played by a program outside QEMU";
++    dc->unrealize = ssi_extern_unrealize;
++    dc->vmsd = &vmstate_ssi_extern;
++    device_class_set_props(dc, ssi_extern_properties);
++
++    sc->realize = ssi_extern_realize;
++    sc->transfer = ssi_extern_transfer;
++    sc->set_cs = ssi_extern_set_cs;
++    sc->cs_polarity = SSI_CS_LOW;
++}
++
++static const TypeInfo ssi_extern_types[] = {
++    {
++        .name = TYPE_SSI_EXTERN,
++        .parent = TYPE_SSI_PERIPHERAL,
++        .instance_size = sizeof(SSIExternState),
++        .class_init = ssi_extern_class_init,
++    },
++};
++
++DEFINE_TYPES(ssi_extern_types)
+diff --git a/hw/ssi/trace-events b/hw/ssi/trace-events
+index b9d8648..10527f1 100644
+--- a/hw/ssi/trace-events
++++ b/hw/ssi/trace-events
+@@ -62,3 +62,6 @@ allwinner_a10_spi_tx(uint8_t byte) "write 0x%02x"
+ allwinner_a10_spi_rx(uint8_t byte) "read 0x%02x"
+ allwinner_a10_spi_read(const char* regname, uint32_t value) "reg[%s] => 0x%08x"
+ allwinner_a10_spi_write(const char* regname, uint32_t value) "reg[%s] <= 0x%08x"
++
++# ssi-extern.c
++ssi_extern(uint8_t cs, uint8_t data, uint8_t answer) "CS%u sent 0x%02x answer 0x%02x"
+diff --git a/tests/qtest/aspeed-ssi-extern-test.c b/tests/qtest/aspeed-ssi-extern-test.c
+new file mode 100644
+index 0000000..f105cb6
+--- /dev/null
++++ b/tests/qtest/aspeed-ssi-extern-test.c
+@@ -0,0 +1,447 @@
++/*
++ * QTest testcase for ssi-extern, behind an SPI controller of an AST2600
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include <poll.h>
++#include "qapi/error.h"
++#include "qemu/sockets.h"
++#include "libqtest.h"
++
++/* SPI1, whose first window sends what is written to it in user mode */
++#define SPI             0x1e630000
++#define CONF            0x00
++#define CONF_WRITE_CE0  (1u << 16)
++#define CTRL0           0x10
++#define CTRL_USER       3u
++#define CTRL_INACTIVE   (1u << 2)
++#define WINDOW          0x30000000
++
++#define HANG            0x100
++#define EXTRA           0x200
++#define FLOOD           0x400
++#define LEAVE           0x800
++
++typedef struct {
++    QTestState *qts;
++    char *dir, *path;
++    int fd;
++    GThread *thread;
++    const int *answers;
++    GString *seen;
++} Part;
++
++static void bus_select(Part *p, bool active)
++{
++    qtest_writel(p->qts, SPI + CTRL0,
++                 CTRL_USER | (active ? 0 : CTRL_INACTIVE));
++}
++
++static void bus_write(Part *p, uint8_t v)
++{
++    qtest_writeb(p->qts, WINDOW, v);
++}
++
++/* Sends 0 */
++static uint8_t bus_read(Part *p)
++{
++    return qtest_readb(p->qts, WINDOW);
++}
++
++static void part_open(Part *p, const char *opts)
++{
++    g_autoptr(GError) err = NULL;
++
++    p->dir = g_dir_make_tmp("ssi-extern-XXXXXX", &err);
++    g_assert_no_error(err);
++    p->path = g_build_filename(p->dir, "s", NULL);
++    p->qts = qtest_initf("-machine ast2600-evb -nodefaults "
++                         "-chardev socket,id=c,path=%s,server=on,wait=off "
++                         "-device ssi-extern,chardev=c,bus=ssi.1,cs=0,"
++                         "timeout-ms=30000%s",
++                         p->path, opts);
++    qtest_writel(p->qts, SPI + CONF, CONF_WRITE_CE0);
++    bus_select(p, false);
++}
++
++static void part_close(Part *p)
++{
++    qtest_quit(p->qts);
++    unlink(p->path);
++    rmdir(p->dir);
++    g_free(p->path);
++    g_free(p->dir);
++}
++
++/* Answers the requests from a list, until QEMU or the list ends it */
++static gpointer part_run(gpointer opaque)
++{
++    Part *p = opaque;
++    const int *a = p->answers;
++    uint8_t req[2], bytes[4096];
++
++    while (recv(p->fd, req, sizeof(req), MSG_WAITALL) == sizeof(req)) {
++        g_string_append_c(p->seen, req[0]);
++        if (req[0] != 't') {
++            g_assert_cmphex(req[1], ==, 0);
++            continue;
++        }
++        g_string_append_printf(p->seen, "%02x", req[1]);
++        if (*a < 0) {
++            break;
++        }
++        if (*a != HANG) {
++            int n = *a & (EXTRA | FLOOD) ? 2 : 1;
++
++            memset(bytes, *a, sizeof(bytes));
++            g_assert_cmpint(send(p->fd, bytes, n, MSG_NOSIGNAL), ==, n);
++        }
++        if (*a & FLOOD) {
++            gint64 end = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
++
++            while (send(p->fd, bytes, sizeof(bytes), MSG_NOSIGNAL) > 0) {
++                g_assert_cmpint(g_get_monotonic_time(), <, end);
++            }
++        }
++        if (*a++ & LEAVE) {
++            break;
++        }
++    }
++    close(p->fd);
++    return NULL;
++}
++
++/* @answers ends with -1, at which the peer disconnects */
++static void peer_start(Part *p, const int *answers)
++{
++    struct timeval limit = { .tv_sec = 30 };
++
++    p->fd = unix_connect(p->path, &error_abort);
++    setsockopt(p->fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
++    p->answers = answers;
++    p->seen = g_string_new(NULL);
++    p->thread = g_thread_new("peer", part_run, p);
++}
++
++static void peer_check(Part *p, const char *want)
++{
++    g_thread_join(p->thread);
++    g_assert_cmpstr(p->seen->str, ==, want);
++    g_string_free(p->seen, true);
++}
++
++/* Has the peer's list end, so that it leaves and can be checked */
++static void peer_end(Part *p, const char *want)
++{
++    bus_select(p, true);
++    g_assert_cmphex(bus_read(p), ==, 0);
++    bus_select(p, false);
++    peer_check(p, want);
++}
++
++static void check_absent(Part *p, uint8_t idle)
++{
++    gint64 t = g_get_monotonic_time();
++
++    bus_select(p, true);
++    bus_write(p, 1);
++    g_assert_cmphex(bus_read(p), ==, idle);
++    bus_select(p, false);
++    g_assert_cmpint(g_get_monotonic_time() - t, <, 5 * G_USEC_PER_SEC);
++}
++
++/* A register is written, then read, two bytes long */
++static void test_transfer(void)
++{
++    static const int answers[] = { 0xee, 0xee, 0xee, 0x12, 0xff, -1 };
++    Part p;
++
++    part_open(&p, "");
++    peer_start(&p, answers);
++    bus_select(&p, true);
++    bus_write(&p, 0x05);
++    bus_write(&p, 0xa5);
++    bus_select(&p, false);
++    bus_select(&p, true);
++    bus_write(&p, 0x85);
++    g_assert_cmphex(bus_read(&p), ==, 0x12);
++    g_assert_cmphex(bus_read(&p), ==, 0xff);
++    bus_select(&p, false);
++    peer_end(&p, "st05ta5dst85t00t00dst00");
++    part_close(&p);
++}
++
++/* What is on the bus while the part is not selected is not for it */
++static void test_unselected(void)
++{
++    static const int answers[] = { 0x21, 0x22, -1 };
++    Part p;
++
++    part_open(&p, "");
++    peer_start(&p, answers);
++    bus_write(&p, 1);
++    g_assert_cmphex(bus_read(&p), ==, 0);
++    bus_select(&p, true);
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0x21);
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0x22);
++    bus_select(&p, false);
++    bus_select(&p, false);
++    bus_write(&p, 2);
++    peer_end(&p, "st00t00dst00");
++    part_close(&p);
++}
++
++/* No peer, then one that leaves while it is selected, then another */
++static void test_absent(void)
++{
++    static const int leaves[] = { 0x77, -1 }, stays[] = { 0x78, -1 };
++    Part p;
++
++    part_open(&p, "");
++    check_absent(&p, 0);
++
++    peer_start(&p, leaves);
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0x77);
++    g_assert_cmphex(bus_read(&p), ==, 0);
++    g_assert_cmphex(bus_read(&p), ==, 0);
++    bus_select(&p, false);
++    peer_check(&p, "st00t00");
++    check_absent(&p, 0);
++
++    peer_start(&p, stays);
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0x78);
++    bus_select(&p, false);
++    peer_end(&p, "st00dst00");
++    part_close(&p);
++}
++
++/* What a board with a pull-up has without the part, and only then */
++static void test_idle_value(void)
++{
++    static const int answers[] = { 0x00, 0x79, -1 };
++    Part p;
++
++    part_open(&p, ",idle-value=0xff");
++    check_absent(&p, 0xff);
++    g_assert_cmphex(bus_read(&p), ==, 0);
++    peer_start(&p, answers);
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0);
++    g_assert_cmphex(bus_read(&p), ==, 0x79);
++    g_assert_cmphex(bus_read(&p), ==, 0xff);
++    bus_select(&p, false);
++    peer_check(&p, "st00t00t00");
++    check_absent(&p, 0xff);
++    part_close(&p);
++}
++
++/* A part that no controller selects leaves the bus to the others */
++static void test_unwired(void)
++{
++    Part p;
++
++    part_open(&p, ",cs=5,idle-value=0xff");
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0);
++    part_close(&p);
++}
++
++/* A peer that comes while the part is selected has not seen how it began */
++static void test_replaced(void)
++{
++    static const int first[] = { 0 | LEAVE }, next[] = { 0x44, -1 };
++    Part p;
++
++    part_open(&p, "");
++    peer_start(&p, first);
++    bus_select(&p, true);
++    bus_write(&p, 0x05);
++    peer_check(&p, "st05");
++    peer_start(&p, next);
++    g_assert_cmphex(bus_read(&p), ==, 0);
++    bus_select(&p, false);
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0x44);
++    bus_select(&p, false);
++    peer_end(&p, "st00dst00");
++    part_close(&p);
++}
++
++/* A peer that comes between two transfers gets the whole of the next */
++static void test_relieved(void)
++{
++    static const int first[] = { 0x51, -1 }, next[] = { 0x52, -1 };
++    Part p;
++
++    part_open(&p, "");
++    peer_start(&p, first);
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0x51);
++    bus_select(&p, false);
++    shutdown(p.fd, SHUT_RD);
++    peer_check(&p, "st00d");
++    peer_start(&p, next);
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0x52);
++    bus_select(&p, false);
++    peer_end(&p, "st00dst00");
++    part_close(&p);
++}
++
++/* A reset ends what is going on, and is nothing to a part that is idle */
++static void test_reset(void)
++{
++    static const int answers[] = { 0, 0x31, -1 };
++    Part p;
++
++    part_open(&p, "");
++    peer_start(&p, answers);
++    bus_select(&p, true);
++    bus_write(&p, 0x05);
++    qtest_system_reset(p.qts);
++    qtest_system_reset(p.qts);
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0x31);
++    bus_select(&p, false);
++    peer_end(&p, "st05dst00dst00");
++    part_close(&p);
++}
++
++/* A peer that does not answer is cut off */
++static void test_hang(void)
++{
++    static const int hangs[] = { HANG, -1 }, next[] = { 0x33, -1 };
++    Part p;
++    gint64 t;
++
++    part_open(&p, ",timeout-ms=1500");
++    peer_start(&p, hangs);
++    bus_select(&p, true);
++    t = g_get_monotonic_time();
++    g_assert_cmphex(bus_read(&p), ==, 0);
++    /* longer than the default, which a busy machine cannot fake */
++    g_assert_cmpint(g_get_monotonic_time() - t, >=, 1400 * 1000);
++    bus_select(&p, false);
++    peer_check(&p, "st00");
++    /* well before the peer itself gives up */
++    g_assert_cmpint(g_get_monotonic_time() - t, <, 20 * G_USEC_PER_SEC);
++    check_absent(&p, 0);
++
++    peer_start(&p, next);
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0x33);
++    bus_select(&p, false);
++    peer_end(&p, "st00dst00");
++    part_close(&p);
++}
++
++/* Nor does one that does not read hold the machine, if nothing is answered */
++static void test_deaf(void)
++{
++    static const int next[] = { 0x34, -1 };
++    gint64 end = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
++    struct pollfd pfd = { 0 };
++    Part p;
++
++    part_open(&p, ",timeout-ms=2000");
++    pfd.fd = unix_connect(p.path, &error_abort);
++    while (!(pfd.revents & POLLHUP)) {
++        bus_select(&p, true);
++        bus_select(&p, false);
++        g_assert_cmpint(g_get_monotonic_time(), <, end);
++        g_assert_cmpint(poll(&pfd, 1, 0), >=, 0);
++    }
++    close(pfd.fd);
++
++    peer_start(&p, next);
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0x34);
++    bus_select(&p, false);
++    peer_end(&p, "st00dst00");
++    part_close(&p);
++}
++
++/*
++ * A byte too many is not taken for the answer to the next request, and a peer
++ * that never stops sending does not hold the machine
++ */
++static void test_unasked(gconstpointer how)
++{
++    const int answers[] = { 0x3c | GPOINTER_TO_INT(how), -1 };
++    static const int next[] = { 0x66, -1 };
++    Part p;
++
++    part_open(&p, "");
++    peer_start(&p, answers);
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0x3c);
++    g_assert_cmphex(bus_read(&p), ==, 0);
++    bus_select(&p, false);
++    peer_check(&p, "st00");
++    check_absent(&p, 0);
++
++    peer_start(&p, next);
++    bus_select(&p, true);
++    g_assert_cmphex(bus_read(&p), ==, 0x66);
++    bus_select(&p, false);
++    peer_end(&p, "st00dst00");
++    part_close(&p);
++}
++
++static void test_refused(void)
++{
++    static const struct {
++        const char *options;
++        const char *error;
++    } refused[] = {
++        { "", "requires a socket chardev" },
++        { ",chardev=n", "requires a socket chardev" },
++        { ",chardev=c,timeout-ms=0", "timeout-ms must not be 0" },
++    };
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(refused); i++) {
++        g_autofree char *err = NULL;
++        g_autofree char *cmd = g_strdup_printf(
++            "%s -machine ast2600-evb -nodefaults -S -display none "
++            "-chardev null,id=n "
++            "-chardev socket,id=c,host=127.0.0.1,port=0,server=on,wait=off "
++            "-device ssi-extern,bus=ssi.1,cs=0%s",
++            g_getenv("QTEST_QEMU_BINARY"), refused[i].options);
++        int status;
++
++        g_assert_true(g_spawn_command_line_sync(cmd, NULL, &err, &status,
++                                                NULL));
++        g_assert_true(WIFEXITED(status) && WEXITSTATUS(status) == 1);
++        g_assert_nonnull(strstr(err, refused[i].error));
++    }
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    qtest_add_func("/ast2600/ssi-extern/transfer", test_transfer);
++    qtest_add_func("/ast2600/ssi-extern/unselected", test_unselected);
++    qtest_add_func("/ast2600/ssi-extern/absent", test_absent);
++    qtest_add_func("/ast2600/ssi-extern/idle-value", test_idle_value);
++    qtest_add_func("/ast2600/ssi-extern/unwired", test_unwired);
++    qtest_add_func("/ast2600/ssi-extern/replaced", test_replaced);
++    qtest_add_func("/ast2600/ssi-extern/relieved", test_relieved);
++    qtest_add_func("/ast2600/ssi-extern/reset", test_reset);
++    qtest_add_func("/ast2600/ssi-extern/hang", test_hang);
++    qtest_add_func("/ast2600/ssi-extern/deaf", test_deaf);
++    qtest_add_data_func("/ast2600/ssi-extern/unasked", GINT_TO_POINTER(EXTRA),
++                        test_unasked);
++    qtest_add_data_func("/ast2600/ssi-extern/flood", GINT_TO_POINTER(FLOOD),
++                        test_unasked);
++    qtest_add_func("/ast2600/ssi-extern/refused", test_refused);
++
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 435ea73..48eeae6 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -269,7 +269,8 @@ qtests_aspeed = \
+    'at24c-eeprom-test'] + \
+   (config_all_devices.has_key('CONFIG_I2C_EXTERN') ?
+    ['aspeed-i2c-extern-test',
+-    'aspeed-i2c-extern-controller-test'] : [])
++    'aspeed-i2c-extern-controller-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_SSI_EXTERN') ? ['aspeed-ssi-extern-test'] : [])
+ qtests_aspeed64 = \
+   ['ast2700-gpio-test',
+    'ast2700-hace-test',

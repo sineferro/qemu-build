@@ -774,7 +774,7 @@ do_smoke() {
 		check "aarch64 machines" has_lines "$ST/a64-mach" '^virt ' '^ast2600-evb '
 		check "arm devices" has_lines "$ST/arm-dev" '"tmp105"' '"at24c-eeprom"' '"emc1413"' '"usb-net"' \
 			'"usb-redir"' '"aspeed.udc-gadget"' '"i2c-extern"' \
-			'"i2c-extern-controller"' '"espi-extern"'
+			'"i2c-extern-controller"' '"espi-extern"' '"ssi-extern"'
 		check "arm machines" has_lines "$ST/arm-mach" '^ast2600-evb '
 		check "arm ast2600-evb runs with no image (QMP status, registers)" arm_runs
 		check "x86_64 OVMF reaches HTTP boot on user networking" ovmf_http_boot
@@ -796,6 +796,7 @@ do_smoke() {
 		check "qtest arm aspeed-ftgmac100-test" qtest arm arm aspeed-ftgmac100-test
 		check "qtest arm aspeed-i2c-extern-test" qtest arm arm aspeed-i2c-extern-test
 		check "qtest arm aspeed-i2c-extern-controller-test" qtest arm arm aspeed-i2c-extern-controller-test
+		check "qtest arm aspeed-ssi-extern-test" qtest arm arm aspeed-ssi-extern-test
 		check "qtest arm aspeed-flash-drive-test" qtest arm arm aspeed-flash-drive-test
 		check "qtest arm aspeed-boot-flash-test" qtest arm arm aspeed-boot-flash-test
 		check "qtest arm aspeed-secondary-start-test" qtest arm arm aspeed-secondary-start-test

@@ -71,3 +71,5 @@
 0069-mlxbf-tmfifo.patch
 0070-ftgmac100-phy-gigabit.patch
 0071-aspeed-ast2600-fans.patch
+0072-aspeed-smc-user-mode-select.patch
+0073-ssi-extern.patch
