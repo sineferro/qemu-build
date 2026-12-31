@@ -1,5 +1,16 @@
 # qemu-build
 
+<img src="docs/qemu-build.svg" alt="" width="150" align="right">
+
+[![ci][ci badge]][ci] [![integration][integration badge]][integration] [![release][release badge]][releases]
+
+[ci badge]: https://github.com/sineferro/qemu-build/actions/workflows/ci.yml/badge.svg?branch=main
+[ci]: https://github.com/sineferro/qemu-build/actions/workflows/ci.yml?query=branch%3Amain
+[integration badge]: https://github.com/sineferro/qemu-build/actions/workflows/integration.yml/badge.svg?branch=main
+[integration]: https://github.com/sineferro/qemu-build/actions/workflows/integration.yml?query=branch%3Amain
+[release badge]: https://img.shields.io/github/v/release/sineferro/qemu-build
+[releases]: https://github.com/sineferro/qemu-build/releases
+
 A pinned, verified build of QEMU for emulating servers and their management controllers
 (BMCs), with a patch queue on top. It builds the x86_64, aarch64 and arm system emulators on
 Linux. This is not a QEMU project, and QEMU's maintainers do not support it.
@@ -637,11 +648,12 @@ also `ci`, judges the others and is the one check that branch protection require
   The script needs a POSIX shell and `diff`, which those images have; the bare Rocky Linux 9
   image has no `diff` until `diffutils` is installed. The container image of the archive is built and checked by the
   same script, and not pushed.
-- `integration`, on a pull request: the projects that run on this QEMU, each in its latest release, on the QEMU that this run
-  built. `scripts/check-tyto.sh` runs journeys of tyto's: a host in a virtual machine, and management controllers from their
-  public firmware. `scripts/check-parliament.sh` builds parliament's images on this one and runs their check, which boots
-  machines in a lab. A change may break one on purpose, so `ci` does not judge it. Where one is red, say in the pull request
-  what the next release of that project must change.
+- `integration`: the projects that run on this QEMU, each in its latest release, on the QEMU that this run built. It
+  is a part of the run on a pull request, and a workflow of its own on `main`, which starts once `ci` has passed
+  there. `scripts/check-tyto.sh` runs journeys of tyto's: a host in a virtual machine, and management controllers from
+  their public firmware. `scripts/check-parliament.sh` builds parliament's images on this one and runs their check,
+  which boots machines in a lab. A change may break one on purpose, so `ci` does not judge it. Where one is red, say
+  in the pull request what the next release of that project must change.
 
 Two workflows publish:
 
