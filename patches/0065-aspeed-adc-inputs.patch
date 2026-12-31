@@ -1,0 +1,648 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Wed, 30 Dec 2026 22:48:37 -0500
+Subject: [PATCH] hw/adc/aspeed_adc: Let the voltage at a channel be set from
+ outside
+
+The ADC of the Aspeed SoCs measures voltages of the board, such as its
+rails. QEMU has none to measure: each read of a channel gives another
+value, 5 or 7 above the last, and wraps at 10 bits. A driver that
+watches a rail sees it swing over the whole range for ever.
+
+Give each engine a property for each of its channels, adci[0] to adci[7]
+(to adci[15] on the AST2400 and AST2500), the voltage at the pin in
+microvolts, as QEMU's model of the Nuvoton ADC has it. A channel that was
+set holds still and reads what the engine converts that voltage to, up
+to full scale:
+
+    { "execute": "qom-set", "arguments": {
+        "path": "/machine/soc/adc/engine[0]",
+        "property": "adci[1]", "value": 1358696 } }
+
+A channel that was not set gives what it gave before, also where it
+shares a register with one that was, and its property cannot be read.
+
+What a voltage reads as depends on the reference. It is 2.5 V on the
+AST2400 and 1.8 V on the AST2500. Later SoCs select it in the control
+register: 2.5 V or 1.2 V of their own, or what the board has at the pin
+for it. The last is a property as well, vref, in microvolts, 2.5 V until
+it is set. Both kinds are of the board, so a reset of the SoC leaves them.
+
+Two modes of the control register matter as soon as a voltage is real:
+
+- Compensation (bit 4) puts half of the reference on the converter, by
+  which a driver finds the error of the engine: Linux does so once and
+  adds what 512 lacks to each reading from then on. With a channel of the
+  engine set, all of them read 512 in this mode. An engine with none set
+  reads as before.
+- Battery sensing (bits 12 and 13) divides the input of channel 7 in the
+  SoC, by 1.5, or by 3 where bit 6 selects a low reference.
+
+Linux's aspeed_adc driver is the source of the references and the modes.
+
+As before, the bounds of a channel are looked at when it is read.
+
+What was set is migrated in a subsection, so a machine where nothing was
+set migrates to and from a QEMU without this patch.
+---
+ hw/adc/aspeed_adc.c           | 160 +++++++++++++++++++-
+ include/hw/adc/aspeed_adc.h   |   7 +
+ tests/qtest/aspeed_adc-test.c | 276 ++++++++++++++++++++++++++++++++++
+ tests/qtest/meson.build       |   1 +
+ 4 files changed, 441 insertions(+), 3 deletions(-)
+ create mode 100644 tests/qtest/aspeed_adc-test.c
+
+diff --git a/hw/adc/aspeed_adc.c b/hw/adc/aspeed_adc.c
+index 7065580..a418873 100644
+--- a/hw/adc/aspeed_adc.c
++++ b/hw/adc/aspeed_adc.c
+@@ -10,6 +10,8 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
++#include "qapi/qapi-builtin-type-infos.h"
++#include "qapi/visitor.h"
+ #include "qemu/log.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
+@@ -21,7 +23,10 @@
+ #define ASPEED_ADC_ENGINE_MEMORY_REGION_SIZE    0x100
+ #define  ASPEED_ADC_ENGINE_CH_EN_MASK           0xffff0000
+ #define   ASPEED_ADC_ENGINE_CH_EN(x)            ((BIT(x)) << 16)
++#define  ASPEED_ADC_ENGINE_BATTERY              (BIT(13) | BIT(12))
+ #define  ASPEED_ADC_ENGINE_INIT                 BIT(8)
++#define  ASPEED_ADC_ENGINE_VREF_EXTERNAL        BIT(7)
++#define  ASPEED_ADC_ENGINE_VREF_LOW             BIT(6)
+ #define  ASPEED_ADC_ENGINE_AUTO_COMP            BIT(5)
+ #define  ASPEED_ADC_ENGINE_COMP                 BIT(4)
+ #define  ASPEED_ADC_ENGINE_MODE_MASK            0x0000000e
+@@ -39,6 +44,10 @@
+ #define LOWER_CHANNEL_DATA(x)   ((x) & LOWER_CHANNEL_MASK)
+ #define UPPER_CHANNEL_DATA(x)   (((x) >> 16) & LOWER_CHANNEL_MASK)
+ 
++#define ASPEED_ADC_CODES        1024
++#define ASPEED_ADC_BATTERY_CHANNEL  7
++#define ASPEED_ADC_VREF_DEFAULT 2500000
++
+ #define TO_REG(addr) (addr >> 2)
+ 
+ #define ENGINE_CONTROL              TO_REG(0x00)
+@@ -87,14 +96,61 @@ static bool breaks_threshold(AspeedADCEngineState *s, int reg)
+            (b < b_lower || b > b_upper);
+ }
+ 
++static uint32_t aspeed_adc_reference(AspeedADCEngineState *s)
++{
++    uint32_t control = s->regs[ENGINE_CONTROL];
++
++    if (s->fixed_vref) {
++        return s->fixed_vref;
++    }
++    if (control & ASPEED_ADC_ENGINE_VREF_EXTERNAL) {
++        return s->vref;
++    }
++    return control & ASPEED_ADC_ENGINE_VREF_LOW ? 1200000 : 2500000;
++}
++
++/* What the engine converts the voltage at the pin of a channel to */
++static uint32_t aspeed_adc_convert(AspeedADCEngineState *s, int channel)
++{
++    uint32_t control = s->regs[ENGINE_CONTROL];
++    uint64_t input = s->adci[channel];
++
++    if (!s->fixed_vref && channel == ASPEED_ADC_BATTERY_CHANNEL &&
++        (control & ASPEED_ADC_ENGINE_BATTERY) == ASPEED_ADC_ENGINE_BATTERY) {
++        input = input * (control & ASPEED_ADC_ENGINE_VREF_LOW ? 1 : 2) / 3;
++    }
++    return MIN(input * ASPEED_ADC_CODES / aspeed_adc_reference(s),
++               ASPEED_ADC_CODES - 1);
++}
++
++/* The register's two channels, with the code of each whose input was set */
++static uint32_t aspeed_adc_set_inputs(AspeedADCEngineState *s, int reg,
++                                      uint32_t value)
++{
++    int channel = (reg - DATA_CHANNEL_1_AND_0) * 2;
++
++    for (int i = 0; i < 2; i++) {
++        if (s->adci_set & BIT(channel + i)) {
++            value = deposit32(value, i * 16, 16,
++                              aspeed_adc_convert(s, channel + i));
++        }
++    }
++    return value;
++}
++
+ static uint32_t read_channel_sample(AspeedADCEngineState *s, int reg)
+ {
+     assert(reg >= DATA_CHANNEL_1_AND_0 &&
+            reg < DATA_CHANNEL_1_AND_0 + s->nr_channels / 2);
+ 
+-    /* Poor man's sampling */
+-    uint32_t value = s->regs[reg];
+-    s->regs[reg] = update_channels(s->regs[reg]);
++    /* Compensation puts half of the reference on every channel */
++    if (s->adci_set && (s->regs[ENGINE_CONTROL] & ASPEED_ADC_ENGINE_COMP)) {
++        return (ASPEED_ADC_CODES / 2) << 16 | (ASPEED_ADC_CODES / 2);
++    }
++
++    /* Poor man's sampling, of the channels whose input was not set */
++    uint32_t value = aspeed_adc_set_inputs(s, reg, s->regs[reg]);
++    s->regs[reg] = aspeed_adc_set_inputs(s, reg, update_channels(value));
+ 
+     if (breaks_threshold(s, reg)) {
+         s->regs[INTERRUPT_CONTROL] |= BIT(reg - DATA_CHANNEL_1_AND_0);
+@@ -260,6 +316,58 @@ static void aspeed_adc_engine_reset_hold(Object *obj, ResetType type)
+     memcpy(s->regs, aspeed_adc_resets, sizeof(aspeed_adc_resets));
+ }
+ 
++static void aspeed_adc_get_input(Object *obj, Visitor *v, const char *name,
++                                 void *opaque, Error **errp)
++{
++    AspeedADCEngineState *s = ASPEED_ADC_ENGINE(obj);
++    int channel = (uintptr_t)opaque;
++
++    if (!(s->adci_set & BIT(channel))) {
++        error_setg(errp, "%s was not set", name);
++        return;
++    }
++    visit_type_uint32(v, name, &s->adci[channel], errp);
++}
++
++static void aspeed_adc_set_input(Object *obj, Visitor *v, const char *name,
++                                 void *opaque, Error **errp)
++{
++    AspeedADCEngineState *s = ASPEED_ADC_ENGINE(obj);
++    int channel = (uintptr_t)opaque;
++
++    if (visit_type_uint32(v, name, &s->adci[channel], errp)) {
++        s->adci_set |= BIT(channel);
++    }
++}
++
++static void aspeed_adc_get_vref(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &ASPEED_ADC_ENGINE(obj)->vref, errp);
++}
++
++static void aspeed_adc_set_vref(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    uint32_t vref;
++
++    if (!visit_type_uint32(v, name, &vref, errp)) {
++        return;
++    }
++    if (!vref) {
++        error_setg(errp, "%s must be above 0", name);
++        return;
++    }
++    ASPEED_ADC_ENGINE(obj)->vref = vref;
++}
++
++static void aspeed_adc_engine_init(Object *obj)
++{
++    ASPEED_ADC_ENGINE(obj)->vref = ASPEED_ADC_VREF_DEFAULT;
++    object_property_add(obj, "vref", "uint32", &uint32_type_info,
++                        aspeed_adc_get_vref, aspeed_adc_set_vref, NULL, NULL);
++}
++
+ static void aspeed_adc_engine_realize(DeviceState *dev, Error **errp)
+ {
+     AspeedADCEngineState *s = ASPEED_ADC_ENGINE(dev);
+@@ -268,6 +376,15 @@ static void aspeed_adc_engine_realize(DeviceState *dev, Error **errp)
+                                             s->engine_id);
+ 
+     assert(s->engine_id < 2);
++    assert(s->nr_channels <= ASPEED_ADC_NR_CHANNELS);
++
++    for (uintptr_t i = 0; i < s->nr_channels; i++) {
++        g_autofree char *input = g_strdup_printf("adci[%d]", (int)i);
++
++        object_property_add(OBJECT(s), input, "uint32", &uint32_type_info,
++                            aspeed_adc_get_input, aspeed_adc_set_input, NULL,
++                            (void *)i);
++    }
+ 
+     sysbus_init_irq(sbd, &s->irq);
+ 
+@@ -277,6 +394,27 @@ static void aspeed_adc_engine_realize(DeviceState *dev, Error **errp)
+     sysbus_init_mmio(sbd, &s->mmio);
+ }
+ 
++static bool aspeed_adc_inputs_needed(void *opaque)
++{
++    AspeedADCEngineState *s = opaque;
++
++    return s->adci_set || s->vref != ASPEED_ADC_VREF_DEFAULT;
++}
++
++static const VMStateDescription vmstate_aspeed_adc_inputs = {
++    .name = TYPE_ASPEED_ADC "/inputs",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = aspeed_adc_inputs_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(adci, AspeedADCEngineState,
++                             ASPEED_ADC_NR_CHANNELS),
++        VMSTATE_UINT32(adci_set, AspeedADCEngineState),
++        VMSTATE_UINT32(vref, AspeedADCEngineState),
++        VMSTATE_END_OF_LIST(),
++    }
++};
++
+ static const VMStateDescription vmstate_aspeed_adc_engine = {
+     .name = TYPE_ASPEED_ADC,
+     .version_id = 1,
+@@ -284,6 +422,10 @@ static const VMStateDescription vmstate_aspeed_adc_engine = {
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT32_ARRAY(regs, AspeedADCEngineState, ASPEED_ADC_NR_REGS),
+         VMSTATE_END_OF_LIST(),
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_aspeed_adc_inputs,
++        NULL
+     }
+ };
+ 
+@@ -316,6 +458,7 @@ static void aspeed_adc_instance_init(Object *obj)
+                                 TYPE_ASPEED_ADC_ENGINE);
+         qdev_prop_set_uint32(DEVICE(engine), "engine-id", i);
+         qdev_prop_set_uint32(DEVICE(engine), "nr-channels", nr_channels);
++        engine->fixed_vref = aac->fixed_vref;
+     }
+ }
+ 
+@@ -372,6 +515,12 @@ static void aspeed_adc_class_init(ObjectClass *klass, const void *data)
+     dc->realize = aspeed_adc_realize;
+     dc->desc = "Aspeed Analog-to-Digital Converter";
+     aac->nr_engines = 1;
++    aac->fixed_vref = 2500000;
++}
++
++static void aspeed_2500_adc_class_init(ObjectClass *klass, const void *data)
++{
++    ASPEED_ADC_CLASS(klass)->fixed_vref = 1800000;
+ }
+ 
+ static void aspeed_2600_adc_class_init(ObjectClass *klass, const void *data)
+@@ -381,6 +530,7 @@ static void aspeed_2600_adc_class_init(ObjectClass *klass, const void *data)
+ 
+     dc->desc = "ASPEED 2600 ADC Controller";
+     aac->nr_engines = 2;
++    aac->fixed_vref = 0;
+ }
+ 
+ static void aspeed_1030_adc_class_init(ObjectClass *klass, const void *data)
+@@ -390,6 +540,7 @@ static void aspeed_1030_adc_class_init(ObjectClass *klass, const void *data)
+ 
+     dc->desc = "ASPEED 1030 ADC Controller";
+     aac->nr_engines = 2;
++    aac->fixed_vref = 0;
+ }
+ 
+ static void aspeed_2700_adc_class_init(ObjectClass *klass, const void *data)
+@@ -399,6 +550,7 @@ static void aspeed_2700_adc_class_init(ObjectClass *klass, const void *data)
+ 
+     dc->desc = "ASPEED 2700 ADC Controller";
+     aac->nr_engines = 2;
++    aac->fixed_vref = 0;
+ }
+ 
+ static const TypeInfo aspeed_adc_types[] = {
+@@ -406,6 +558,7 @@ static const TypeInfo aspeed_adc_types[] = {
+         .name = TYPE_ASPEED_ADC_ENGINE,
+         .parent = TYPE_SYS_BUS_DEVICE,
+         .instance_size = sizeof(AspeedADCEngineState),
++        .instance_init = aspeed_adc_engine_init,
+         .class_init = aspeed_adc_engine_class_init,
+     },
+     {
+@@ -429,6 +582,7 @@ static const TypeInfo aspeed_adc_types[] = {
+     {
+         .name = TYPE_ASPEED_2500_ADC,
+         .parent = TYPE_ASPEED_ADC,
++        .class_init = aspeed_2500_adc_class_init,
+     },
+     {
+         .name = TYPE_ASPEED_2600_ADC,
+diff --git a/include/hw/adc/aspeed_adc.h b/include/hw/adc/aspeed_adc.h
+index 75c00b0..e103d23 100644
+--- a/include/hw/adc/aspeed_adc.h
++++ b/include/hw/adc/aspeed_adc.h
+@@ -36,6 +36,12 @@ struct AspeedADCEngineState {
+     uint32_t engine_id;
+     uint32_t nr_channels;
+     uint32_t regs[ASPEED_ADC_NR_REGS];
++    uint32_t fixed_vref; /* 0 where the control register selects one */
++
++    /* Set from outside the guest, in microvolts */
++    uint32_t adci[ASPEED_ADC_NR_CHANNELS];
++    uint32_t adci_set; /* a bit for each channel whose input was set */
++    uint32_t vref; /* the external reference */
+ };
+ 
+ struct AspeedADCState {
+@@ -52,6 +58,7 @@ struct AspeedADCClass {
+     SysBusDeviceClass parent_class;
+ 
+     uint32_t nr_engines;
++    uint32_t fixed_vref;
+ };
+ 
+ #endif /* HW_ADC_ASPEED_ADC_H */
+diff --git a/tests/qtest/aspeed_adc-test.c b/tests/qtest/aspeed_adc-test.c
+new file mode 100644
+index 0000000..7245c9e
+--- /dev/null
++++ b/tests/qtest/aspeed_adc-test.c
+@@ -0,0 +1,276 @@
++/*
++ * QTest testcase for the inputs of the ASPEED ADC
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qobject/qdict.h"
++#include "libqtest.h"
++
++#define ADC_BASE            0x1e6e9000
++#define ENGINE(n)           (ADC_BASE + (n) * 0x100)
++#define ENGINE_PATH(n)      ((n) ? "/machine/soc/adc/engine[1]" : \
++                                   "/machine/soc/adc/engine[0]")
++#define CONTROL             0x00
++#define   CONTROL_ON        (BIT(0) | (7 << 1))
++#define   CONTROL_COMP      BIT(4)
++#define   CONTROL_VREF_2V5  (0 << 6)
++#define   CONTROL_VREF_1V2  (1 << 6)
++#define   CONTROL_EXT_HIGH  (2 << 6)
++#define   CONTROL_EXT_LOW   (3 << 6)
++#define   CONTROL_BATTERY   (BIT(12) | BIT(13))
++#define STATUS              0x04
++#define DATA(channel)       (0x10 + (channel) * 2)
++#define BOUNDS(channel)     (0x30 + (channel) * 4)
++#define   BOUNDS_ALL        (0x3ff << 16)
++
++#define AST2400             "-machine palmetto-bmc"
++#define AST2500             "-machine ast2500-evb"
++#define AST2600             "-machine ast2600-evb"
++
++static void set(QTestState *s, int engine, const char *name, uint32_t uv)
++{
++    qtest_qmp_assert_success(s, "{ 'execute': 'qom-set', 'arguments': "
++                             "{ 'path': %s, 'property': %s, 'value': %u } }",
++                             ENGINE_PATH(engine), name, uv);
++}
++
++static bool refuses(QTestState *s, const char *command, const char *name)
++{
++    QDict *r = qtest_qmp(s, "{ 'execute': %s, 'arguments': "
++                         "{ 'path': %s, 'property': %s, 'value': 0 } }",
++                         command, ENGINE_PATH(0), name);
++    bool refused = qdict_haskey(r, "error");
++
++    qobject_unref(r);
++    return refused;
++}
++
++static uint16_t sample(QTestState *s, int engine, int channel)
++{
++    return qtest_readw(s, ENGINE(engine) + DATA(channel));
++}
++
++static void control(QTestState *s, int engine, uint32_t bits)
++{
++    qtest_writel(s, ENGINE(engine) + CONTROL,
++                 CONTROL_ON | 0xff << 16 | bits);
++}
++
++/* As in a QEMU whose inputs cannot be set, where each read is another value */
++static void test_unset(void)
++{
++    QTestState *s = qtest_init(AST2600);
++
++    control(s, 0, 0);
++    g_assert_cmphex(qtest_readl(s, ENGINE(0) + DATA(0)), ==, 0);
++    g_assert_cmphex(qtest_readl(s, ENGINE(0) + DATA(0)), ==, 7 << 16 | 5);
++    control(s, 0, CONTROL_COMP);
++    g_assert_cmphex(qtest_readl(s, ENGINE(0) + DATA(0)), ==, 14 << 16 | 10);
++    qtest_quit(s);
++}
++
++/* A channel shares its register with another, which was not set */
++static void test_holds(void)
++{
++    QTestState *s = qtest_init(AST2600);
++
++    control(s, 1, 0);
++    set(s, 1, "adci[2]", 1250000);
++    set(s, 1, "adci[5]", 625000);
++    g_assert_cmphex(qtest_readl(s, ENGINE(1) + DATA(2)), ==, 512);
++    g_assert_cmphex(qtest_readl(s, ENGINE(1) + DATA(2)), ==, 7 << 16 | 512);
++    g_assert_cmphex(qtest_readl(s, ENGINE(1) + DATA(4)), ==, 256 << 16);
++    g_assert_cmphex(qtest_readl(s, ENGINE(1) + DATA(4)), ==, 256 << 16 | 5);
++    g_assert_cmpuint(sample(s, 1, 5), ==, 256);
++
++    /* The other engine's channels of the same numbers are others */
++    g_assert_cmpuint(sample(s, 0, 2), ==, 0);
++    g_assert_cmpuint(sample(s, 0, 2), ==, 5);
++
++    set(s, 1, "adci[2]", 0);
++    g_assert_cmpuint(sample(s, 1, 2), ==, 0);
++    g_assert_cmpuint(sample(s, 1, 2), ==, 0);
++    qtest_quit(s);
++}
++
++static void test_reference(void)
++{
++    QTestState *s = qtest_init(AST2600);
++
++    set(s, 0, "adci[0]", 600000);
++    control(s, 0, CONTROL_VREF_2V5);
++    g_assert_cmpuint(sample(s, 0, 0), ==, 245);
++    control(s, 0, CONTROL_VREF_1V2);
++    g_assert_cmpuint(sample(s, 0, 0), ==, 512);
++    control(s, 0, CONTROL_EXT_HIGH);
++    g_assert_cmpuint(sample(s, 0, 0), ==, 245);
++    set(s, 0, "vref", 1800000);
++    g_assert_cmpuint(sample(s, 0, 0), ==, 341);
++    set(s, 0, "vref", 1000000);
++    control(s, 0, CONTROL_EXT_LOW);
++    g_assert_cmpuint(sample(s, 0, 0), ==, 614);
++
++    /* As high as the reference and above */
++    set(s, 0, "adci[0]", 1000000);
++    g_assert_cmpuint(sample(s, 0, 0), ==, 1023);
++    set(s, 0, "adci[0]", UINT32_MAX);
++    g_assert_cmpuint(sample(s, 0, 0), ==, 1023);
++    qtest_quit(s);
++}
++
++/* The older SoCs have one engine of 16 channels, and one reference */
++static void test_fixed_reference(void)
++{
++    QTestState *s = qtest_init(AST2400);
++
++    control(s, 0, CONTROL_EXT_HIGH);
++    set(s, 0, "vref", 1000000);
++    set(s, 0, "adci[15]", 1250000);
++    g_assert_cmpuint(sample(s, 0, 15), ==, 512);
++    qtest_quit(s);
++
++    s = qtest_init(AST2500);
++    control(s, 0, CONTROL_VREF_1V2);
++    set(s, 0, "adci[15]", 900000);
++    g_assert_cmpuint(sample(s, 0, 15), ==, 512);
++    qtest_quit(s);
++}
++
++/* A driver takes what this reads for the error of the engine */
++static void test_compensation(void)
++{
++    QTestState *s = qtest_init(AST2600);
++
++    set(s, 1, "adci[2]", 625000);
++    control(s, 1, CONTROL_COMP);
++    g_assert_cmpuint(sample(s, 1, 0), ==, 512);
++    g_assert_cmpuint(sample(s, 1, 0), ==, 512);
++    g_assert_cmpuint(sample(s, 1, 2), ==, 512);
++    control(s, 1, 0);
++    g_assert_cmpuint(sample(s, 1, 0), ==, 0);
++    g_assert_cmpuint(sample(s, 1, 2), ==, 256);
++    qtest_quit(s);
++}
++
++/* The last channel can be divided in the SoC, for a battery of 3 V */
++static void test_battery(void)
++{
++    QTestState *s = qtest_init(AST2600);
++
++    set(s, 0, "adci[6]", 1500000);
++    set(s, 0, "adci[7]", 1500000);
++    control(s, 0, CONTROL_VREF_2V5 | CONTROL_BATTERY);
++    g_assert_cmpuint(sample(s, 0, 7), ==, 409);
++    g_assert_cmpuint(sample(s, 0, 6), ==, 614);
++    control(s, 0, CONTROL_VREF_1V2 | CONTROL_BATTERY);
++    g_assert_cmpuint(sample(s, 0, 7), ==, 426);
++    control(s, 0, CONTROL_VREF_2V5);
++    g_assert_cmpuint(sample(s, 0, 7), ==, 614);
++    qtest_quit(s);
++}
++
++static void test_bounds(void)
++{
++    QTestState *s = qtest_init(AST2600);
++
++    qtest_writel(s, ENGINE(0) + BOUNDS(2), 300 << 16 | 200);
++    qtest_writel(s, ENGINE(0) + BOUNDS(3), BOUNDS_ALL);
++    set(s, 0, "adci[2]", 625000);
++    sample(s, 0, 2);
++    g_assert_cmphex(qtest_readl(s, ENGINE(0) + STATUS), ==, 0);
++    set(s, 0, "adci[2]", 1250000);
++    sample(s, 0, 2);
++    g_assert_cmphex(qtest_readl(s, ENGINE(0) + STATUS), ==, BIT(1));
++    qtest_quit(s);
++}
++
++static void test_refused(void)
++{
++    QTestState *s = qtest_init(AST2600);
++
++    g_assert_true(refuses(s, "qom-set", "vref"));
++    g_assert_true(refuses(s, "qom-set", "adci[8]"));
++    g_assert_true(refuses(s, "qom-get", "adci[1]"));
++    g_assert_false(refuses(s, "qom-set", "adci[1]"));
++    g_assert_cmpuint(sample(s, 0, 0), ==, 0);
++    g_assert_cmpuint(sample(s, 0, 0), ==, 5);
++    qtest_quit(s);
++}
++
++static void test_reset(void)
++{
++    QTestState *s = qtest_init(AST2600);
++
++    set(s, 0, "adci[0]", 900000);
++    set(s, 0, "vref", 1800000);
++    qtest_system_reset(s);
++    g_assert_cmphex(qtest_readl(s, ENGINE(0) + CONTROL), ==, 0);
++    control(s, 0, CONTROL_EXT_HIGH);
++    g_assert_cmpuint(sample(s, 0, 0), ==, 512);
++    qtest_quit(s);
++}
++
++static void wait_migration(QTestState *s)
++{
++    g_autofree char *status = NULL;
++
++    do {
++        QDict *r = qtest_qmp(s, "{ 'execute': 'query-migrate' }");
++        QDict *ret = qdict_get_qdict(r, "return");
++
++        g_free(status);
++        status = g_strdup(qdict_get_try_str(ret, "status"));
++        qobject_unref(r);
++        g_assert_cmpstr(status, !=, "failed");
++        g_usleep(10 * 1000);
++    } while (g_strcmp0(status, "completed"));
++}
++
++static void test_migrate(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("aspeed-adc-XXXXXX", NULL);
++    g_autofree char *file = g_strdup_printf("%s/state", dir);
++    g_autofree char *uri = g_strdup_printf("file:%s", file);
++    QTestState *s = qtest_init(AST2600);
++
++    control(s, 0, CONTROL_EXT_HIGH);
++    set(s, 0, "adci[0]", 900000);
++    set(s, 0, "vref", 1800000);
++    qtest_qmp_assert_success(s, "{ 'execute': 'migrate', "
++                             "'arguments': { 'uri': %s } }", uri);
++    wait_migration(s);
++    qtest_quit(s);
++
++    s = qtest_init(AST2600 " -incoming defer");
++    qtest_qmp_assert_success(s, "{ 'execute': 'migrate-incoming', "
++                             "'arguments': { 'uri': %s } }", uri);
++    wait_migration(s);
++    g_assert_cmpuint(sample(s, 0, 0), ==, 512);
++    g_assert_cmpuint(sample(s, 0, 0), ==, 512);
++    g_assert_cmpuint(sample(s, 0, 1), ==, 14);
++    qtest_quit(s);
++
++    unlink(file);
++    rmdir(dir);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    qtest_add_func("/aspeed/adc/unset", test_unset);
++    qtest_add_func("/aspeed/adc/holds", test_holds);
++    qtest_add_func("/aspeed/adc/reference", test_reference);
++    qtest_add_func("/aspeed/adc/fixed_reference", test_fixed_reference);
++    qtest_add_func("/aspeed/adc/compensation", test_compensation);
++    qtest_add_func("/aspeed/adc/battery", test_battery);
++    qtest_add_func("/aspeed/adc/bounds", test_bounds);
++    qtest_add_func("/aspeed/adc/refused", test_refused);
++    qtest_add_func("/aspeed/adc/reset", test_reset);
++    qtest_add_func("/aspeed/adc/migrate", test_migrate);
++
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index e7fed5b..aa6df41 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -249,6 +249,7 @@ qtests_npcm8xx = \
+   ['npcm_gmac-test']
+ qtests_aspeed = \
+   ['aspeed-acry-test',
++   'aspeed_adc-test',
+    'aspeed-boot-flash-test',
+    'aspeed-emmc-test',
+    'aspeed-espi-extern-test',

@@ -64,3 +64,4 @@
 0062-vfio-user-half-reply.patch
 0063-vfio-user-memory-change.patch
 0064-migration-object-release.patch
+0065-aspeed-adc-inputs.patch

@@ -779,6 +779,7 @@ do_smoke() {
 		check "arm ast2600-evb runs with no image (QMP status, registers)" arm_runs
 		check "x86_64 OVMF reaches HTTP boot on user networking" ovmf_http_boot
 		check "arm ast2600-evb realizes usb-redir on EHCI1 and the UDC gadget on EHCI2" arm_usb_redir
+		check "qtest arm aspeed_adc-test" qtest arm arm aspeed_adc-test
 		check "qtest arm aspeed_gpio-test" qtest arm arm aspeed_gpio-test
 		check "qtest arm aspeed_smc-test" qtest arm arm aspeed_smc-test
 		check "qtest arm aspeed_lpc-test" qtest arm arm aspeed_lpc-test
