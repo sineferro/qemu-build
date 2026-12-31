@@ -67,3 +67,4 @@
 0065-aspeed-adc-inputs.patch
 0066-at24c-address.patch
 0067-aspeed-lpc-bt.patch
+0068-aspeed-espi-tests.patch
