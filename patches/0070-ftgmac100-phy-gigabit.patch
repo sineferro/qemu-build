@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Thu, 31 Dec 2026 10:10:12 -0500
+Subject: [PATCH] hw/net/ftgmac100: Let the PHY say that it does 1000BASE-T
+
+The PHY of the FTGMAC100 has the extended status bit set in its status
+register, which says that register 15 tells what it can do at 1000 Mbit/s.
+There is no register 15: it reads 0, as if the PHY could do nothing at
+that speed, while its other registers advertise it. A driver that goes by
+the register, such as Linux's generic PHY code, takes the link for one of
+100 Mbit/s. Each read is logged as a guest error, too.
+
+Give it the register, with 1000BASE-T in full and half duplex, as the
+advertisement in register 9 has it.
+
+A driver chooses in register 9 what it advertises. What it writes there is
+lost, so it cannot take 1000 Mbit/s back, and reads that it advertises
+what it does not. Keep the bits that IEEE 802.3 has as writable, 8 to 15.
+A reset of the PHY restores them.
+
+The register is migrated in a subsection, only where it differs from its
+reset value, so other machines migrate to and from a QEMU without this
+patch.
+---
+ hw/net/ftgmac100.c                  | 43 +++++++++++++++-
+ include/hw/net/ftgmac100.h          |  1 +
+ tests/qtest/aspeed-ftgmac100-test.c | 80 +++++++++++++++++++++++++++++
+ 3 files changed, 123 insertions(+), 1 deletion(-)
+
+diff --git a/hw/net/ftgmac100.c b/hw/net/ftgmac100.c
+index 0f8f329..62f538d 100644
+--- a/hw/net/ftgmac100.c
++++ b/hw/net/ftgmac100.c
+@@ -298,6 +298,9 @@ static void ftgmac100_set_link(NetClientState *nc)
+     phy_update_link(FTGMAC100(qemu_get_nic_opaque(nc)));
+ }
+ 
++#define PHY_CTRL1000_MASK   0xff00
++#define PHY_CTRL1000_RESET  (MII_CTRL1000_HALF | MII_CTRL1000_FULL)
++
+ static void phy_reset(FTGMAC100State *s)
+ {
+     s->phy_status = (MII_BMSR_100TX_FD | MII_BMSR_100TX_HD | MII_BMSR_10T_FD |
+@@ -308,6 +311,7 @@ static void phy_reset(FTGMAC100State *s)
+     s->phy_advertise = (MII_ANAR_PAUSE_ASYM | MII_ANAR_PAUSE | MII_ANAR_TXFD |
+                         MII_ANAR_TX | MII_ANAR_10FD | MII_ANAR_10 |
+                         MII_ANAR_CSMACD);
++    s->phy_ctrl1000 = PHY_CTRL1000_RESET;
+     s->phy_int_mask = 0;
+     s->phy_int = 0;
+ }
+@@ -341,11 +345,14 @@ static uint16_t do_phy_read(FTGMAC100State *s, uint8_t reg)
+         val = MII_ANER_NWAY;
+         break;
+     case MII_CTRL1000: /* 1000BASE-T control  */
+-        val = (MII_CTRL1000_HALF | MII_CTRL1000_FULL);
++        val = s->phy_ctrl1000;
+         break;
+     case MII_STAT1000: /* 1000BASE-T status  */
+         val = MII_STAT1000_FULL;
+         break;
++    case MII_EXTSTAT: /* Extended status */
++        val = MII_EXTSTAT_1000T_FD | MII_EXTSTAT_1000T_HD;
++        break;
+     case RTL8211E_MII_INSR:  /* Interrupt status.  */
+         val = s->phy_int;
+         s->phy_int = 0;
+@@ -396,6 +403,9 @@ static void do_phy_write(FTGMAC100State *s, uint8_t reg, uint16_t val)
+     case MII_ANAR:     /* Auto-neg advertisement */
+         s->phy_advertise = (val & MII_ANAR_MASK) | MII_ANAR_TX;
+         break;
++    case MII_CTRL1000: /* 1000BASE-T control */
++        s->phy_ctrl1000 = val & PHY_CTRL1000_MASK;
++        break;
+     case RTL8211E_MII_INER: /* Interrupt enable */
+         s->phy_int_mask = val & 0xff;
+         phy_update_irq(s);
+@@ -1289,10 +1299,37 @@ static void ftgmac100_realize(DeviceState *dev, Error **errp)
+     qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
+ }
+ 
++static int ftgmac100_pre_load(void *opaque)
++{
++    FTGMAC100State *s = opaque;
++
++    s->phy_ctrl1000 = PHY_CTRL1000_RESET;
++    return 0;
++}
++
++static bool ftgmac100_phy_ctrl1000_needed(void *opaque)
++{
++    FTGMAC100State *s = opaque;
++
++    return s->phy_ctrl1000 != PHY_CTRL1000_RESET;
++}
++
++static const VMStateDescription vmstate_ftgmac100_phy_ctrl1000 = {
++    .name = TYPE_FTGMAC100 "/phy_ctrl1000",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = ftgmac100_phy_ctrl1000_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(phy_ctrl1000, FTGMAC100State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription vmstate_ftgmac100 = {
+     .name = TYPE_FTGMAC100,
+     .version_id = 2,
+     .minimum_version_id = 2,
++    .pre_load = ftgmac100_pre_load,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT32(irq_state, FTGMAC100State),
+         VMSTATE_UINT32(isr, FTGMAC100State),
+@@ -1322,6 +1359,10 @@ static const VMStateDescription vmstate_ftgmac100 = {
+         VMSTATE_UINT64(rx_descriptor, FTGMAC100State),
+         VMSTATE_UINT64(tx_descriptor, FTGMAC100State),
+         VMSTATE_END_OF_LIST()
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_ftgmac100_phy_ctrl1000,
++        NULL
+     }
+ };
+ 
+diff --git a/include/hw/net/ftgmac100.h b/include/hw/net/ftgmac100.h
+index 414963c..64318f8 100644
+--- a/include/hw/net/ftgmac100.h
++++ b/include/hw/net/ftgmac100.h
+@@ -65,6 +65,7 @@ struct FTGMAC100State {
+     uint32_t phy_status;
+     uint32_t phy_control;
+     uint32_t phy_advertise;
++    uint32_t phy_ctrl1000;
+     uint32_t phy_int;
+     uint32_t phy_int_mask;
+ 
+diff --git a/tests/qtest/aspeed-ftgmac100-test.c b/tests/qtest/aspeed-ftgmac100-test.c
+index 78b4dbe..b0251e0 100644
+--- a/tests/qtest/aspeed-ftgmac100-test.c
++++ b/tests/qtest/aspeed-ftgmac100-test.c
+@@ -7,6 +7,7 @@
+ #include "qemu/osdep.h"
+ #include "libqtest.h"
+ #include "qemu/bswap.h"
++#include "qobject/qdict.h"
+ 
+ #define MAC0_BASE       0x1e660000
+ #define MAC1_BASE       0x1e680000
+@@ -37,6 +38,17 @@
+ #define NEW_FIRE        (1u << 15)
+ #define NEW_READ(reg)   (NEW_FIRE | 1u << 12 | 2u << 10 | (reg))
+ 
++#define NEW_WRITE(reg)  (NEW_FIRE | 1u << 12 | 1u << 10 | (reg))
++
++#define BMCR            0
++#define BMCR_RESET      (1u << 15)
++#define BMSR            1
++#define BMSR_EXTSTAT    (1u << 8)
++#define CTRL1000        9
++#define CTRL1000_FULL   (1u << 9)
++#define CTRL1000_HALF   (1u << 8)
++#define EXTSTAT         15
++#define EXTSTAT_1000T   (1u << 13 | 1u << 12)
+ #define PHYID1          2
+ #define PHYID1_REALTEK  0x001c
+ 
+@@ -113,6 +125,73 @@ static void test_mdio_system_reset(void)
+     qtest_quit(qts);
+ }
+ 
++static void wait_migration_done(QTestState *qts)
++{
++    bool done;
++
++    do {
++        QDict *r = qtest_qmp(qts, "{ 'execute': 'query-migrate' }");
++        const char *status = qdict_get_try_str(qdict_get_qdict(r, "return"),
++                                               "status");
++
++        g_assert_cmpstr(status, !=, "failed");
++        done = !g_strcmp0(status, "completed");
++        qobject_unref(r);
++        g_usleep(1000);
++    } while (!done);
++}
++
++static uint16_t phy_read(QTestState *qts, uint8_t reg)
++{
++    mac_write(qts, PHYCR, NEW_READ(reg));
++    return mac_read(qts, PHYDATA);
++}
++
++static void phy_write(QTestState *qts, uint8_t reg, uint16_t val)
++{
++    mac_write(qts, PHYCR, (uint32_t)val << 16 | NEW_WRITE(reg));
++}
++
++/* What the PHY can do at 1000 Mbit/s, and what of it a driver advertises */
++static void test_phy_gigabit(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("ftgmac100-XXXXXX", NULL);
++    g_autofree char *file = g_strdup_printf("%s/state", dir);
++    g_autofree char *uri = g_strdup_printf("file:%s", file);
++    QTestState *qts = qtest_init("-machine ast2500-evb");
++
++    mac_write(qts, REVR, REVR_NEW_MDIO);
++    g_assert_cmphex(phy_read(qts, BMSR) & BMSR_EXTSTAT, ==, BMSR_EXTSTAT);
++    g_assert_cmphex(phy_read(qts, EXTSTAT), ==, EXTSTAT_1000T);
++    phy_write(qts, EXTSTAT, 0);
++    g_assert_cmphex(phy_read(qts, EXTSTAT), ==, EXTSTAT_1000T);
++
++    g_assert_cmphex(phy_read(qts, CTRL1000), ==, CTRL1000_FULL | CTRL1000_HALF);
++    phy_write(qts, CTRL1000, 0xffff);
++    g_assert_cmphex(phy_read(qts, CTRL1000), ==, 0xff00);
++    phy_write(qts, CTRL1000, 0);
++    g_assert_cmphex(phy_read(qts, CTRL1000), ==, 0);
++    phy_write(qts, BMCR, BMCR_RESET);
++    g_assert_cmphex(phy_read(qts, CTRL1000), ==, CTRL1000_FULL | CTRL1000_HALF);
++
++    phy_write(qts, CTRL1000, CTRL1000_FULL);
++    qtest_qmp_assert_success(qts, "{ 'execute': 'migrate', "
++                             "'arguments': { 'uri': %s } }", uri);
++    qtest_qmp_eventwait(qts, "STOP");
++    wait_migration_done(qts);
++    qtest_quit(qts);
++
++    qts = qtest_init("-machine ast2500-evb -incoming defer");
++    qtest_qmp_assert_success(qts, "{ 'execute': 'migrate-incoming', "
++                             "'arguments': { 'uri': %s } }", uri);
++    qtest_qmp_eventwait(qts, "RESUME");
++    g_assert_cmphex(phy_read(qts, CTRL1000), ==, CTRL1000_FULL);
++    qtest_quit(qts);
++
++    unlink(file);
++    rmdir(dir);
++}
++
+ static uint8_t *rx_frame(const uint8_t *dst, uint32_t len)
+ {
+     uint8_t *frame = g_malloc(len);
+@@ -413,6 +492,7 @@ int main(int argc, char **argv)
+ 
+     qtest_add_func("/ftgmac100/mdio/soft-reset", test_mdio_soft_reset);
+     qtest_add_func("/ftgmac100/mdio/system-reset", test_mdio_system_reset);
++    qtest_add_func("/ftgmac100/phy/gigabit", test_phy_gigabit);
+     qtest_add_func("/ftgmac100/rx/status", test_rx_status);
+     qtest_add_func("/ftgmac100/rx/span", test_rx_span);
+     qtest_add_func("/ftgmac100/rx/vlan", test_rx_vlan);
