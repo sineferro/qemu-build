@@ -669,7 +669,7 @@ vvfat_shows_a_directory() {
 		grep -aq 'CIDATA' "$ST/seed.raw" && grep -aq 'instance-id: smoke' "$ST/seed.raw"
 }
 
-version_is() { "$1" --version | head -n 1 | grep -q "version $QEMU_VERSION"; }
+version_is() { "$1" --version | head -n 1 | grep "version $QEMU_VERSION" >/dev/null; }
 
 arm_runs() {
 	qmp_script | timeout 60 "$OUT/bin/qemu-system-arm" -M ast2600-evb -display none -serial null \
@@ -963,7 +963,7 @@ do_package() {
 	for b in x86_64 aarch64 arm; do
 		dirs=$("$PT/moved/$name-$PLATFORM/bin/qemu-system-$b" -L help)
 		case $dirs in *"$OUT"*) die "the moved qemu-system-$b looks for firmware in $OUT" ;; esac
-		echo "$dirs" | grep -q "^$PT/moved/.*/share/qemu\$" || die "the moved qemu-system-$b does not find its firmware"
+		echo "$dirs" | grep "^$PT/moved/.*/share/qemu\$" >/dev/null || die "the moved qemu-system-$b does not find its firmware"
 	done
 	rm -rf "$PT"
 	cat dist/SHA256SUMS
