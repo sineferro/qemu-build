@@ -90,6 +90,7 @@ message says what it changes and why.
 | `0071` | The fans of the AST2600: `/machine/soc/pwm` has the duty cycle that a BMC gives each output, `duty[N]`, of 1000000, and whether it drives it at all, `enabled[N]`, and takes the speed at each tachometer, `rpm[N]`, over QMP. A program outside QEMU plays the fan between them |
 | `0072` | A fix to the Aspeed SPI controllers: a chip whose chip select the software holds inactive in user mode stays unselected. QEMU selected it at a second such write, or left it selected if another chip's register was written meanwhile, and it took the bytes that followed |
 | `0073` | `ssi-extern`: an SPI device that a program outside QEMU plays, over a socket. The Aspeed controllers connect their chip selects to it, and no longer to flash chips only |
+| `0074` | A fix to the watchdog of the ICH9 chipset (the TCO timer of `q35`): a reset of the machine stops it and resets the registers in the chipset's core well. It ran on with its old timeout, and reset a guest that had started it again while the guest booted. The status that tells of a reboot by the watchdog stays |
 | `slirp/0001` | libslirp: in restricted mode (`-netdev user,restrict=on`), the guest can answer a UDP forwarding rule (`hostfwd=udp:...`), to the host peer that last sent to it only; how the guest sees a peer does not depend on the one it answered before |
 | `slirp/0002` | libslirp: a connection whose unix-socket peer has closed spins at full CPU once the guest sends to it, as with a unix socket forwarding rule (`hostfwd=unix:...`) whose client closed; libslirp now drops it with a reset, once the guest has all that the client sent |
 | `slirp/0003` | libslirp: a client of a TCP forwarding rule that goes away in the middle of a large upload aborts QEMU (an assertion in `soread()`), when the send buffer to the guest is full and the guest's own data waits to be written; the guest now gets what libslirp can still read of what the client sent, then its end or a reset, and what the guest sends meanwhile is discarded |
@@ -506,6 +507,7 @@ details go to `logs/smoke-<tag>.log`. It checks:
   `aspeed-ssi-extern-test` (arm, added by the SPI device patch),
   `at24c-eeprom-test` (arm, added by the EEPROM address patch), `aspeed_pwm-test` (arm, added by the
   fan patch) and `mlxbf-tmfifo-test` (aarch64, added by the TmFifo patch);
+- QEMU's own qtest `tco-test` (x86_64), extended by the watchdog reset patch;
 - `guestfwd-connect-test` (x86_64, added by the patch for `connect:`);
 - libslirp's `restrictedudptest`, `hostfwdeoftest` and `guestfwdoutsidetest`, added by the libslirp
   patches `slirp/0001`, `slirp/0002` and `slirp/0004`; `slirp/0003` adds two cases to the second. They
