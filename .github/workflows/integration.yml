@@ -113,3 +113,44 @@ jobs:
         run: |
           make container IMAGE=local
           scripts/check-parliament.sh parliament "docker-image://local:$(./build.sh tag)"
+  # libhootl's tests against programs that it did not write, its devices, monitor and PCI functions on this QEMU among them.
+  libhootl:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: the latest release of libhootl
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view -R sineferro/libhootl --json tagName --jq .tagName)
+          echo "tag=$tag" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: sineferro/libhootl
+          ref: refs/tags/${{ steps.latest.outputs.tag }}
+          path: libhootl
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: libhootl/go.mod
+          cache-dependency-path: libhootl/go.sum
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux-x86_64
+          path: dist
+          run-id: ${{ github.event.workflow_run.id || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: unpack
+        run: mkdir qemu && tar -xJf dist/*-linux-x86_64.tar.xz -C qemu --strip-components=1
+      - name: install ipmitool and net-snmp
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ipmitool snmp
+          ipmitool -V
+          snmpget -V
+      - name: its tests on this QEMU
+        run: make -C libhootl e2e LIBHOOTL_QEMU="$PWD/qemu/bin"

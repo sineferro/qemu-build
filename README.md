@@ -657,8 +657,9 @@ also `ci`, judges the others and is the one check that branch protection require
   is a part of the run on a pull request, and a workflow of its own on `main`, which starts once `ci` has passed
   there. `scripts/check-tyto.sh` runs journeys of tyto's: a host in a virtual machine, and management controllers from
   their public firmware. `scripts/check-parliament.sh` builds parliament's images on this one and runs their check,
-  which boots machines in a lab. A change may break one on purpose, so `ci` does not judge it. Where one is red, say
-  in the pull request what the next release of that project must change.
+  which boots machines in a lab. libhootl's `make e2e` runs its tests against this QEMU, ipmitool and net-snmp. A change
+  may break one on purpose, so `ci` does not judge it. Where one is red, say in the pull request what the next release of
+  that project must change.
 
 Two workflows publish:
 
