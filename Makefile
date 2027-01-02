@@ -52,4 +52,4 @@ test-scripts:
 check:
 	@for t in $(CHECK); do $(MAKE) --no-print-directory "$$t" || exit 1; done
 	@echo "check: passed. CI also builds on the other architecture, runs the archives on other systems and in the"
-	@echo "container image, and tries tyto and parliament on them (scripts/check-tyto.sh, scripts/check-parliament.sh)."
+	@echo "container image, and tries tyto, parliament and libhootl on them (scripts/check-tyto.sh, check-parliament.sh, e2e)."

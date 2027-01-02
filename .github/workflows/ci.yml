@@ -157,7 +157,7 @@ jobs:
           make container IMAGE=local
           docker run --rm --network none -v "$PWD/scripts:/scripts:ro" "local:$(./build.sh tag)" \
             sh /scripts/release-check.sh /opt/qemu
-  # tyto and parliament on this QEMU. It is not among what ci needs, so it may be red. On main it runs
+  # tyto, parliament and libhootl on this QEMU. It is not among what ci needs, so it may be red. On main it runs
   # by itself after this run, which a release waits for.
   integration:
     needs: build

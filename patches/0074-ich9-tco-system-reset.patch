@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qemu-build <qemu-build@localhost>
+Date: Fri, 1 Jan 2027 22:04:47 -0500
+Subject: [PATCH] hw/acpi/ich9: reset the TCO timer at a system reset
+
+The ICH9 datasheet (316972-004) says that the second TCO timeout reboots
+by asserting PLTRST#, and gives the well of each TCO register (13.9).
+TCO_RLD, TCO_DAT_IN and _OUT, TCO1_STS, TCO1_CNT, SW_IRQ_GEN and
+TCO_TMR are in the core well, which a platform reset resets: the timeout
+that software set and TCO_LOCK are gone. TCO2_STS, TCO2_CNT, the two
+messages and TCO_WDCNT are in the resume well and stay, so that the
+system can tell that the watchdog rebooted it.
+
+QEMU resets none of them. A guest that had started the timer has it
+running on while it boots again, with its old timeout, and as nothing
+reloads it then, the guest is reset once more.
+
+Reset the core well's registers and stop the timer, as at power on.
+TCO_TMR_HLT is clear by default, so by the datasheet the timer may count
+after a reset until firmware halts it. QEMU starts it only when a guest
+writes to it, at power on and now after a reset.
+---
+ hw/acpi/ich9.c             |  3 ++
+ hw/acpi/ich9_tco.c         | 17 +++++++++
+ include/hw/acpi/ich9_tco.h |  1 +
+ tests/qtest/tco-test.c     | 76 +++++++++++++++++++++++++++++++++-----
+ 4 files changed, 88 insertions(+), 9 deletions(-)
+
+diff --git a/hw/acpi/ich9.c b/hw/acpi/ich9.c
+index 91a22a8..1b6bb9a 100644
+--- a/hw/acpi/ich9.c
++++ b/hw/acpi/ich9.c
+@@ -258,6 +258,9 @@ static void pm_reset(void *opaque)
+     acpi_pm1_cnt_reset(&pm->acpi_regs);
+     acpi_pm_tmr_reset(&pm->acpi_regs);
+     acpi_gpe_reset(&pm->acpi_regs);
++    if (pm->enable_tco) {
++        acpi_pm_tco_reset(&pm->tco_regs);
++    }
+ 
+     pm->smi_en = 0;
+     if (!pm->smm_enabled) {
+diff --git a/hw/acpi/ich9_tco.c b/hw/acpi/ich9_tco.c
+index 6300db6..5c57947 100644
+--- a/hw/acpi/ich9_tco.c
++++ b/hw/acpi/ich9_tco.c
+@@ -224,6 +224,23 @@ static const MemoryRegionOps tco_io_ops = {
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
++/*
++ * A platform reset resets the registers in the core well, which are these. The
++ * others, such as TCO2_STS that tells why, are in the resume well.
++ */
++void acpi_pm_tco_reset(TCOIORegs *tr)
++{
++    tco_timer_stop(tr);
++    tr->timeouts_no = 0;
++    tr->tco.rld = TCO_RLD_DEFAULT;
++    tr->tco.din = TCO_DAT_IN_DEFAULT;
++    tr->tco.dout = TCO_DAT_OUT_DEFAULT;
++    tr->tco.sts1 = TCO1_STS_DEFAULT;
++    tr->tco.cnt1 = TCO1_CNT_DEFAULT;
++    tr->tco.tmr = TCO_TMR_DEFAULT;
++    tr->sw_irq_gen = SW_IRQ_GEN_DEFAULT;
++}
++
+ void acpi_pm_tco_init(TCOIORegs *tr, MemoryRegion *parent)
+ {
+     *tr = (TCOIORegs) {
+diff --git a/include/hw/acpi/ich9_tco.h b/include/hw/acpi/ich9_tco.h
+index b3c3f69..a4516e3 100644
+--- a/include/hw/acpi/ich9_tco.h
++++ b/include/hw/acpi/ich9_tco.h
+@@ -77,6 +77,7 @@ typedef struct TCOIORegs {
+ 
+ /* tco.c */
+ void acpi_pm_tco_init(TCOIORegs *tr, MemoryRegion *parent);
++void acpi_pm_tco_reset(TCOIORegs *tr);
+ 
+ extern const VMStateDescription vmstate_tco_io_sts;
+ 
+diff --git a/tests/qtest/tco-test.c b/tests/qtest/tco-test.c
+index 20ccefa..9340766 100644
+--- a/tests/qtest/tco-test.c
++++ b/tests/qtest/tco-test.c
+@@ -55,16 +55,9 @@ static void test_end(TestData *d)
+     qtest_quit(d->qts);
+ }
+ 
+-static void test_init(TestData *d)
++/* Finds the LPC bridge and maps the TCO registers, which a reset undoes */
++static void test_map(TestData *d)
+ {
+-    QTestState *qs;
+-
+-    qs = qtest_initf("-machine q35 %s %s",
+-                     d->noreboot ? "-global ICH9-LPC.noreboot=true" : "",
+-                     !d->args ? "" : d->args);
+-    qtest_irq_intercept_in(qs, "ioapic");
+-
+-    d->bus = qpci_new_pc(qs, NULL);
+     d->dev = qpci_device_find(d->bus, QPCI_DEVFN(0x1f, 0x00));
+     g_assert(d->dev != NULL);
+ 
+@@ -78,7 +71,20 @@ static void test_init(TestData *d)
+     qpci_config_writel(d->dev, ICH9_LPC_RCBA, RCBA_BASE_ADDR | 0x1);
+ 
+     d->tco_io_bar = qpci_legacy_iomap(d->dev, PM_IO_BASE_ADDR + 0x60);
++}
++
++static void test_init(TestData *d)
++{
++    QTestState *qs;
++
++    qs = qtest_initf("-machine q35 %s %s",
++                     d->noreboot ? "-global ICH9-LPC.noreboot=true" : "",
++                     !d->args ? "" : d->args);
++    qtest_irq_intercept_in(qs, "ioapic");
++
++    d->bus = qpci_new_pc(qs, NULL);
+     d->qts = qs;
++    test_map(d);
+ }
+ 
+ static void stop_tco(const TestData *d)
+@@ -449,6 +455,57 @@ static void test_tco2_status_bits(void)
+     test_end(&d);
+ }
+ 
++static void test_tco_system_reset(void)
++{
++    TestData d;
++    const uint16_t ticks = 8;
++    const uint16_t why = TCO_SECOND_TO_STS | TCO_BOOT_STS;
++
++    d.args = NULL;
++    d.noreboot = true;
++    test_init(&d);
++
++    stop_tco(&d);
++    clear_tco_status(&d);
++    set_tco_timeout(&d, ticks);
++    load_tco(&d);
++    start_tco(&d);
++    qtest_clock_step(d.qts, ticks * TCO_TICK_NSEC * 2);
++    g_assert_cmphex(qpci_io_readw(d.dev, d.tco_io_bar, TCO2_STS), ==, why);
++
++    qpci_io_writew(d.dev, d.tco_io_bar, TCO2_CNT, 0x0018);
++    qpci_io_writeb(d.dev, d.tco_io_bar, TCO_MESSAGE1, 0x11);
++    qpci_io_writeb(d.dev, d.tco_io_bar, TCO_MESSAGE2, 0x22);
++    qpci_io_writeb(d.dev, d.tco_io_bar, TCO_WDCNT, 0x33);
++    qpci_io_writeb(d.dev, d.tco_io_bar, SW_IRQ_GEN, 0x00);
++    qpci_io_writew(d.dev, d.tco_io_bar, TCO1_CNT, TCO_LOCK);
++
++    qtest_system_reset(d.qts);
++    g_free(d.dev);
++    test_map(&d);
++
++    /* the running timer is gone: no timeout comes of it */
++    qtest_clock_step(d.qts, ticks * TCO_TICK_NSEC * 2);
++    g_assert_cmphex(qpci_io_readw(d.dev, d.tco_io_bar, TCO1_STS), ==,
++                    TCO1_STS_DEFAULT);
++    g_assert_cmphex(qpci_io_readw(d.dev, d.tco_io_bar, TCO_RLD), ==,
++                    TCO_RLD_DEFAULT);
++    g_assert_cmphex(qpci_io_readw(d.dev, d.tco_io_bar, TCO1_CNT), ==,
++                    TCO1_CNT_DEFAULT);
++    g_assert_cmphex(qpci_io_readw(d.dev, d.tco_io_bar, TCO_TMR), ==,
++                    TCO_TMR_DEFAULT);
++    g_assert_cmphex(qpci_io_readb(d.dev, d.tco_io_bar, SW_IRQ_GEN), ==,
++                    SW_IRQ_GEN_DEFAULT);
++
++    /* what the resume well holds stays */
++    g_assert_cmphex(qpci_io_readw(d.dev, d.tco_io_bar, TCO2_STS), ==, why);
++    g_assert_cmphex(qpci_io_readw(d.dev, d.tco_io_bar, TCO2_CNT), ==, 0x0018);
++    g_assert_cmphex(qpci_io_readb(d.dev, d.tco_io_bar, TCO_MESSAGE1), ==, 0x11);
++    g_assert_cmphex(qpci_io_readb(d.dev, d.tco_io_bar, TCO_MESSAGE2), ==, 0x22);
++    g_assert_cmphex(qpci_io_readb(d.dev, d.tco_io_bar, TCO_WDCNT), ==, 0x33);
++    test_end(&d);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -465,5 +522,6 @@ int main(int argc, char **argv)
+     qtest_add_func("tco/tco1_control/bits", test_tco1_control_bits);
+     qtest_add_func("tco/tco1_status/bits", test_tco1_status_bits);
+     qtest_add_func("tco/tco2_status/bits", test_tco2_status_bits);
++    qtest_add_func("tco/system_reset", test_tco_system_reset);
+     return g_test_run();
+ }

@@ -808,6 +808,7 @@ do_smoke() {
 		check "qtest x86_64 smbios-ep-test" qtest x86_64 x86_64 smbios-ep-test
 		check "qtest x86_64 smbios-ipmi-test" qtest x86_64 x86_64 smbios-ipmi-test
 		check "qtest x86_64 xio3130-test" qtest x86_64 x86_64 xio3130-test
+		check "qtest x86_64 tco-test" qtest x86_64 x86_64 tco-test
 		check "qtest aarch64 smbios-ep-test" qtest aarch64 aarch64 smbios-ep-test
 		check "qtest aarch64 smbios-ipmi-test" qtest aarch64 aarch64 smbios-ipmi-test
 		check "qtest aarch64 mlxbf-tmfifo-test" qtest aarch64 aarch64 mlxbf-tmfifo-test
